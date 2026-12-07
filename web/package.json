@@ -1,0 +1,31 @@
+{
+  "name": "forge-hud",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Forge holographic workshop HUD (Vite + three.js). Builds into ../src/forge/static/.",
+  "scripts": {
+    "dev": "vite",
+    "mock": "node mock/server.mjs",
+    "typecheck": "tsc --noEmit",
+    "prebuild": "node scripts/fetch-hand-model.mjs",
+    "build": "tsc --noEmit && vite build",
+    "preview": "node mock/server.mjs --static",
+    "verify": "node scripts/verify.mjs"
+  },
+  "dependencies": {
+    "@fontsource/orbitron": "^5.3.1",
+    "@fontsource/rajdhani": "^5.3.1",
+    "@fontsource/share-tech-mono": "^5.3.1",
+    "@mediapipe/tasks-vision": "0.10.21",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "jpeg-js": "^0.4.4",
+    "playwright": "^1.65.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "ws": "^8.23.1"
+  }
+}

@@ -365,6 +365,9 @@ def op_answer(api: Forge, args: dict, cfg: dict):
     options = [o.get("action") for o in item.get("options") or [] if isinstance(o, dict)]
     if options and action not in options:
         raise Fail(f"question {item.get('id')} accepts: {', '.join(options)}")
+    if action == "cancel" and not args.get("confirmed"):  # same rule as the cancel operation
+        return needs_confirmation(f"Cancel the print? ({item.get('title')}) It cannot be resumed.",
+                                  f"call answer again with attention_id {item.get('id')}, action cancel and confirmed true.")
     body = clean({"action": action, "note": args.get("note"), "by": "omarchy"})
     done = api.post(f"/attention/{q(item['id'])}/answer", body)
     return {"answered": item.get("id"), "action": action, "question": item.get("title"),
