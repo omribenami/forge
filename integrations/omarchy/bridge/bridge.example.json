@@ -1,0 +1,8 @@
+{
+  "forge_url": "http://forge.local:8484",
+  "token_keyring": {"application": "forge", "service": "api-token"},
+  "chat": "3D printer",
+  "wake_on_failure": false,
+  "notify_finished": true,
+  "flux_devices": []
+}

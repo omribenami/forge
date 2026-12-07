@@ -1,0 +1,47 @@
+# Forge on the machine the printer is plugged into.
+#
+#   docker build -f deploy/Dockerfile -t forge:latest .     (repository root; or deploy/install-remote.sh)
+#   docker compose up -d                                    (in the folder holding this file, data/ and config/)
+#
+# Layout next to this file:
+#   config/forge.yaml        settings (start from forge.example.yaml)
+#   config/secrets/*         secret files the config names (*_file), mode 600
+#   data/                    models, G-code, snapshots, timelapses, job history
+#
+# USB hotplug: a `devices:` entry is resolved once, when the container starts, so a printer that is
+# switched off and on (or re-plugged, or renumbered ttyACM0 -> ttyACM1) would be lost until a
+# restart. Instead the host's /dev is bind-mounted (new nodes and the udev-made
+# /dev/serial/by-id/* links appear live) and the device cgroup allows only these character devices
+# by major number. Forge runs as an unprivileged user (groups dialout, video) and cannot create
+# device nodes. Point printer.port at /dev/serial/by-id/... for a name that never changes.
+name: forge
+
+services:
+  forge:
+    image: ${FORGE_IMAGE:-forge:latest}
+    container_name: forge
+    restart: unless-stopped
+    init: true                      # reaps prusa-slicer / openscad / ffmpeg children, forwards SIGTERM
+    ports:
+      - "${FORGE_PORT:-8484}:8484"
+    volumes:
+      - ./data:/data
+      - ./config:/config
+      - /dev:/dev
+      - /etc/localtime:/etc/localtime:ro
+    device_cgroup_rules:
+      - "c 166:* rmw"               # USB CDC ACM serial: /dev/ttyACM* (most Marlin boards)
+      - "c 188:* rmw"               # USB serial adapters: /dev/ttyUSB* (CH340, CP210x, FTDI)
+      - "c 81:* rmw"                # video4linux: /dev/video* (USB webcams)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # services on the same host (e.g. Frigate on :5000)
+    environment:
+      FORGE_CONFIG: /config/forge.yaml
+    # The host also runs other services: keep slicing from starving them.
+    mem_limit: ${FORGE_MEM_LIMIT:-3g}
+    cpus: ${FORGE_CPUS:-3}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

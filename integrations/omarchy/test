@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Test of the forge tool against fakes only: a fake Forge, a fake Home Assistant, a fake Flux
+daemon socket and fake desktop launchers. Nothing real is reached: no printer, no tablet, no
+projector, no phone, no window. Exit 0 = every check passed. Run from anywhere: ./test
+"""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+RUN = HERE / "run"
+FAILURES: list[str] = []
+
+
+def check(cond: bool, what: str, detail: object = "") -> None:
+    if not cond:
+        FAILURES.append(f"{what}: {detail}"[:600])
+
+
+# ------------------------------------------------------------------ fake Forge
+class FakeForge:
+    def __init__(self, token: str):
+        self.token = token
+        self.calls: list[tuple[str, str, object]] = []
+        self.unauthorized = 0
+        self.printer_state = "idle"
+        self.explained = False
+        self.extra_models: list[dict] = []
+        self.attention = [{"id": "a_test1", "kind": "print_failure", "created_at": 1, "job_id": "j_1",
+                           "title": "Possible spaghetti", "message": "The print looks detached from the bed.",
+                           "snapshot_url": "/api/snapshots/x.jpg", "status": "open", "answer": None,
+                           "options": [{"action": "resume", "label": "Resume"}, {"action": "cancel", "label": "Cancel"},
+                                       {"action": "ignore", "label": "Ignore"}]}]
+        self.gcodes = [{"id": "g_old", "name": "old.gcode", "model_id": "m_cube", "created_at": "2026-01-01T00:00:00",
+                        "est_seconds": 600, "filament_g": 2.0, "layer_count": 20, "settings": {}}]
+
+    def model(self, mid="m_cube", version=1):
+        parts = [{"id": "p0", "name": "Body", "description": "the box" if self.explained else "",
+                  "function": "holds things" if self.explained else ""}]
+        return {"id": mid, "title": "Test cube", "source": "upload", "version": version, "author": "tester",
+                "license": "CC0", "parts": parts,
+                "analysis": {"bbox_mm": {"x": 20, "y": 20, "z": 10}, "fits_bed": True, "est_print_minutes": 25,
+                             "est_filament_g": 4.1, "issues": [{"level": "warn", "text": "thin wall"}]}}
+
+    def job(self, state="printing"):
+        return {"id": "j_1", "gcode_id": "g_new", "name": "cube", "state": state, "progress": 0.42, "line": 10,
+                "line_count": 100, "layer": 8, "layer_count": 20, "z": 1.6, "elapsed_s": 600, "remaining_s": 820,
+                "started_at": 1, "finished_at": None, "paused_reason": None, "filament_used_mm": 100}
+
+    def handle(self, method: str, path: str, query: dict, body: object):
+        p = path.removeprefix("/api")
+        if p == "/printer":
+            return 200, {"connected": True, "backend": "simulator", "state": self.printer_state, "message": "",
+                         "temps": {"hotend": {"actual": 24.2, "target": 0}, "bed": {"actual": 23.0, "target": 0}},
+                         "fan_percent": 0, "speed_percent": 100, "flow_percent": 100,
+                         "bed": {"x": 235, "y": 235, "z": 270},
+                         "job": self.job() if self.printer_state == "printing" else None}
+        if p == "/jobs/current":
+            return 200, self.job() if self.printer_state in ("printing", "paused") else None
+        if p == "/jobs" and method == "POST":
+            return 200, self.job("starting")
+        if p in ("/jobs/current/pause", "/jobs/current/resume", "/jobs/current/cancel"):
+            return 200, self.job({"pause": "paused", "resume": "printing", "cancel": "cancelled"}[p.rsplit("/", 1)[1]])
+        if p == "/attention":
+            return 200, self.attention
+        if p.startswith("/attention/") and p.endswith("/answer"):
+            item = dict(self.attention[0], status="answered", answer=body)
+            return 200, item
+        if p == "/models/search":
+            return 200, [{"source": "printables", "id": "123", "title": f"Hook for {query.get('q')}", "author": "a",
+                          "likes": 5, "downloads": 9, "license": "CC-BY", "summary": "a hook", "url": "https://x"}]
+        if p.startswith("/models/search/"):
+            return 200, {"title": "Hook", "files": [{"index": 0, "name": "hook.stl", "size": 1000}]}
+        if p == "/models/generate" and isinstance(body, dict) and body.get("engine") == "forma":
+            designed = dict(self.model("m_slow" if "slow" in str(body.get("prompt")) else "m_design"),
+                            source="generated", thumbnail_url="/api/models/m_design/thumb.png",
+                            glb_url="/api/models/m_design/glb")
+            if designed["id"] == "m_slow":   # the design loop outlasts the tool's wait: it polls /models
+                self.extra_models.append(designed)
+                time.sleep(3)
+            return 200, designed
+        if p in ("/models/import", "/models/upload", "/models/generate"):
+            return 200, self.model()
+        if p == "/models":
+            return 200, [self.model(), self.model("m_two")] + self.extra_models
+        if p == "/models/m_cube/analysis":
+            return 200, self.model()["analysis"]
+        if p == "/models/m_cube/transform":
+            return 200, self.model(version=2)
+        if p == "/models/m_cube/undo":
+            return 200, self.model(version=1)
+        if p == "/models/m_cube/parts/explain":
+            self.explained = True
+            return 202, {}
+        if p == "/models/m_cube":
+            return 200, self.model()
+        if p == "/profiles":
+            return 200, [{"id": "biqu-b1", "name": "BIQU B1", "printer": "BIQU B1", "kind": "printer"}]
+        if p == "/models/m_cube/slice":
+            g = {"id": "g_new", "name": "cube.gcode", "model_id": "m_cube", "created_at": "2026-02-01T00:00:00",
+                 "est_seconds": 1490, "filament_g": 4.06, "layer_count": 50,
+                 "settings": {"layer_height": 0.2, "nozzle_temp": 200, "bed_temp": 60}}
+            self.gcodes.append(g)
+            return 200, g
+        if p == "/gcode":
+            return 200, self.gcodes
+        if p.startswith("/gcode/"):
+            return 200, next((g for g in self.gcodes if g["id"] == p.rsplit("/", 1)[1]), self.gcodes[-1])
+        if p in ("/printer/temperature", "/printer/fan", "/printer/speed", "/printer/flow"):
+            return 200, {}
+        if p == "/vision/status":
+            return 200, {"enabled": True, "camera_id": "cam1", "interval_s": 60, "last": None}
+        if p == "/vision/cameras":
+            return 200, [{"id": "cam1", "name": "Cam", "kind": "simulator"}]
+        if p == "/vision/cameras/cam1/snapshot.jpg":
+            return 200, b"\xff\xd8\xff\xe0fake-jpeg\xff\xd9"
+        if p == "/vision/check":
+            return 200, {"id": "v1", "verdict": "ok", "confidence": 0.9, "summary": "looks fine", "issues": [],
+                         "action_taken": "none", "camera_id": "cam1"}
+        if p == "/viewer/state":
+            return 200, {"model_id": "m_cube", "mode": "hologram", "displays": [{"id": "d1", "kind": "tablet"}]}
+        if p == "/viewer/displays":
+            return 200, [{"id": "d1", "kind": "tablet", "since": 1}]
+        if p == "/viewer/command":
+            return 200, {"model_id": "m_cube", "mode": "hologram", "displays": [{"id": "d1", "kind": "tablet"}]}
+        return 404, {"detail": f"no fake for {method} {p}"}
+
+
+class FakeHA:
+    def __init__(self, token: str):
+        self.token = token
+        self.services: list[tuple[str, dict]] = []
+        self.unauthorized = 0
+
+    def handle(self, method: str, path: str, query: dict, body: object):
+        if path == "/api/template":
+            return 200, json.dumps(["sensor.tab_current_page", "button.tab_load_start_url", "switch.tab_screen"])
+        if path == "/api/states/sensor.tab_current_page":
+            return 200, {"entity_id": "sensor.tab_current_page", "state": "http://dashboard.test/home"}
+        if path.startswith("/api/services/"):
+            self.services.append((path.removeprefix("/api/services/"), body))
+            return 200, []
+        return 404, {"message": "not found"}
+
+
+def serve(fake) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _do(self, method):
+            parsed = urllib.parse.urlsplit(self.path)
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            if self.headers.get("Authorization") != f"Bearer {fake.token}":
+                fake.unauthorized += 1
+                self.send_response(401)
+                self.end_headers()
+                return
+            ctype = self.headers.get("Content-Type") or ""
+            if ctype.startswith("application/json") and raw:
+                body = json.loads(raw)
+            elif ctype.startswith("multipart/form-data"):
+                body = {"multipart": raw}
+            else:
+                body = raw or None
+            query = dict(urllib.parse.parse_qsl(parsed.query))
+            if isinstance(fake, FakeForge):
+                fake.calls.append((method, parsed.path, body if not isinstance(body, dict) or "multipart" not in body
+                                   else {"multipart_bytes": len(body["multipart"]),
+                                         "has_name": b'filename="part.stl"' in body["multipart"]}))
+                fake.calls[-1] = fake.calls[-1] + (query,)
+            status, payload = fake.handle(method, parsed.path, query, body)
+            data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "image/jpeg" if isinstance(payload, bytes) else "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass   # the tool stopped waiting (the slow design case)
+
+        def do_GET(self):
+            self._do("GET")
+
+        def do_POST(self):
+            self._do("POST")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+# ------------------------------------------------------------------ fake Flux daemon
+class FakeFlux:
+    def __init__(self, path: str):
+        self.calls: list[tuple[str, dict]] = []
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(path)
+        self.sock.listen(4)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        with conn, conn.makefile("rb") as reader:
+            for line in reader:
+                req = json.loads(line)
+                self.calls.append((req["method"], req.get("params") or {}))
+                result = {}
+                if req["method"] == "state":
+                    result = {"devices": [{"id": "dev1", "name": "Test Phone", "paired": True, "online": True},
+                                          {"id": "dev2", "name": "Old Phone", "paired": True, "online": False}]}
+                conn.sendall(json.dumps({"id": req["id"], "result": result}).encode() + b"\n")
+
+
+# ------------------------------------------------------------------ the runs
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="forge-tool-test-"))
+    forge_token, ha_token = secrets.token_hex(16), secrets.token_hex(16)
+    forge, ha = FakeForge(forge_token), FakeHA(ha_token)
+    forge_srv, ha_srv = serve(forge), serve(ha)
+    runtime = tmp / "runtime"
+    runtime.mkdir()
+    flux = FakeFlux(str(runtime / "fluxd.sock"))
+    fakebin = tmp / "bin"
+    fakebin.mkdir()
+    launches = tmp / "launches.txt"
+    hypr_calls = tmp / "hyprctl.txt"
+    clients = tmp / "clients.json"
+    clients.write_text("[]")
+    window = json.dumps([{"address": "0xabc", "class": "chrome-127.0.0.1__-Default"}])
+    for name in ("omarchy-launch-webapp", "xdg-open"):   # "opens" a browser app window of Forge's host
+        (fakebin / name).write_text(f"#!/bin/sh\necho \"$@\" >> '{launches}'\necho '{window}' > '{clients}'\n")
+        (fakebin / name).chmod(0o755)
+    (fakebin / "hyprctl").write_text(
+        f"#!/bin/sh\necho \"$@\" >> '{hypr_calls}'\n"
+        f"if [ \"$1\" = clients ]; then cat '{clients}'; fi\n")
+    (fakebin / "hyprctl").chmod(0o755)
+    (fakebin / "secret-tool").write_text("#!/bin/sh\nexit 1\n")   # never the real keyring
+    (fakebin / "secret-tool").chmod(0o755)
+    config = tmp / "config.json"
+    forge_url = f"http://127.0.0.1:{forge_srv.server_address[1]}"
+    config.write_text(json.dumps({
+        "forge_url": forge_url,
+        "home_assistant": {"url": f"http://127.0.0.1:{ha_srv.server_address[1]}"},
+        "displays": {"tablet": {"fully_kiosk_device_id": "tabletdevice"},
+                     "projector": {"show_script": "script.projector_show_url", "url_field": "url",
+                                   "media_player": "media_player.test_projector"},
+                     "phone": {"flux_devices": []}}}))
+    env = {k: v for k, v in os.environ.items() if k not in ("HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY",
+                                                            "DBUS_SESSION_BUS_ADDRESS", "FORGE_URL")}
+    env.update({"PATH": f"{fakebin}:{env.get('PATH', '/usr/bin:/bin')}", "FORGE_TOOL_CONFIG": str(config),
+                "FORGE_TOOL_STATE_DIR": str(tmp / "state"), "XDG_RUNTIME_DIR": str(runtime),
+                "FLUX_SOCKET": str(runtime / "fluxd.sock"), "FORGE_API_TOKEN": forge_token,
+                "FORGE_TOOL_HA_TOKEN": ha_token})
+    outputs: list[str] = []
+
+    def run(args: dict, *, dry: bool = False, expect_ok: bool = True, extra: dict | None = None):
+        e = dict(env, **(extra or {}))
+        if dry:
+            e["FORGE_TOOL_DRY_RUN"] = "1"
+        done = subprocess.run([sys.executable, str(RUN)], input=json.dumps(args), capture_output=True, text=True,
+                              env=e, timeout=60)
+        out = (done.stdout + done.stderr).strip()
+        outputs.append(out)
+        check((done.returncode == 0) == expect_ok, f"{args.get('operation')} exit {done.returncode}", out)
+        try:
+            return json.loads(done.stdout)
+        except ValueError:
+            return out
+
+    def posted(path: str) -> list:
+        return [c for c in forge.calls if c[0] == "POST" and c[1] == "/api" + path]
+
+    # state
+    r = run({"operation": "status"})
+    check(r.get("printer", {}).get("state") == "idle", "status printer", r)
+    check(r.get("questions", [{}])[0].get("id") == "a_test1", "status questions", r)
+    r = run({"operation": "status", "brief": True})
+    check(isinstance(r, str) and "OPEN PRINTER QUESTION a_test1" in r, "brief status", r)
+
+    # models
+    r = run({"operation": "search", "query": "pipe 20 mm"})
+    check(r["results"][0]["id"] == "123" and "pipe 20 mm" in r["results"][0]["title"], "search", r)
+    r = run({"operation": "details", "source": "printables", "id": "123"})
+    check(r.get("files", [{}])[0].get("name") == "hook.stl", "details", r)
+    r = run({"operation": "import", "source": "printables", "id": "123"})
+    check(r["imported"]["id"] == "m_cube" and posted("/models/import")[-1][2] == {"source": "printables", "id": "123"},
+          "import source/id", forge.calls[-1])
+    run({"operation": "import", "url": "https://example.com/thing"})
+    check(posted("/models/import")[-1][2] == {"url": "https://example.com/thing"}, "import url", forge.calls[-1])
+    stl = tmp / "part.stl"
+    stl.write_text("solid t\nendsolid t\n")
+    run({"operation": "import", "path": str(stl)})
+    check(posted("/models/upload") and posted("/models/upload")[-1][2].get("has_name"), "upload", forge.calls[-1])
+    run({"operation": "import", "path": str(tmp / "missing.stl")}, expect_ok=False)
+    r = run({"operation": "generate", "prompt": "a 20 mm cube"})
+    check(posted("/models/generate")[-1][2] == {"prompt": "a 20 mm cube", "engine": "openscad"}, "generate", r)
+    r = run({"operation": "design", "description": "a bracket for a 32 mm pipe, 5 mm thick", "name": "pipe bracket"})
+    check(posted("/models/generate")[-1][2] == {"prompt": "a bracket for a 32 mm pipe, 5 mm thick", "engine": "forma",
+                                                  "title": "pipe bracket"}
+          and r.get("designed", {}).get("id") == "m_design" and r.get("preview", {}).get("glb", "").endswith("/glb"),
+          "design", r)
+    script = "part bracket\n  box 40 20 5\n"
+    run({"operation": "design_script", "script": script})
+    check(posted("/models/generate")[-1][2] == {"script": script, "engine": "forma"}, "design_script", forge.calls[-1])
+    script_file = tmp / "bracket.forma"
+    script_file.write_text(script)
+    run({"operation": "design_script", "path": str(script_file), "name": "from file"})
+    check(posted("/models/generate")[-1][2] == {"script": script, "engine": "forma", "title": "from file"},
+          "design_script from a file", forge.calls[-1])
+    run({"operation": "design_script"}, expect_ok=False)
+    r = run({"operation": "design", "description": "a slow one"}, extra={"FORGE_TOOL_DESIGN_WAIT": "1"})
+    check(r.get("designed", {}).get("id") == "m_slow", "design outlasting the wait is found in /models", r)
+    r = run({"operation": "edit_design", "model_id": "m_cube", "instruction": "make the holes 5 mm"})
+    check(posted("/models/m_cube/transform")[-1][2] == {"ops": [{"op": "edit", "instruction": "make the holes 5 mm"}]}
+          and r["edited"]["version"] == 2, "edit_design", r)
+    r = run({"operation": "models"})
+    check(len(r["models"]) == 3, "models", r)
+    r = run({"operation": "analyze", "model_id": "m_cube"})
+    check(r["analysis"]["size"] == "20x20x10 mm" and r["analysis"]["fits_bed"] is True, "analyze", r)
+    r = run({"operation": "transform", "model_id": "m_cube",
+             "ops": [{"op": "scale", "factor": 1.5}, {"op": "emboss_text", "text": "Hi", "text_size_mm": 8}]})
+    sent = posted("/models/m_cube/transform")[-1][2]["ops"]
+    check(r["transformed"]["version"] == 2 and sent[1].get("size_mm") == 8 and "text_size_mm" not in sent[1],
+          "transform", sent)
+    run({"operation": "transform", "model_id": "m_cube", "op": "rotate", "axis": "z", "degrees": 90})
+    check(posted("/models/m_cube/transform")[-1][2] == {"ops": [{"op": "rotate", "axis": "z", "degrees": 90}]},
+          "transform flat", forge.calls[-1])
+    run({"operation": "transform", "model_id": "m_cube"}, expect_ok=False)
+    r = run({"operation": "undo", "model_id": "m_cube"})
+    check(r["undone"]["version"] == 1, "undo", r)
+    r = run({"operation": "explain", "model_id": "m_cube"})
+    check(r["model"]["parts"][0].get("function") == "holds things", "explain", r)
+
+    # slicing and printing
+    r = run({"operation": "slice", "model_id": "m_cube", "settings": {"layer_height": 0.2, "supports": True}})
+    call = posted("/models/m_cube/slice")[-1]
+    check(r.get("sliced", {}).get("id") == "g_new" and call[3].get("wait") == "1"
+          and call[2] == {"overrides": {"layer_height": 0.2, "supports": True}}, "slice", (r, call))
+    run({"operation": "slice", "model_id": "m_cube", "settings": {"walls": 3}}, expect_ok=False)
+    r = run({"operation": "gcodes", "model_id": "m_cube"})
+    check(r["gcodes"][0]["id"] == "g_new", "gcodes newest first", r)
+    r = run({"operation": "print", "gcode_id": "g_new"})
+    check(r.get("needs_confirmation") and "nozzle 200" in r.get("ask_user", "") and not posted("/jobs"),
+          "print asks first", r)
+    r = run({"operation": "print", "model_id": "m_cube", "confirmed": True})
+    check(posted("/jobs") and posted("/jobs")[-1][2] == {"gcode_id": "g_new"} and r["started"]["state"] == "starting",
+          "print confirmed", r)
+    forge.printer_state = "printing"
+    run({"operation": "print", "gcode_id": "g_new", "confirmed": True}, expect_ok=False)
+    check(len(posted("/jobs")) == 1, "no second job while printing", posted("/jobs"))
+    r = run({"operation": "pause", "note": "check it"})
+    check(r["paused"]["state"] == "paused" and posted("/jobs/current/pause")[-1][2] == {"reason": "check it"}, "pause", r)
+    run({"operation": "resume"})
+    check(posted("/jobs/current/resume"), "resume", forge.calls[-1])
+    r = run({"operation": "cancel"})
+    check(r.get("needs_confirmation") and not posted("/jobs/current/cancel"), "cancel asks first", r)
+    run({"operation": "cancel", "confirmed": True})
+    check(posted("/jobs/current/cancel"), "cancel confirmed", forge.calls[-1])
+    forge.printer_state = "idle"
+    r = run({"operation": "set", "fan_percent": 50, "speed_percent": 110})
+    check(posted("/printer/fan")[-1][2] == {"percent": 50.0} and posted("/printer/speed")[-1][2] == {"percent": 110.0},
+          "set fan/speed", r)
+    r = run({"operation": "set", "hotend": 200, "bed": 60})
+    check(r.get("needs_confirmation") and not posted("/printer/temperature"), "heating asks first", r)
+    run({"operation": "set", "hotend": 200, "bed": 60, "confirmed": True})
+    check(posted("/printer/temperature")[-1][2] == {"hotend": 200.0, "bed": 60.0}, "heating confirmed", forge.calls[-1])
+    run({"operation": "set", "hotend": 2000, "confirmed": True}, expect_ok=False)
+    run({"operation": "set", "hotend": 0})
+    check(posted("/printer/temperature")[-1][2] == {"hotend": 0.0}, "turning off needs no confirmation", forge.calls[-1])
+
+    # questions and camera
+    r = run({"operation": "attention"})
+    check(r["open_questions"][0]["options"] == ["resume", "cancel", "ignore"], "attention", r)
+    run({"operation": "answer", "action": "retry_check"}, expect_ok=False)   # not one of its options
+    r = run({"operation": "answer", "action": "resume", "note": "looks fine to me"})
+    check(r.get("answered") == "a_test1" and posted("/attention/a_test1/answer")[-1][2]
+          == {"action": "resume", "note": "looks fine to me", "by": "omarchy"}, "answer", r)
+    r = run({"operation": "snapshot"})
+    check(Path(r.get("saved", "/nonexistent")).read_bytes().startswith(b"\xff\xd8"), "snapshot saved", r)
+    r = run({"operation": "check"})
+    check(r.get("verdict") == "ok", "check", r)
+
+    # viewer
+    run({"operation": "viewer", "cmd": "rotate", "args": {"yaw": 90}})
+    check(posted("/viewer/command")[-1][2] == {"cmd": "rotate", "args": {"yaw": 90}, "target": "all"}, "viewer",
+          forge.calls[-1])
+    run({"operation": "viewer", "cmd": "explode", "amount": 0.6, "target": "tablet"})
+    check(posted("/viewer/command")[-1][2] == {"cmd": "explode", "args": {"amount": 0.6}, "target": "d1"},
+          "viewer flat args to a display kind", forge.calls[-1])
+    run({"operation": "viewer", "cmd": "dance"}, expect_ok=False)
+    run({"operation": "viewer", "cmd": "zoom", "args": {"factor": 2}, "target": "projector"}, expect_ok=False)
+
+    # displays: dry run first (nothing may be launched, loaded or sent)
+    commands_before = len(posted("/viewer/command"))
+    r = run({"operation": "show", "target": "all", "model_id": "m_cube"}, dry=True)
+    check(set(r.get("shown", {})) == {"pc", "tablet", "phone"} and "projector" not in r.get("shown", {}),
+          "show all (dry run) covers pc, tablet, phone", r)
+    check(not launches.exists() and not ha.services and not [c for c in flux.calls if c[0] == "share.url"],
+          "dry run touched nothing", (launches.exists(), ha.services, flux.calls))
+    check(len(posted("/viewer/command")) == commands_before + 1
+          and posted("/viewer/command")[-1][2]["args"] == {"model_id": "m_cube"}, "show loads the model",
+          forge.calls[-1])
+    run({"operation": "show", "target": "projector"}, dry=True)
+    check(not ha.services, "projector dry run", ha.services)
+
+    # displays for real, against the fakes
+    r = run({"operation": "show", "target": "pc", "model_id": "m_cube"}, extra={"FORGE_TOOL_DRY_RUN": "0"})
+    launched = launches.read_text() if launches.exists() else ""
+    check("display=pc" in launched and "model=m_cube" in launched and f"token={forge_token}" in launched,
+          "pc launch", launched)
+    check("<redacted>" in r.get("link", "") and forge_token not in json.dumps(r), "link redacted", r)
+    r = run({"operation": "hide", "target": "pc"})
+    check("closewindow address:0xabc" in (hypr_calls.read_text() if hypr_calls.exists() else ""), "hide pc", r)
+    r = run({"operation": "show", "target": "tablet", "gcode_id": "g_new"})
+    svc, data = ha.services[-1]
+    check(svc == "fully_kiosk/load_url" and data["device_id"] == "tabletdevice" and "display=tablet" in data["url"]
+          and "kiosk=1" in data["url"] and "gcode=g_new" in data["url"], "tablet load_url", ha.services)
+    r = run({"operation": "hide", "target": "tablet"})
+    check(ha.services[-1] == ("fully_kiosk/load_url", {"device_id": "tabletdevice", "url": "http://dashboard.test/home"}),
+          "tablet goes back to its previous page", ha.services[-1])
+    r = run({"operation": "hide", "target": "tablet"})
+    check(ha.services[-1] == ("button/press", {"entity_id": "button.tab_load_start_url"}),
+          "tablet start page when nothing is recorded", ha.services[-1])
+    r = run({"operation": "show", "target": "projector", "model_id": "m_cube"})
+    svc, data = ha.services[-1]
+    check(svc == "script/turn_on" and data["entity_id"] == "script.projector_show_url"
+          and "display=projector" in data["variables"]["url"] and "kiosk=1" in data["variables"]["url"],
+          "projector script", ha.services[-1])
+    count = len(ha.services)
+    run({"operation": "hide", "target": "projector"})
+    check(len(ha.services) == count, "hide projector leaves it on", ha.services[count:])
+    run({"operation": "hide", "target": "projector", "turn_off": True})
+    check(ha.services[-1] == ("media_player/turn_off", {"entity_id": "media_player.test_projector"}),
+          "projector off only when asked", ha.services[-1])
+    r = run({"operation": "show", "target": "phone", "model_id": "m_cube"})
+    shares = [c for c in flux.calls if c[0] == "share.url"]
+    check(len(shares) == 1 and shares[0][1]["device"] == "dev1" and "display=phone" in shares[0][1]["url"],
+          "phone link to the online phone only", flux.calls)
+
+    # failures and secrets
+    run({"operation": "status"}, expect_ok=False, extra={"FORGE_URL": "http://127.0.0.1:9"})
+    check("unreachable" in outputs[-1], "unreachable message", outputs[-1])
+    run({"operation": "fly"}, expect_ok=False)
+    check(forge.unauthorized == 0 and ha.unauthorized == 0, "every call authenticated",
+          (forge.unauthorized, ha.unauthorized))
+    leaked = [o for o in outputs if forge_token in o or ha_token in o]
+    check(not leaked, "no token in any output", leaked[:1])
+
+    forge_srv.shutdown()
+    ha_srv.shutdown()
+    if FAILURES:
+        print(f"{len(FAILURES)} check(s) failed:\n- " + "\n- ".join(FAILURES))
+        return 1
+    print(f"ok: {len(outputs)} tool runs against fake Forge, Home Assistant, Flux and desktop")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,431 @@
+{
+  "name": "forge",
+  "description": "3D printing through Forge, the user's fabrication server: design a custom part from a description (design, edit_design; Forma CAD), find models online (search, details, import), change a model (transform, undo), explain its parts, slice it, start, pause, resume or cancel prints, tune temperatures, fan and speed, look at the print through its camera (snapshot, check), answer the printer's questions (attention, answer) and drive the 3D viewer (viewer: rotate, view, zoom, explode, focus a part, layers, modes, captions) on the PC, the wall tablet, the projector or the phone (show, hide). For any 3D-printing or design request follow the 3d-printing skill. Safety: start a print or heat up only after the user said yes (confirmed true); cancel only when the user asked; when the printer asks something, tell the user and pass their answer with operation answer.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "operation": {
+        "type": "string",
+        "enum": [
+          "status",
+          "attention",
+          "answer",
+          "search",
+          "details",
+          "import",
+          "generate",
+          "design",
+          "design_script",
+          "edit_design",
+          "models",
+          "model",
+          "analyze",
+          "transform",
+          "undo",
+          "explain",
+          "profiles",
+          "slice",
+          "gcodes",
+          "print",
+          "pause",
+          "resume",
+          "cancel",
+          "set",
+          "snapshot",
+          "check",
+          "viewer",
+          "show",
+          "hide"
+        ],
+        "description": "status: printer, job, open questions, camera watch, what the viewer shows. attention: the printer's open questions. answer: reply to one (action). search: models online (query). details: one search result's files (source, id). import: add a model to the library (source+id, or url, or a local path). design: design a new part with Forma from a description (description, name). design_script: build a Forma-Pipe script written by you or a coding task (script or path). edit_design: change a designed part (model_id, instruction). generate: make a model with OpenSCAD instead (prompt). models: the library. model: one model with its parts. analyze: size, fit, time, filament, problems. transform: change a model (ops); undo: back one version. explain: name and explain each part. profiles: slicer profiles. slice: make G-code (model_id, profile, settings). gcodes: sliced files. print: start one (gcode_id; confirmed). pause/resume/cancel the current print. set: hotend, bed, fan_percent, speed_percent, flow_percent. snapshot: a camera photo. check: the vision model judges the print now. viewer: a command to the 3D viewer (cmd, args, target). show: open the viewer on a display (target, model_id or gcode_id). hide: take it off a display."
+      },
+      "query": {
+        "type": "string",
+        "description": "For search: what to look for, in English (e.g. 'wall hook for 20 mm pipe')."
+      },
+      "source": {
+        "type": "string",
+        "enum": [
+          "all",
+          "printables",
+          "thingiverse",
+          "myminifactory"
+        ],
+        "description": "For search (default all), details and import: the site of the result."
+      },
+      "id": {
+        "type": "string",
+        "description": "For details/import: the search result's id."
+      },
+      "file_index": {
+        "type": "integer",
+        "description": "For import: which file of the result (from details); default the main one."
+      },
+      "url": {
+        "type": "string",
+        "description": "For import: a model page or file URL instead of source+id."
+      },
+      "path": {
+        "type": "string",
+        "description": "For import: a local .stl/.3mf/.obj/.step/.scad file to upload. For design_script: a local Forma-Pipe script file instead of script."
+      },
+      "prompt": {
+        "type": "string",
+        "description": "For generate: what to make, with every size the user gave (e.g. 'a 60 mm cable clip for a 12 mm cable, 3 mm thick')."
+      },
+      "description": {
+        "type": "string",
+        "description": "For design: what to make and what it is for, with every size the user gave (e.g. 'a wall bracket for a 32 mm pipe, two 4 mm screw holes 50 mm apart, 5 mm thick')."
+      },
+      "name": {
+        "type": "string",
+        "description": "For design/design_script: a short name for the new model."
+      },
+      "script": {
+        "type": "string",
+        "description": "For design_script: the whole Forma-Pipe script (see `forma spec`)."
+      },
+      "instruction": {
+        "type": "string",
+        "description": "For edit_design: the change in the user's words, with sizes (e.g. 'make the holes 5 mm and the arm 10 mm longer')."
+      },
+      "model_id": {
+        "type": "string",
+        "description": "The model (m_...) for model/analyze/transform/undo/edit_design/explain/slice, for show, or for print (its newest G-code)."
+      },
+      "ops": {
+        "type": "array",
+        "description": "For transform, applied in order: scale {factor} or {size_mm:{x,y,z}}; rotate {axis, degrees}; mirror {axis}; lay_flat; center; cut {axis, at_mm, keep: below|above|both}; repair; hollow {wall_mm}; drill {diameter_mm, axis, at:[x,y]}; emboss_text {text, face, depth_mm, text_size_mm}; set_param {name, value} and edit {instruction} for generated models.",
+        "items": {
+          "type": "object",
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "scale",
+                "rotate",
+                "mirror",
+                "lay_flat",
+                "center",
+                "cut",
+                "repair",
+                "hollow",
+                "drill",
+                "emboss_text",
+                "set_param",
+                "edit"
+              ]
+            },
+            "factor": {
+              "type": "number"
+            },
+            "size_mm": {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "z": {
+                  "type": "number"
+                }
+              }
+            },
+            "uniform": {
+              "type": "boolean"
+            },
+            "axis": {
+              "type": "string",
+              "enum": [
+                "x",
+                "y",
+                "z"
+              ]
+            },
+            "degrees": {
+              "type": "number"
+            },
+            "at_mm": {
+              "type": "number"
+            },
+            "keep": {
+              "type": "string",
+              "enum": [
+                "below",
+                "above",
+                "both"
+              ]
+            },
+            "wall_mm": {
+              "type": "number"
+            },
+            "diameter_mm": {
+              "type": "number"
+            },
+            "at": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            "text": {
+              "type": "string"
+            },
+            "face": {
+              "type": "string",
+              "enum": [
+                "top",
+                "bottom",
+                "front",
+                "back",
+                "left",
+                "right"
+              ]
+            },
+            "depth_mm": {
+              "type": "number"
+            },
+            "text_size_mm": {
+              "type": "number"
+            },
+            "name": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            },
+            "instruction": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ]
+        }
+      },
+      "profile": {
+        "type": "string",
+        "description": "For slice: a profile id from profiles (default the printer's)."
+      },
+      "settings": {
+        "type": "object",
+        "description": "For slice: only what the user asked to change.",
+        "properties": {
+          "layer_height": {
+            "type": "number"
+          },
+          "infill_percent": {
+            "type": "number"
+          },
+          "supports": {
+            "type": "boolean"
+          },
+          "brim": {
+            "type": "boolean"
+          },
+          "nozzle_temp": {
+            "type": "number"
+          },
+          "bed_temp": {
+            "type": "number"
+          }
+        }
+      },
+      "gcode_id": {
+        "type": "string",
+        "description": "For print and show: the sliced file (g_...)."
+      },
+      "confirmed": {
+        "type": "boolean",
+        "description": "For print, heating with set, and cancel: true only after the user clearly said yes to exactly this. Without it the tool only returns the question to ask."
+      },
+      "hotend": {
+        "type": "number",
+        "description": "For set: nozzle target in °C (0 = off)."
+      },
+      "bed": {
+        "type": "number",
+        "description": "For set: bed target in °C (0 = off)."
+      },
+      "fan_percent": {
+        "type": "number",
+        "description": "For set: part cooling fan 0-100."
+      },
+      "speed_percent": {
+        "type": "number",
+        "description": "For set: print speed factor, 100 = normal."
+      },
+      "flow_percent": {
+        "type": "number",
+        "description": "For set: extrusion flow factor, 100 = normal."
+      },
+      "attention_id": {
+        "type": "string",
+        "description": "For answer: the question (a_...); may be left out when only one is open."
+      },
+      "action": {
+        "type": "string",
+        "enum": [
+          "resume",
+          "cancel",
+          "ignore",
+          "retry_check",
+          "custom"
+        ],
+        "description": "For answer: the user's answer to the printer's question."
+      },
+      "note": {
+        "type": "string",
+        "description": "For answer/pause/cancel: the user's words, kept with the job."
+      },
+      "camera_id": {
+        "type": "string",
+        "description": "For snapshot: a camera (default the print camera)."
+      },
+      "cmd": {
+        "type": "string",
+        "enum": [
+          "load_model",
+          "load_gcode",
+          "live",
+          "rotate",
+          "set_view",
+          "zoom",
+          "explode",
+          "focus_part",
+          "isolate_part",
+          "show_all",
+          "highlight_part",
+          "layer",
+          "mode",
+          "auto_rotate",
+          "annotate",
+          "reset",
+          "scan",
+          "say"
+        ],
+        "description": "For viewer: the command."
+      },
+      "args": {
+        "type": "object",
+        "description": "For viewer: rotate {yaw, pitch, roll} degrees, relative; set_view {preset: front|back|left|right|top|bottom|iso}; zoom {factor} (>1 closer); explode {amount 0-1}; focus_part/isolate_part/highlight_part {part_id}; layer {index} or {fraction 0-1}; mode {mode: hologram|solid|xray|wireframe|toolpath|live}; auto_rotate {on, speed}; annotate {on}; say {text}; load_model {model_id}; load_gcode {gcode_id}.",
+        "properties": {
+          "yaw": {
+            "type": "number"
+          },
+          "pitch": {
+            "type": "number"
+          },
+          "roll": {
+            "type": "number"
+          },
+          "preset": {
+            "type": "string",
+            "enum": [
+              "front",
+              "back",
+              "left",
+              "right",
+              "top",
+              "bottom",
+              "iso"
+            ]
+          },
+          "factor": {
+            "type": "number"
+          },
+          "amount": {
+            "type": "number"
+          },
+          "part_id": {
+            "type": "string"
+          },
+          "index": {
+            "type": "integer"
+          },
+          "fraction": {
+            "type": "number"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "hologram",
+              "solid",
+              "xray",
+              "wireframe",
+              "toolpath",
+              "live"
+            ]
+          },
+          "on": {
+            "type": "boolean"
+          },
+          "speed": {
+            "type": "number"
+          },
+          "text": {
+            "type": "string"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "gcode_id": {
+            "type": "string"
+          }
+        }
+      },
+      "target": {
+        "type": "string",
+        "enum": [
+          "pc",
+          "tablet",
+          "projector",
+          "phone",
+          "all"
+        ],
+        "description": "For show/hide: which display (all = pc, tablet and phone; the projector only by name). For viewer: one display kind, default all."
+      },
+      "kiosk": {
+        "type": "boolean",
+        "description": "For show: full-screen viewer without controls (always on the tablet and projector)."
+      },
+      "turn_off": {
+        "type": "boolean",
+        "description": "For hide on the projector: also switch the projector off. Only when the user asked for that."
+      },
+      "limit": {
+        "type": "integer",
+        "description": "For search/models/gcodes: how many (default 8-15)."
+      },
+      "brief": {
+        "type": "boolean",
+        "description": "For status: one short line."
+      }
+    },
+    "required": [
+      "operation"
+    ]
+  },
+  "read_operations": [
+    "status",
+    "attention",
+    "search",
+    "details",
+    "models",
+    "model",
+    "analyze",
+    "profiles",
+    "gcodes",
+    "snapshot",
+    "check"
+  ],
+  "context": {
+    "args": {
+      "operation": "status",
+      "brief": true
+    }
+  },
+  "sandbox": false
+}

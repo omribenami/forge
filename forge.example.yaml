@@ -1,0 +1,81 @@
+# Forge settings (src/forge/config.py). Copy to forge.yaml, or for Docker to config/forge.yaml next
+# to deploy/compose.yaml (mounted at /config/forge.yaml). Anything left out keeps its default.
+#
+# Secrets never go in this file: each one is a *_file path (relative paths resolve against this
+# file's folder; in Docker use /config/secrets/<name>, mode 600). The file can be shown or logged.
+
+host: 0.0.0.0
+port: 8484
+# How phones, tablets and the assistant reach Forge (links in notifications), e.g.
+# http://printer-host.local:8484. Empty: the address a request came in on.
+public_url: ""
+data_dir: /data                     # Docker volume; outside Docker e.g. ./data
+# With a token every /api call needs "Authorization: Bearer <token>" (or ?token=); GET /api/health
+# stays open. Empty: open to the local network.
+api_token_file: ""                  # e.g. /config/secrets/api-token
+
+printer:
+  backend: marlin                   # marlin (USB serial) | octoprint | moonraker | simulator
+  name: BIQU B1
+  # auto scans /dev/serial/by-id, ttyUSB*, ttyACM*. A by-id path never changes when the printer is
+  # re-plugged: /dev/serial/by-id/usb-<maker>_<board>_<serial>-if00
+  port: auto
+  baud: auto                        # tries 115200 and 250000
+  bed: {x: 235, y: 235, z: 270}     # build volume, mm
+  octoprint_url: ""                 # backend octoprint
+  octoprint_api_key_file: ""
+  moonraker_url: ""                 # backend moonraker (Klipper)
+  simulator_speed: 50               # backend simulator: time multiplier
+
+slicer:
+  binary: prusa-slicer
+  profiles_dir: /app/profiles       # the image ships profiles/ here; outside Docker: profiles
+  default_profile: biqu-b1          # profiles/<id>.ini
+
+ai:                                 # any OpenAI-compatible chat completions API
+  base_url: https://ai-gateway.vercel.sh/v1
+  api_key_file: ""                  # e.g. /config/secrets/ai-gateway-key; or env FORGE_AI_API_KEY
+  api_key_env: FORGE_AI_API_KEY
+  text_model: anthropic/claude-sonnet-5.5     # writes OpenSCAD / Forma, names and explains parts
+  vision_model: anthropic/claude-sonnet-5.5   # judges the camera picture during a print
+  timeout_s: 90
+
+vision:
+  enabled: true
+  camera_id: ""                     # the camera that watches the print (an id below)
+  interval_s: 60                    # seconds between checks while printing
+  pause_threshold: 0.8              # failure confidence that pauses the print and asks the user
+  warn_threshold: 0.5               # confidence that only warns
+  first_check_after_layers: 2
+  timelapse: true
+  cameras: []
+  # - id: printer
+  #   name: Printer camera
+  #   kind: http                    # http (snapshot URL) | mjpeg | rtsp | frigate | v4l2 | simulator
+  #   url: http://camera.local/snapshot.jpg
+  #   rotate: 0                     # 0 | 90 | 180 | 270
+  #   auth_file: ""                 # optional file holding "user:password"
+  # - id: frigate-cam
+  #   kind: frigate                 # a camera already in Frigate: <url>/api/<frigate_camera>/latest.jpg
+  #   url: http://host.docker.internal:5000     # Frigate on the same host (compose maps the name)
+  #   frigate_camera: printer
+  # - id: usb
+  #   kind: v4l2                    # a USB webcam on the printer host (compose allows /dev/video*)
+  #   url: /dev/video0
+
+# Where Forge itself sends a notice (a print needs the user, a print finished). The Omarchy bridge
+# (integrations/omarchy/bridge) needs no entry here: it subscribes to /api/ws.
+notify: []
+  # - kind: ntfy
+  #   url: https://ntfy.sh
+  #   topic: my-forge-topic
+  # - kind: homeassistant
+  #   url: http://homeassistant.local:8123
+  #   service: notify.mobile_app_my_phone
+  #   token_file: /config/secrets/ha-token
+  # - kind: webhook
+  #   url: http://my-service.local/forge-events
+
+sources:                            # optional API keys for model sites (Printables needs none)
+  thingiverse_token_file: ""
+  myminifactory_key_file: ""

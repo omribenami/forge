@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Test of forge-omarchy-bridge against fakes only: a fake Forge (HTTP + WebSocket), a fake Omarchy
+control socket and a fake Flux daemon. Nothing real is reached. Exit 0 = every check passed."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BRIDGE = HERE / "forge-omarchy-bridge"
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+JPEG_A1 = b"\xff\xd8\xff\xe0snapshot-of-a1\xff\xd9"
+JPEG_CAM = b"\xff\xd8\xff\xe0camera-now\xff\xd9"
+FAILURES: list[str] = []
+
+
+def check(cond: bool, what: str, detail: object = "") -> None:
+    if not cond:
+        FAILURES.append(f"{what}: {detail}"[:700])
+
+
+def frame(text: str, op: int = 0x1, fin: bool = True) -> bytes:
+    data = text.encode()
+    n = len(data)
+    head = bytes([(0x80 if fin else 0) | op])
+    if n < 126:
+        head += bytes([n])
+    elif n < 65536:
+        head += bytes([126]) + struct.pack("!H", n)
+    else:
+        head += bytes([127]) + struct.pack("!Q", n)
+    return head + data
+
+
+def msg(kind: str, data) -> str:
+    return json.dumps({"type": kind, "data": data, "ts": time.time()})
+
+
+def attention(aid, kind="print_failure", snapshot=None, job="j_1", status="open", answer=None):
+    return {"id": aid, "kind": kind, "job_id": job, "title": f"Question {aid}", "message": f"Message of {aid}.",
+            "snapshot_url": snapshot, "status": status, "answer": answer, "created_at": 1,
+            "options": [{"action": "resume", "label": "Resume"}, {"action": "cancel", "label": "Cancel"}]}
+
+
+class FakeForge:
+    def __init__(self, token: str):
+        self.token = token
+        self.scenario: list = []        # what the WebSocket sends: bytes, or a number of seconds to wait
+        self.auth: list[str] = []
+
+    def start(self):
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                fake.auth.append(self.headers.get("Authorization") or "")
+                if self.path.startswith("/api/ws"):
+                    return self.websocket()
+                body = {"/api/snapshots/a1.jpg": JPEG_A1,
+                        "/api/vision/status": json.dumps({"enabled": True, "camera_id": "cam 1"}).encode(),
+                        "/api/vision/cameras/cam%201/snapshot.jpg": JPEG_CAM}.get(self.path)
+                self.send_response(200 if body else 404)
+                self.send_header("Content-Length", str(len(body or b"")))
+                self.end_headers()
+                self.wfile.write(body or b"")
+
+            def websocket(self):
+                key = self.headers.get("Sec-WebSocket-Key", "")
+                accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+                self.send_response(101)
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept)
+                self.end_headers()
+                self.wfile.flush()
+                for step in list(fake.scenario):
+                    if isinstance(step, (int, float)):
+                        time.sleep(step)
+                    else:
+                        self.connection.sendall(step)
+                self.connection.settimeout(0.5)
+                end = time.monotonic() + 30
+                while time.monotonic() < end:   # hold the connection, answer pings, until the bridge leaves
+                    try:
+                        head = self.connection.recv(2)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        return
+                    if len(head) < 2:
+                        return
+                    n = head[1] & 0x7F
+                    rest = self.connection.recv(4 + n)
+                    if head[0] & 0x0F == 0x8:
+                        return
+                    if head[0] & 0x0F == 0x9:
+                        mask, payload = rest[:4], rest[4:]
+                        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                        self.connection.sendall(bytes([0x8A, len(payload)]) + payload)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+
+class FakeUnixServer:
+    """The Omarchy control socket (one line in, one line out) or fluxd (JSON lines)."""
+
+    def __init__(self, path: str, answer):
+        self.calls: list = []
+        self.answer = answer
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(path)
+        self.sock.listen(8)
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+
+    def serve(self, conn):
+        with conn, conn.makefile("rb") as reader:
+            for line in reader:
+                reply = self.answer(self, line.decode().rstrip("\n"))
+                conn.sendall(json.dumps(reply).encode() + b"\n")
+
+
+def omarchy_ok(server, line):
+    command, _, argument = line.partition(" ")
+    server.calls.append((command, json.loads(argument)))
+    return {"ok": True, "accepted": True}
+
+
+def omarchy_old(server, line):
+    server.calls.append((line.partition(" ")[0], None))
+    return {"error": "Unknown assistant command"}
+
+
+def fluxd(server, line):
+    req = json.loads(line)
+    server.calls.append((req["method"], req.get("params") or {}))
+    result = {"devices": [{"id": "dev1", "name": "Phone", "paired": True, "online": True}]} \
+        if req["method"] == "state" else {}
+    return {"id": req["id"], "result": result}
+
+
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="forge-bridge-test-"))
+    runtime = tmp / "runtime"
+    runtime.mkdir()
+    token = secrets.token_hex(16)
+    forge = FakeForge(token)
+    url = forge.start()
+    config = tmp / "config.json"
+    config.write_text(json.dumps({"forge_url": url, "chat": "3D printer", "finished_grace_s": 0.3}))
+    env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), FORGE_API_TOKEN=token,
+               FORGE_BRIDGE_STATE_DIR=str(tmp / "state"), FORGE_BRIDGE_CACHE_DIR=str(tmp / "cache"),
+               FLUX_SOCKET=str(runtime / "fluxd.sock"), PATH=f"{tmp / 'bin'}:{os.environ.get('PATH', '')}")
+    (tmp / "bin").mkdir()
+    (tmp / "bin" / "secret-tool").write_text("#!/bin/sh\nexit 1\n")   # never the real keyring
+    (tmp / "bin" / "secret-tool").chmod(0o755)
+    flux = FakeUnixServer(str(runtime / "fluxd.sock"), fluxd)
+    outputs = []
+
+    def run_bridge(seconds: float):
+        done = subprocess.run([sys.executable, str(BRIDGE), "--config", str(config), "--run-for", str(seconds)],
+                              capture_output=True, text=True, env=env, timeout=seconds + 30)
+        outputs.append(done.stdout + done.stderr)
+        check(done.returncode == 0, "bridge exit", done.stdout + done.stderr)
+
+    # 1. Questions, a finished print, answers elsewhere.
+    hello = msg("hello", {"printer": {"state": "paused"}, "job": None,
+                          "attention": [attention("a_1", snapshot="/api/snapshots/a1.jpg")]})
+    raw = frame(hello)
+    forge.scenario = [
+        frame(hello[:40], fin=False) + frame(hello[40:], op=0x0)[:5], 1.5,   # fragmented, split by a pause
+        frame(hello[40:], op=0x0)[5:],
+        frame(msg("attention.new", attention("a_2", kind="needs_input"))),
+        frame(msg("job.finished", {"id": "j_1", "name": "bracket", "state": "done", "elapsed_s": 4980})),
+        frame(msg("attention.new", attention("a_3", kind="done", job="j_2"))),
+        frame(msg("job.finished", {"id": "j_2", "name": "cube", "state": "done"})),
+        frame(msg("attention.answered", attention("a_1", status="answered", answer={"action": "resume", "by": "hud"}))),
+        frame(msg("attention.answered", attention("a_2", status="answered", answer={"action": "cancel", "by": "omarchy"}))),
+    ]
+    check(len(raw) > 40, "hello is long enough to split")
+    omarchy = FakeUnixServer(str(runtime / "omarchy-ai-control.sock"), omarchy_ok)
+    run_bridge(6)
+    notices = {n["key"]: n for c, n in omarchy.calls if c == "notify"}
+    check(set(notices) == {"attention:a_1", "attention:a_2", "attention:a_3", "job:j_1:done", "answered:a_1"},
+          "the notices sent", sorted(notices))
+    a1 = notices.get("attention:a_1", {})
+    check(a1.get("urgent") is True and a1.get("chat") == "3D printer" and a1.get("source") == "forge"
+          and "Answer: resume, cancel." in a1.get("body", ""), "question notice", a1)
+    check(a1.get("image") and Path(a1["image"]).read_bytes() == JPEG_A1, "question photo", a1.get("image"))
+    a2 = notices.get("attention:a_2", {})
+    check(a2.get("image") and Path(a2["image"]).read_bytes() == JPEG_CAM, "camera photo when none came", a2)
+    check(notices.get("attention:a_3", {}).get("urgent") is False, "a done question is not urgent")
+    finished = notices.get("job:j_1:done", {})
+    check("bracket finished after 1h23m" in finished.get("body", ""), "finished notice", finished)
+    check(notices.get("answered:a_1", {}).get("channels") == ["chat"], "answered elsewhere: chat only",
+          notices.get("answered:a_1"))
+    check(all(a == f"Bearer {token}" for a in forge.auth) and forge.auth, "every request carries the token",
+          forge.auth)
+
+    # 2. A restart with the same question still open says nothing new.
+    forge.scenario = [frame(hello)]
+    before = len(omarchy.calls)
+    run_bridge(2.5)
+    check(len(omarchy.calls) == before, "a restart repeats nothing", omarchy.calls[before:])
+
+    # 3. An Omarchy without the notify hook: Flux directly, with the photo.
+    omarchy.sock.close()
+    (runtime / "omarchy-ai-control.sock").unlink()
+    old = FakeUnixServer(str(runtime / "omarchy-ai-control.sock"), omarchy_old)
+    forge.scenario = [frame(msg("attention.new", attention("a_9", snapshot="/api/snapshots/a1.jpg")))]
+    run_bridge(3)
+    methods = [m for m, _ in flux.calls]
+    sent = [p for m, p in flux.calls if m == "notify.send"]
+    files = [p for m, p in flux.calls if m == "share.files"]
+    check(old.calls and sent and sent[0]["title"] == "Forge · 3D printer: Question a_9" and files
+          and Path(files[0]["paths"][0]).read_bytes() == JPEG_A1, "Flux fallback", (methods, sent, files))
+
+    # 4. Forge down: it keeps trying and stops cleanly.
+    forge.server.shutdown()
+    forge.server.server_close()
+    run_bridge(2)
+    check(any("not reachable" in o for o in outputs[-1:]), "says Forge is unreachable", outputs[-1])
+    leaked = [o for o in outputs if token in o]
+    check(not leaked, "no token in the bridge's output", leaked[:1])
+
+    if FAILURES:
+        print(f"{len(FAILURES)} check(s) failed:\n- " + "\n- ".join(FAILURES))
+        return 1
+    print("ok: bridge questions, photos, finished prints, restart, Flux fallback and reconnect")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

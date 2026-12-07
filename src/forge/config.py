@@ -53,6 +53,7 @@ class CameraConfig(BaseModel):
     url: str = ""                       # http/mjpeg/rtsp url, frigate base url, or /dev/videoN
     frigate_camera: str = ""
     rotate: int = 0                     # 0/90/180/270
+    view: str = ""                      # "top" / "front" / "iso" angle hint for the vision judge; others ignored
     auth_file: str = ""                 # optional "user:password" file
 
 

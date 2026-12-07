@@ -1,0 +1,1065 @@
+#!/usr/bin/env python3
+"""forge: one Omarchy user tool for a Forge fabrication server.
+
+Reads its JSON arguments on stdin and prints a short JSON result for the assistant (exit 0), or
+one line saying why it failed (exit 1). Python standard library only.
+
+Settings: config.json next to this file (FORGE_TOOL_CONFIG overrides the path), see
+config.example.json. Secrets never live there: the Forge API token and the Home Assistant token
+come from the local keyring (`secret-tool lookup <attributes>`), a token file, or the environment,
+and are never printed. Display links that carry the token are shown redacted.
+
+FORGE_TOOL_DRY_RUN=1: show/hide only report what they would do (no window, no tablet, projector
+or phone push). The Forge API itself is still called.
+"""
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DRY = os.environ.get("FORGE_TOOL_DRY_RUN") == "1"
+
+DISPLAYS = ("pc", "tablet", "projector", "phone")
+ALL_DISPLAYS = ("pc", "tablet", "phone")   # "all" never wakes the projector: name it to use it
+VIEWER_COMMANDS = {
+    "load_model", "load_gcode", "live", "rotate", "set_view", "zoom", "explode", "focus_part",
+    "isolate_part", "show_all", "highlight_part", "layer", "mode", "auto_rotate", "annotate", "reset",
+    "scan", "say",
+}
+VIEWER_ARGS = ("yaw", "pitch", "roll", "preset", "factor", "amount", "part_id", "index", "fraction", "mode", "on",
+               "speed", "text", "model_id", "gcode_id")
+ANSWERS = ("resume", "cancel", "ignore", "retry_check", "custom")
+SLICE_SETTINGS = ("layer_height", "infill_percent", "supports", "brim", "nozzle_temp", "bed_temp")
+# Plausible values only: a misheard "two thousand degrees" is refused, not sent.
+LIMITS = {"hotend": (0, 300), "bed": (0, 120), "fan_percent": (0, 100), "speed_percent": (10, 300),
+          "flow_percent": (50, 200)}
+SLICE_WAIT_S = 100      # the assistant waits at most this long for G-code (its tool timeout is 120 s)
+EXPLAIN_WAIT_S = 60
+
+
+class Fail(Exception):
+    """A message for the assistant; the tool exits 1."""
+
+
+# ------------------------------------------------------------------ settings and secrets
+def load_config() -> dict:
+    path = Path(os.environ.get("FORGE_TOOL_CONFIG") or HERE / "config.json")
+    try:
+        cfg = json.loads(path.read_text())
+    except FileNotFoundError:
+        raise Fail(f"no settings: create {path} with forge_url (see config.example.json)") from None
+    except ValueError as exc:
+        raise Fail(f"{path} is not valid JSON: {exc}") from None
+    url = str(os.environ.get("FORGE_URL") or cfg.get("forge_url") or "").rstrip("/")
+    if not re.match(r"^https?://[^/\s]+$", url):
+        raise Fail("forge_url in config.json must look like http://host:8484")
+    cfg["forge_url"] = url
+    return cfg
+
+
+def keyring(attributes) -> str:
+    if not isinstance(attributes, dict) or not attributes or not shutil.which("secret-tool"):
+        return ""
+    argv = ["secret-tool", "lookup"]
+    for key, value in attributes.items():
+        argv += [str(key), str(value)]
+    try:
+        got = subprocess.run(argv, capture_output=True, text=True, timeout=8)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return got.stdout.strip() if got.returncode == 0 else ""
+
+
+def secret(section: dict, env: str = "") -> str:
+    """env, then token_file, then token_keyring."""
+    if env and os.environ.get(env):
+        return os.environ[env].strip()
+    path = section.get("token_file")
+    if path:
+        try:
+            return Path(os.path.expanduser(str(path))).read_text().strip()
+        except OSError:
+            pass
+    return keyring(section.get("token_keyring"))
+
+
+def state_dir() -> Path:
+    base = os.environ.get("FORGE_TOOL_STATE_DIR") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "forge-omarchy")
+    path = Path(base)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def read_state() -> dict:
+    try:
+        data = json.loads((state_dir() / "state.json").read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(data: dict) -> None:
+    path = state_dir() / "state.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1))
+    tmp.replace(path)
+
+
+# ------------------------------------------------------------------ HTTP
+def _error_text(raw: bytes) -> str:
+    text = raw[:600].decode(errors="replace")
+    try:
+        detail = json.loads(text).get("detail", text)
+    except (ValueError, AttributeError):
+        return text.strip()
+    if isinstance(detail, list):   # FastAPI validation errors
+        return "; ".join(f"{'.'.join(map(str, d.get('loc', [])[1:]))}: {d.get('msg')}" for d in detail
+                         if isinstance(d, dict)) or text
+    return str(detail)
+
+
+class Forge:
+    def __init__(self, cfg: dict, timeout: float = 20):
+        self.base = cfg["forge_url"]
+        self.token = secret(cfg, "FORGE_API_TOKEN")
+        self.timeout = timeout
+
+    def request(self, method: str, path: str, body=None, *, query=None, timeout=None, raw=False,
+                data: bytes | None = None, content_type: str = ""):
+        url = self.base + "/api" + path
+        if query:
+            url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v not in (None, "")})
+        headers = {"Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        if body is not None:
+            data, content_type = json.dumps(body).encode(), "application/json"
+        if content_type:
+            headers["Content-Type"] = content_type
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as response:
+                payload = response.read()
+        except urllib.error.HTTPError as exc:
+            raise Fail(f"Forge refused {method} {path} (HTTP {exc.code}): {_error_text(exc.read())}") from None
+        except socket.timeout:
+            raise TimeoutError(f"{method} {path}") from None
+        except (urllib.error.URLError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, socket.timeout):
+                raise TimeoutError(f"{method} {path}") from None
+            raise Fail(f"Forge is unreachable at {self.base}: {reason}") from None
+        if raw:
+            return payload
+        if not payload:
+            return None
+        try:
+            return json.loads(payload)
+        except ValueError:
+            raise Fail(f"Forge answered {path} with something that is not JSON") from None
+
+    def get(self, path, **kw):
+        return self.request("GET", path, **kw)
+
+    def post(self, path, body=None, **kw):
+        return self.request("POST", path, {} if body is None else body, **kw)
+
+
+def q(value) -> str:
+    return urllib.parse.quote(str(value), safe="")
+
+
+# ------------------------------------------------------------------ formatting
+def duration(seconds) -> str | None:
+    if seconds in (None, ""):
+        return None
+    seconds = int(float(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes = rest // 60
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    return f"{minutes}m" if minutes else f"{seconds}s"
+
+
+def temp(t) -> str | None:
+    if not isinstance(t, dict):
+        return None
+    actual, target = t.get("actual"), t.get("target")
+    if actual is None:
+        return None
+    return f"{round(actual)}/{round(target or 0)}°C"
+
+
+def pct(x) -> str | None:
+    return None if x is None else f"{round(float(x) * 100)}%"
+
+
+def clean(d: dict) -> dict:
+    return {k: v for k, v in d.items() if v not in (None, "", [], {})}
+
+
+def job_brief(job) -> dict | None:
+    if not isinstance(job, dict):
+        return None
+    layer = f"{(job.get('layer') or 0) + 1}/{job.get('layer_count')}" if job.get("layer_count") else None  # Forge layers are 0-based
+    return clean({"id": job.get("id"), "name": job.get("name"), "state": job.get("state"),
+                  "progress": pct(job.get("progress")), "layer": layer, "elapsed": duration(job.get("elapsed_s")),
+                  "remaining": duration(job.get("remaining_s")), "paused_reason": job.get("paused_reason"),
+                  "gcode_id": job.get("gcode_id")})
+
+
+def printer_brief(p) -> dict:
+    p = p if isinstance(p, dict) else {}
+    temps = p.get("temps") or {}
+    return clean({"state": p.get("state"), "connected": p.get("connected"), "hotend": temp(temps.get("hotend")),
+                  "bed": temp(temps.get("bed")), "fan": p.get("fan_percent"), "speed": p.get("speed_percent"),
+                  "flow": p.get("flow_percent"),
+                  "message": p.get("message") if p.get("state") in ("error", "offline") else None})
+
+
+def attention_brief(a: dict) -> dict:
+    return clean({"id": a.get("id"), "kind": a.get("kind"), "title": a.get("title"), "message": a.get("message"),
+                  "options": [o.get("action") for o in a.get("options") or [] if isinstance(o, dict)],
+                  "snapshot": "yes" if a.get("snapshot_url") else None})
+
+
+def bbox_text(b) -> str | None:
+    if isinstance(b, dict) and {"x", "y", "z"} <= set(b):
+        return "x".join(f"{float(b[k]):.0f}" for k in "xyz") + " mm"
+    return None
+
+
+def model_brief(m, parts: bool = False) -> dict:
+    m = m if isinstance(m, dict) else {}
+    a = m.get("analysis") or {}
+    out = {"id": m.get("id"), "title": m.get("title"), "source": m.get("source"), "version": m.get("version"),
+           "author": m.get("author"), "license": m.get("license")}
+    if a:
+        out.update({"size": bbox_text(a.get("bbox_mm")), "fits_bed": a.get("fits_bed"),
+                    "est_print": duration((a.get("est_print_minutes") or 0) * 60) if a.get("est_print_minutes") else None,
+                    "est_filament_g": a.get("est_filament_g"),
+                    "issues": [i.get("text") for i in a.get("issues") or []
+                               if isinstance(i, dict) and i.get("level") in ("warn", "error")][:4]})
+    plist = m.get("parts") or []
+    if parts:
+        out["parts"] = [clean({"id": p.get("id"), "name": p.get("name"), "function": p.get("function"),
+                               "description": p.get("description"), "print_notes": p.get("print_notes")})
+                        for p in plist if isinstance(p, dict)][:30]
+    elif plist:
+        out["parts"] = len(plist)
+    return clean(out)
+
+
+def gcode_brief(g) -> dict:
+    g = g if isinstance(g, dict) else {}
+    settings = g.get("settings") or {}
+    return clean({"id": g.get("id"), "name": g.get("name"), "model_id": g.get("model_id"),
+                  "est_time": duration(g.get("est_seconds")), "filament_g": g.get("filament_g"),
+                  "layers": g.get("layer_count"), "profile": g.get("profile"),
+                  "settings": {k: settings[k] for k in ("layer_height", "infill", "infill_percent", "supports",
+                                                        "brim", "nozzle_temp", "bed_temp") if k in settings}})
+
+
+def viewer_brief(v) -> dict:
+    v = v if isinstance(v, dict) else {}
+    return clean({"model_id": v.get("model_id"), "gcode_id": v.get("gcode_id"), "mode": v.get("mode"),
+                  "explode": v.get("explode") or None, "focus_part": v.get("focus_part"), "layer": v.get("layer"),
+                  "displays": [d.get("kind") or d.get("id") for d in v.get("displays") or [] if isinstance(d, dict)]})
+
+
+def needs_confirmation(ask: str, then: str) -> dict:
+    return {"needs_confirmation": True, "ask_user": ask,
+            "then": then + " Only after the user clearly says yes; never assume it."}
+
+
+def need(args: dict, key: str, what: str = ""):
+    value = args.get(key)
+    if value in (None, ""):
+        raise Fail(f"{args.get('operation')} needs '{key}'" + (f" ({what})" if what else ""))
+    return value
+
+
+# ------------------------------------------------------------------ operations: state
+def op_status(api: Forge, args: dict, cfg: dict):
+    brief = bool(args.get("brief"))
+    if brief:
+        api.timeout = 2.5
+    printer = api.get("/printer")
+    job = (printer or {}).get("job") or (None if brief else api.get("/jobs/current"))
+    attention = [a for a in api.get("/attention") or [] if isinstance(a, dict) and a.get("status") == "open"]
+    if brief:
+        return brief_line(printer, job, attention)
+    out = {"printer": printer_brief(printer), "job": job_brief(job),
+           "questions": [attention_brief(a) for a in attention]}
+    try:
+        vision = api.get("/vision/status") or {}
+        last = vision.get("last") or {}
+        out["camera_watch"] = clean({"enabled": vision.get("enabled"), "camera": vision.get("camera_id"),
+                                     "last": f"{last.get('verdict')}: {last.get('summary')}" if last else None})
+        out["viewer"] = viewer_brief(api.get("/viewer/state"))
+    except Fail:
+        pass
+    return clean(out)
+
+
+def brief_line(printer, job, attention) -> str:
+    p = printer_brief(printer)
+    words = [f"Forge 3D printer: {p.get('state', 'unknown')}"]
+    if job and job.get("state") not in ("done", "cancelled", "failed"):
+        j = job_brief(job)
+        words.append(f"job '{j.get('name')}' {j.get('state')} {j.get('progress', '')}"
+                     + (f", layer {j['layer']}" if j.get("layer") else "")
+                     + (f", {j['remaining']} left" if j.get("remaining") else ""))
+    elif p.get("hotend"):
+        words.append(f"nozzle {p['hotend']}, bed {p.get('bed')}")
+    line = "; ".join(words) + "."
+    for a in attention[:3]:
+        options = "/".join(o.get("action") for o in a.get("options") or [] if isinstance(o, dict))
+        line += (f" OPEN PRINTER QUESTION {a.get('id')}: {a.get('title')}"
+                 + (f" (answers: {options})" if options else "") + ".")
+    if attention:
+        line += " Relay it if the user has not heard it; their answer goes to forge operation answer."
+    return line
+
+
+def op_attention(api: Forge, args: dict, cfg: dict):
+    items = [a for a in api.get("/attention") or [] if isinstance(a, dict)]
+    open_ = [attention_brief(a) for a in items if a.get("status") == "open"]
+    return {"open_questions": open_} if open_ else {"open_questions": [], "note": "the printer is not asking anything"}
+
+
+def op_answer(api: Forge, args: dict, cfg: dict):
+    action = str(need(args, "action", "resume, cancel, ignore, retry_check or custom")).lower()
+    if action not in ANSWERS:
+        raise Fail(f"action must be one of: {', '.join(ANSWERS)}")
+    open_ = [a for a in api.get("/attention") or [] if isinstance(a, dict) and a.get("status") == "open"]
+    wanted = args.get("attention_id")
+    if wanted:
+        match = [a for a in open_ if a.get("id") == wanted]
+        if not match:
+            raise Fail(f"no open printer question {wanted}; open now: "
+                       + (", ".join(f"{a.get('id')} ({a.get('title')})" for a in open_) or "none"))
+    elif len(open_) == 1:
+        match = open_
+    elif not open_:
+        raise Fail("the printer is not asking anything right now (no open question)")
+    else:
+        raise Fail("several printer questions are open; pass attention_id: "
+                   + "; ".join(f"{a.get('id')}: {a.get('title')}" for a in open_))
+    item = match[0]
+    options = [o.get("action") for o in item.get("options") or [] if isinstance(o, dict)]
+    if options and action not in options:
+        raise Fail(f"question {item.get('id')} accepts: {', '.join(options)}")
+    body = clean({"action": action, "note": args.get("note"), "by": "omarchy"})
+    done = api.post(f"/attention/{q(item['id'])}/answer", body)
+    return {"answered": item.get("id"), "action": action, "question": item.get("title"),
+            "status": (done or {}).get("status")}
+
+
+# ------------------------------------------------------------------ operations: models
+def op_search(api: Forge, args: dict, cfg: dict):
+    query = str(need(args, "query", "what to look for")).strip()
+    hits = api.get("/models/search", query={"q": query, "source": args.get("source") or "all",
+                                            "limit": int(args.get("limit") or 8)}, timeout=40) or []
+    return {"results": [clean({"source": h.get("source"), "id": h.get("id"), "title": h.get("title"),
+                               "author": h.get("author"), "likes": h.get("likes"), "downloads": h.get("downloads"),
+                               "license": h.get("license"), "summary": (h.get("summary") or "")[:160] or None})
+                        for h in hits if isinstance(h, dict)][:20],
+            "next": "import one with operation import (source + id), then show it"}
+
+
+def op_details(api: Forge, args: dict, cfg: dict):
+    source, ident = need(args, "source"), need(args, "id", "the search result id")
+    d = api.get(f"/models/search/{q(source)}/{q(ident)}", timeout=40) or {}
+    return clean({"source": source, "id": ident, "title": d.get("title"), "author": d.get("author"),
+                  "license": d.get("license"), "summary": (d.get("summary") or d.get("description") or "")[:500],
+                  "files": [clean({"index": f.get("index"), "name": f.get("name"), "size": f.get("size")})
+                            for f in d.get("files") or [] if isinstance(f, dict)][:30]})
+
+
+def _multipart(path: Path) -> tuple[bytes, str]:
+    boundary = "forge-" + uuid.uuid4().hex
+    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    head = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{path.name}\"\r\n"
+            f"Content-Type: {mime}\r\n\r\n").encode()
+    return head + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode(), f"multipart/form-data; boundary={boundary}"
+
+
+def op_import(api: Forge, args: dict, cfg: dict):
+    if args.get("path"):
+        path = Path(os.path.expanduser(str(args["path"]))).resolve()
+        if not path.is_file():
+            raise Fail(f"no such file: {path}")
+        if path.suffix.lower() not in (".stl", ".3mf", ".obj", ".step", ".stp", ".scad"):
+            raise Fail("upload takes .stl, .3mf, .obj, .step or .scad files")
+        data, ctype = _multipart(path)
+        model = api.request("POST", "/models/upload", data=data, content_type=ctype, timeout=110)
+    elif args.get("url"):
+        model = api.post("/models/import", {"url": str(args["url"])}, timeout=110)
+    else:
+        body = clean({"source": need(args, "source", "printables, thingiverse or myminifactory"),
+                      "id": str(need(args, "id", "the search result id")), "file_index": args.get("file_index")})
+        model = api.post("/models/import", body, timeout=110)
+    return {"imported": model_brief(model), "next": "show it, analyze it, transform it, or slice it"}
+
+
+def op_generate(api: Forge, args: dict, cfg: dict):
+    prompt = str(need(args, "prompt", "what to make, with sizes")).strip()
+    model = api.post("/models/generate", {"prompt": prompt, "engine": "openscad"}, timeout=115)
+    return {"generated": model_brief(model),
+            "next": "show it; change it with transform (set_param / edit) and undo"}
+
+
+# The design loop (write, lint, critique, render) may outlast this; then the new model is looked up in /models.
+DESIGN_WAIT_S = float(os.environ.get("FORGE_TOOL_DESIGN_WAIT") or 100)
+
+
+def _preview(cfg: dict, model: dict) -> dict:
+    """Where to look at a model (no token: these are for the assistant, not a display)."""
+    def absolute(path):
+        return cfg["forge_url"] + path if isinstance(path, str) and path.startswith("/") else path
+    return clean({"thumbnail": absolute(model.get("thumbnail_url")), "glb": absolute(model.get("glb_url"))})
+
+
+def _forma(api: Forge, cfg: dict, body: dict, what: str) -> dict:
+    before = {m.get("id") for m in api.get("/models") or [] if isinstance(m, dict)}
+    try:
+        model = api.post("/models/generate", body, timeout=DESIGN_WAIT_S)
+    except TimeoutError:
+        model = next((m for m in api.get("/models") or [] if isinstance(m, dict) and m.get("id") not in before), None)
+        if model is None:
+            return {"designing": True, "note": f"Forge is still {what}; ask operation models in a minute "
+                                               "and show the newest one"}
+    return {"designed": model_brief(model, parts=True), "preview": _preview(cfg, model),
+            "next": "show it (operation show, model_id) as a hologram, offer changes (edit_design), then slice"}
+
+
+def op_design(api: Forge, args: dict, cfg: dict):
+    description = str(need(args, "description", "what to design, with every size the user gave")).strip()
+    body = clean({"prompt": description, "engine": "forma", "title": args.get("name")})
+    return _forma(api, cfg, body, "designing it")
+
+
+def op_design_script(api: Forge, args: dict, cfg: dict):
+    script = args.get("script")
+    if not script and args.get("path"):
+        path = Path(os.path.expanduser(str(args["path"])))
+        try:
+            script = path.read_text()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise Fail(f"cannot read the Forma script {path}: {exc}") from None
+    if not str(script or "").strip():
+        raise Fail("design_script needs 'script' (Forma-Pipe text) or 'path' to a script file")
+    return _forma(api, cfg, clean({"script": str(script), "engine": "forma", "title": args.get("name")}),
+                  "building the script")
+
+
+def op_edit_design(api: Forge, args: dict, cfg: dict):
+    mid = need(args, "model_id")
+    instruction = str(need(args, "instruction", "the change, in the user's words with sizes")).strip()
+    model = api.post(f"/models/{q(mid)}/transform", {"ops": [{"op": "edit", "instruction": instruction}]},
+                     timeout=115)
+    return {"edited": model_brief(model, parts=True), "preview": _preview(cfg, model), "undo": "operation undo"}
+
+
+def op_models(api: Forge, args: dict, cfg: dict):
+    models = [m for m in api.get("/models") or [] if isinstance(m, dict)]
+    models.sort(key=lambda m: str(m.get("created_at") or ""), reverse=True)
+    return {"models": [clean({"id": m.get("id"), "title": m.get("title"), "version": m.get("version"),
+                              "source": m.get("source")}) for m in models[: int(args.get("limit") or 15)]]}
+
+
+def op_model(api: Forge, args: dict, cfg: dict):
+    return {"model": model_brief(api.get(f"/models/{q(need(args, 'model_id'))}"), parts=True)}
+
+
+def op_analyze(api: Forge, args: dict, cfg: dict):
+    mid = need(args, "model_id")
+    a = api.get(f"/models/{q(mid)}/analysis", timeout=60) or {}
+    return {"model_id": mid, "analysis": clean({
+        "size": bbox_text(a.get("bbox_mm")), "fits_bed": a.get("fits_bed"), "watertight": a.get("watertight"),
+        "volume_cm3": a.get("volume_cm3"), "est_filament_g": a.get("est_filament_g"),
+        "est_print": duration((a.get("est_print_minutes") or 0) * 60) if a.get("est_print_minutes") else None,
+        "overhang_ratio": a.get("overhang_ratio"),
+        "issues": [f"{i.get('level')}: {i.get('text')}" for i in a.get("issues") or [] if isinstance(i, dict)]})}
+
+
+OP_KEYS = ("factor", "size_mm", "uniform", "axis", "degrees", "at_mm", "keep", "wall_mm", "diameter_mm", "at",
+           "text", "face", "depth_mm", "text_size_mm", "name", "value", "instruction")
+
+
+def op_transform(api: Forge, args: dict, cfg: dict):
+    mid = need(args, "model_id")
+    ops = args.get("ops")
+    if ops is None and args.get("op"):   # one op given flat, beside operation
+        ops = [{"op": args["op"], **{k: args[k] for k in OP_KEYS if k in args}}]
+    if isinstance(ops, dict):
+        ops = [ops]
+    if not isinstance(ops, list) or not ops or not all(isinstance(o, dict) and o.get("op") for o in ops):
+        raise Fail("transform needs 'ops': a list like [{\"op\": \"scale\", \"factor\": 1.5}]")
+    ops = [dict(o) for o in ops]
+    for o in ops:
+        if o.get("op") == "emboss_text" and "text_size_mm" in o:   # the schema's name for the text height
+            o["size_mm"] = o.pop("text_size_mm")
+    model = api.post(f"/models/{q(mid)}/transform", {"ops": ops}, timeout=115)
+    return {"transformed": model_brief(model), "ops": [o.get("op") for o in ops], "undo": "operation undo"}
+
+
+def op_undo(api: Forge, args: dict, cfg: dict):
+    return {"undone": model_brief(api.post(f"/models/{q(need(args, 'model_id'))}/undo", timeout=60))}
+
+
+def op_explain(api: Forge, args: dict, cfg: dict):
+    mid = need(args, "model_id")
+    api.post(f"/models/{q(mid)}/parts/explain", timeout=30)
+    deadline = time.monotonic() + EXPLAIN_WAIT_S
+    model = {}
+    while time.monotonic() < deadline:
+        time.sleep(2)
+        model = api.get(f"/models/{q(mid)}") or {}
+        parts = model.get("parts") or []
+        if parts and all(p.get("description") or p.get("function") for p in parts if isinstance(p, dict)):
+            return {"model": model_brief(model, parts=True),
+                    "next": "focus_part / isolate_part / explode with operation viewer to point at a part"}
+    return {"model": model_brief(model, parts=True),
+            "note": "the part explanations are still being written; ask again in a moment"}
+
+
+# ------------------------------------------------------------------ operations: slicing and printing
+def op_profiles(api: Forge, args: dict, cfg: dict):
+    return {"profiles": [clean({"id": p.get("id"), "name": p.get("name"), "kind": p.get("kind")})
+                         for p in api.get("/profiles") or [] if isinstance(p, dict)]}
+
+
+def op_slice(api: Forge, args: dict, cfg: dict):
+    mid = need(args, "model_id")
+    body: dict = {}
+    if args.get("profile"):
+        body["profile"] = args["profile"]
+    settings = args.get("settings") or {}
+    if not isinstance(settings, dict):
+        raise Fail("settings must be an object, e.g. {\"layer_height\": 0.2, \"infill_percent\": 20}")
+    unknown = sorted(set(settings) - set(SLICE_SETTINGS))
+    if unknown:
+        raise Fail(f"unknown slice settings {unknown}; use {', '.join(SLICE_SETTINGS)}")
+    if settings:
+        body["overrides"] = settings
+    before = {g.get("id") for g in api.get("/gcode") or [] if isinstance(g, dict)}
+    try:
+        g = api.post(f"/models/{q(mid)}/slice", body, query={"wait": 1}, timeout=SLICE_WAIT_S)
+        if isinstance(g, dict) and g.get("id") and g.get("id") not in before:
+            return {"sliced": gcode_brief(g), "next": "to print it: operation print with this gcode_id"}
+    except TimeoutError:
+        pass
+    for g in api.get("/gcode") or []:
+        if isinstance(g, dict) and g.get("id") not in before and g.get("model_id") in (mid, None):
+            return {"sliced": gcode_brief(g), "next": "to print it: operation print with this gcode_id"}
+    return {"slicing": True, "model_id": mid,
+            "note": "still slicing on the server; ask operation gcodes in a minute for the new G-code"}
+
+
+def op_gcodes(api: Forge, args: dict, cfg: dict):
+    items = [g for g in api.get("/gcode") or [] if isinstance(g, dict)]
+    if args.get("model_id"):
+        items = [g for g in items if g.get("model_id") == args["model_id"]]
+    items.sort(key=lambda g: str(g.get("created_at") or ""), reverse=True)
+    return {"gcodes": [gcode_brief(g) for g in items[: int(args.get("limit") or 10)]]}
+
+
+def _latest_gcode(api: Forge, model_id: str) -> str:
+    items = [g for g in api.get("/gcode") or [] if isinstance(g, dict) and g.get("model_id") == model_id]
+    if not items:
+        raise Fail(f"model {model_id} has no G-code yet: slice it first")
+    return max(items, key=lambda g: str(g.get("created_at") or ""))["id"]
+
+
+def op_print(api: Forge, args: dict, cfg: dict):
+    gid = args.get("gcode_id") or (_latest_gcode(api, args["model_id"]) if args.get("model_id") else None)
+    if not gid:
+        raise Fail("print needs gcode_id (or model_id with sliced G-code)")
+    g = api.get(f"/gcode/{q(gid)}") or {}
+    p = api.get("/printer") or {}
+    if not p.get("connected"):
+        raise Fail(f"the printer is not connected ({p.get('state') or 'offline'}): turn it on, then try again")
+    if p.get("state") != "idle":
+        raise Fail(f"the printer is {p.get('state')}; a print starts only when it is idle")
+    brief = gcode_brief(g)
+    if not args.get("confirmed"):
+        s = brief.get("settings") or {}
+        heat = ", ".join(x for x in (f"nozzle {s['nozzle_temp']}°C" if s.get("nozzle_temp") else "",
+                                     f"bed {s['bed_temp']}°C" if s.get("bed_temp") else "") if x)
+        ask = (f"Start printing {brief.get('name') or gid}"
+               + (f", about {brief['est_time']}" if brief.get("est_time") else "")
+               + (f", {brief['filament_g']} g of filament" if brief.get("filament_g") else "")
+               + f"? It heats the printer{(' (' + heat + ')') if heat else ''}. Is the bed clear?")
+        return needs_confirmation(ask, f"call print again with gcode_id {gid} and confirmed true.")
+    job = api.post("/jobs", {"gcode_id": gid}, timeout=30)
+    return {"started": job_brief(job), "watch": "the camera watch checks it; operation check looks now"}
+
+
+def op_pause(api: Forge, args: dict, cfg: dict):
+    job = api.post("/jobs/current/pause", clean({"reason": args.get("note") or "asked by the user"}), timeout=30)
+    return {"paused": job_brief(job)}
+
+
+def op_resume(api: Forge, args: dict, cfg: dict):
+    return {"resumed": job_brief(api.post("/jobs/current/resume", timeout=30))}
+
+
+def op_cancel(api: Forge, args: dict, cfg: dict):
+    job = api.get("/jobs/current")
+    if not job:
+        raise Fail("nothing is printing")
+    if not args.get("confirmed"):
+        j = job_brief(job)
+        return needs_confirmation(f"Cancel the print {j.get('name')} at {j.get('progress', '?')}? It cannot be resumed.",
+                                  "call cancel again with confirmed true.")
+    done = api.post("/jobs/current/cancel", clean({"reason": args.get("note") or "cancelled by the user"}), timeout=30)
+    return {"cancelled": job_brief(done)}
+
+
+def op_set(api: Forge, args: dict, cfg: dict):
+    values = {k: args[k] for k in LIMITS if args.get(k) is not None}
+    if not values:
+        raise Fail("set needs hotend, bed, fan_percent, speed_percent or flow_percent")
+    for key, value in values.items():
+        low, high = LIMITS[key]
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise Fail(f"{key} must be a number") from None
+        if not low <= number <= high:
+            raise Fail(f"{key} {value} is outside {low}-{high}; ask the user again")
+        values[key] = number
+    heating = {k: v for k, v in values.items() if k in ("hotend", "bed") and v > 0}
+    if heating and not args.get("confirmed"):
+        what = " and ".join(f"{'nozzle' if k == 'hotend' else 'bed'} to {v:g}°C" for k, v in heating.items())
+        return needs_confirmation(f"Heat the {what}?", "call set again with the same values and confirmed true.")
+    done = {}
+    temps = {k: values[k] for k in ("hotend", "bed") if k in values}
+    if temps:
+        api.post("/printer/temperature", temps)
+        done.update({k: f"{v:g}°C" for k, v in temps.items()})
+    for key, path in (("fan_percent", "/printer/fan"), ("speed_percent", "/printer/speed"),
+                      ("flow_percent", "/printer/flow")):
+        if key in values:
+            api.post(path, {"percent": values[key]})
+            done[key] = f"{values[key]:g}%"
+    return {"set": done, "printer": printer_brief(api.get("/printer"))}
+
+
+# ------------------------------------------------------------------ operations: camera
+def op_snapshot(api: Forge, args: dict, cfg: dict):
+    camera = args.get("camera_id") or (api.get("/vision/status") or {}).get("camera_id")
+    if not camera:
+        cameras = [c for c in api.get("/vision/cameras") or [] if isinstance(c, dict)]
+        if not cameras:
+            raise Fail("Forge has no camera configured")
+        camera = cameras[0].get("id")
+    data = api.get(f"/vision/cameras/{q(camera)}/snapshot.jpg", raw=True, timeout=25)
+    if not data:
+        raise Fail(f"camera {camera} sent no picture")
+    folder = state_dir() / "snapshots"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{time.strftime('%Y%m%d-%H%M%S')}-{re.sub(r'[^A-Za-z0-9_-]', '_', str(camera))}.jpg"
+    path.write_bytes(data)
+    for old in sorted(folder.glob("*.jpg"))[:-50]:   # keep the last 50
+        old.unlink(missing_ok=True)
+    return {"camera": camera, "saved": str(path), "bytes": len(data),
+            "note": "a fresh photo of the printer; operation check has Forge's vision model judge it"}
+
+
+def op_check(api: Forge, args: dict, cfg: dict):
+    c = api.post("/vision/check", timeout=90) or {}
+    return clean({"verdict": c.get("verdict"), "confidence": c.get("confidence"), "summary": c.get("summary"),
+                  "issues": [i.get("text") for i in c.get("issues") or [] if isinstance(i, dict)],
+                  "action_taken": c.get("action_taken"), "camera": c.get("camera_id")})
+
+
+# ------------------------------------------------------------------ operations: viewer and displays
+def _display_ids(api: Forge, target: str) -> list[str]:
+    if target in ("", "all"):
+        return ["all"]
+    displays = [d for d in api.get("/viewer/displays") or [] if isinstance(d, dict)]
+    ids = [d.get("id") for d in displays if d.get("id") == target or d.get("kind") == target]
+    if not ids:
+        raise Fail(f"no {target} display is showing Forge now; open one with operation show")
+    return ids
+
+
+def op_viewer(api: Forge, args: dict, cfg: dict):
+    cmd = str(need(args, "cmd", "rotate, set_view, zoom, explode, focus_part, layer, mode, say, ...")).strip()
+    if cmd not in VIEWER_COMMANDS:
+        raise Fail(f"unknown viewer cmd {cmd!r}; one of: {', '.join(sorted(VIEWER_COMMANDS))}")
+    cargs = args.get("args")
+    if cargs is None:   # arguments given flat, beside cmd
+        cargs = {k: args[k] for k in VIEWER_ARGS if k in args}
+        if cmd == "say" and "text" not in cargs and args.get("note"):
+            cargs["text"] = args["note"]
+    if not isinstance(cargs, dict):
+        raise Fail("args must be an object, e.g. {\"yaw\": 90}")
+    state = None
+    for target in _display_ids(api, str(args.get("target") or "all")):
+        state = api.post("/viewer/command", {"cmd": cmd, "args": cargs, "target": target})
+    return {"done": cmd, "viewer": viewer_brief(state)}
+
+
+def hud_url(cfg: dict, display: str, model_id=None, gcode_id=None, kiosk=False, token="") -> str:
+    params = {"display": display}
+    if model_id:
+        params["model"] = model_id
+    if gcode_id:
+        params["gcode"] = gcode_id
+    if kiosk:
+        params["kiosk"] = "1"
+    if token:
+        params["token"] = token
+    return cfg["forge_url"] + "/?" + urllib.parse.urlencode(params)
+
+
+def redact(url: str) -> str:
+    return re.sub(r"([?&]token=)[^&]+", r"\1<redacted>", url)
+
+
+class HomeAssistant:
+    def __init__(self, cfg: dict):
+        section = cfg.get("home_assistant") or {}
+        self.base = str(section.get("url") or "").rstrip("/")
+        if not self.base:
+            raise Fail("home_assistant.url is not set in config.json")
+        self.token = secret(section, "FORGE_TOOL_HA_TOKEN")
+        if not self.token:
+            raise Fail("no Home Assistant token (home_assistant.token_keyring / token_file in config.json)")
+
+    def call(self, method: str, path: str, body=None):
+        req = urllib.request.Request(self.base + path, method=method,
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Authorization": "Bearer " + self.token,
+                                              "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            raise Fail(f"Home Assistant refused {path} (HTTP {exc.code}): {exc.read()[:200].decode(errors='replace')}") from None
+        except (urllib.error.URLError, OSError) as exc:
+            raise Fail(f"Home Assistant is unreachable: {getattr(exc, 'reason', exc)}") from None
+        try:
+            return json.loads(raw) if raw else None
+        except ValueError:
+            return raw.decode(errors="replace")
+
+    def service(self, domain: str, name: str, data: dict):
+        return self.call("POST", f"/api/services/{domain}/{name}", data)
+
+    def state(self, entity_id: str):
+        return (self.call("GET", f"/api/states/{entity_id}") or {}).get("state")
+
+    def device_entity(self, device_id: str, domain: str, suffix: str) -> str | None:
+        found = self.call("POST", "/api/template",
+                          {"template": "{{ device_entities('%s') | list | tojson }}" % device_id.replace("'", "")})
+        try:
+            entities = json.loads(found) if isinstance(found, str) else found
+        except ValueError:
+            entities = []
+        return next((e for e in entities or [] if e.startswith(domain + ".") and e.endswith(suffix)), None)
+
+
+def show_pc(cfg: dict, url: str) -> str:
+    launcher = shutil.which("omarchy-launch-webapp")
+    argv = [launcher, url] if launcher else (["xdg-open", url] if shutil.which("xdg-open") else None)
+    if argv is None:
+        raise Fail("no omarchy-launch-webapp or xdg-open on this computer")
+    if DRY:
+        return f"dry run: would run {Path(argv[0]).name} {redact(url)}"
+    before = _forge_windows(cfg)
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    for _ in range(16):   # remember the new window, so hide closes exactly it
+        time.sleep(0.25)
+        new = [w for w in _forge_windows(cfg) if w not in before]
+        if new:
+            state = read_state()
+            state["pc_windows"] = sorted(set(state.get("pc_windows") or []) | set(new))
+            write_state(state)
+            break
+    return "opened in an app window on the desktop"
+
+
+def _forge_windows(cfg: dict) -> list[str]:
+    """Addresses of browser app windows of Forge's host (Chromium names them chrome-<host>__-<profile>)."""
+    if not shutil.which("hyprctl"):
+        return []
+    try:
+        got = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=5)
+        clients = json.loads(got.stdout or "[]")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    host = urllib.parse.urlsplit(cfg["forge_url"]).hostname or ""
+    return [c.get("address") for c in clients if isinstance(c, dict) and host
+            and f"{host}__" in str(c.get("class") or c.get("initialClass") or "")]
+
+
+def show_tablet(cfg: dict, url: str) -> str:
+    tablet = (cfg.get("displays") or {}).get("tablet") or {}
+    device = tablet.get("fully_kiosk_device_id")
+    if not device:
+        raise Fail("displays.tablet.fully_kiosk_device_id is not set in config.json")
+    ha = HomeAssistant(cfg)
+    sensor = ha.device_entity(device, "sensor", "_current_page")
+    current = ha.state(sensor) if sensor else None
+    state = read_state()
+    if current and current not in ("unknown", "unavailable") and not current.startswith(cfg["forge_url"]):
+        state["tablet_previous_url"] = current   # where hide goes back to
+    if DRY:
+        return f"dry run: would load {redact(url)} on the tablet (back to: {state.get('tablet_previous_url') or 'its start page'})"
+    write_state(state)
+    ha.service("fully_kiosk", "load_url", {"device_id": device, "url": url})
+    return "showing on the tablet"
+
+
+def show_projector(cfg: dict, url: str) -> str:
+    projector = (cfg.get("displays") or {}).get("projector") or {}
+    script = projector.get("show_script")
+    if not script:
+        raise Fail("displays.projector.show_script is not set in config.json")
+    field = projector.get("url_field") or "url"
+    if DRY:
+        return f"dry run: would run {script} with {field}={redact(url)}"
+    # turn_on returns at once; the script wakes the projector and opens the page by itself.
+    HomeAssistant(cfg).service("script", "turn_on", {"entity_id": script, "variables": {field: url}})
+    return "the projector is waking up and will show it in a few seconds"
+
+
+class Flux:
+    """JSON-line client of the user's fluxd socket (Flux phone link)."""
+
+    def __init__(self, timeout: float = 5):
+        path = os.environ.get("FLUX_SOCKET") or os.path.join(
+            os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "flux", "fluxd.sock")
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.sock.settimeout(timeout)
+            self.sock.connect(path)
+            creds = self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            if struct.unpack("3i", creds)[1] != os.getuid():
+                raise OSError("the fluxd socket belongs to another user")
+        except OSError:
+            self.sock.close()
+            raise
+        self.reader = self.sock.makefile("rb")
+        self.next = 0
+
+    def call(self, method: str, params: dict) -> dict:
+        self.next += 1
+        self.sock.sendall(json.dumps({"id": self.next, "method": method, "params": params}).encode() + b"\n")
+        while True:
+            line = self.reader.readline(1 << 20)
+            if not line:
+                raise OSError("fluxd closed the connection")
+            reply = json.loads(line)
+            if reply.get("id") != self.next:
+                continue
+            if reply.get("error"):
+                raise OSError((reply["error"] or {}).get("message") or "fluxd refused")
+            return reply.get("result") or {}
+
+    def close(self) -> None:
+        try:
+            self.reader.close()
+        finally:
+            self.sock.close()
+
+
+def show_phone(cfg: dict, url: str) -> str:
+    wanted = set(((cfg.get("displays") or {}).get("phone") or {}).get("flux_devices") or [])
+    try:
+        flux = Flux()
+    except OSError as exc:
+        raise Fail(f"Flux (the phone link) is not running here: {exc}") from None
+    try:
+        devices = [d for d in flux.call("state", {}).get("devices") or []
+                   if d.get("paired") and d.get("online")
+                   and (not wanted or d.get("id") in wanted or d.get("name") in wanted)]
+        if not devices:
+            raise Fail("no paired phone is online in Flux")
+        names = ", ".join(str(d.get("name") or d.get("id")) for d in devices)
+        if DRY:
+            return f"dry run: would send the link {redact(url)} to {names}"
+        for d in devices:
+            flux.call("share.url", {"device": d["id"], "url": url})
+        return f"link sent to {names}: tap it to open"
+    except OSError as exc:
+        raise Fail(f"the phone link failed: {exc}") from None
+    finally:
+        flux.close()
+
+
+SHOW = {"pc": show_pc, "tablet": show_tablet, "projector": show_projector, "phone": show_phone}
+
+
+def _targets(args: dict) -> list[str]:
+    target = str(args.get("target") or "pc").lower()
+    if target == "all":
+        return list(ALL_DISPLAYS)
+    if target not in DISPLAYS:
+        raise Fail(f"target must be one of: {', '.join(DISPLAYS)}, all")
+    return [target]
+
+
+def op_show(api: Forge, args: dict, cfg: dict):
+    targets = _targets(args)
+    mid, gid = args.get("model_id"), args.get("gcode_id")
+    if mid or gid:   # displays that already show Forge switch at once
+        api.post("/viewer/command", {"cmd": "load_gcode" if gid else "load_model",
+                                     "args": {"gcode_id": gid} if gid else {"model_id": mid}, "target": "all"})
+    shown, failed, link = {}, {}, ""
+    for target in targets:
+        kiosk = bool(args.get("kiosk")) or target in ("tablet", "projector")
+        url = hud_url(cfg, target, mid, gid, kiosk, api.token)
+        link = redact(url)
+        try:
+            shown[target] = SHOW[target](cfg, url)
+        except Fail as exc:
+            failed[target] = str(exc)
+    if not shown:
+        raise Fail("; ".join(f"{t}: {m}" for t, m in failed.items()))
+    return clean({"shown": shown, "failed": failed, "link": link,
+                  "next": "drive it with operation viewer (rotate, set_view, zoom, explode, focus_part, layer, mode)"})
+
+
+def op_hide(api: Forge, args: dict, cfg: dict):
+    targets = [t for t in _targets({**args, "target": args.get("target") or "tablet"})]
+    if str(args.get("target") or "") == "all" and args.get("turn_off"):
+        targets.append("projector")
+    done, failed = {}, {}
+    state = read_state()
+    for target in targets:
+        try:
+            if target == "tablet":
+                done[target] = _hide_tablet(cfg, state)
+            elif target == "pc":
+                done[target] = _hide_pc(state)
+            elif target == "projector":
+                done[target] = _hide_projector(cfg, args)
+            else:
+                done[target] = "nothing to close on the phone"
+        except Fail as exc:
+            failed[target] = str(exc)
+    if not DRY:
+        write_state(state)
+    return clean({"hidden": done, "failed": failed})
+
+
+def _hide_tablet(cfg: dict, state: dict) -> str:
+    device = ((cfg.get("displays") or {}).get("tablet") or {}).get("fully_kiosk_device_id")
+    if not device:
+        raise Fail("displays.tablet.fully_kiosk_device_id is not set in config.json")
+    previous = state.get("tablet_previous_url")
+    if DRY:
+        return f"dry run: would go back to {previous or 'the start page'}"
+    ha = HomeAssistant(cfg)
+    if previous:
+        ha.service("fully_kiosk", "load_url", {"device_id": device, "url": previous})
+        state.pop("tablet_previous_url", None)
+        return "the tablet is back on its previous page"
+    button = ha.device_entity(device, "button", "_load_start_url")
+    if not button:
+        raise Fail("no previous page recorded and no 'Load start URL' button for the tablet")
+    ha.service("button", "press", {"entity_id": button})
+    return "the tablet is back on its start page"
+
+
+def _hide_pc(state: dict) -> str:
+    windows = state.get("pc_windows") or []
+    if DRY:
+        return f"dry run: would close {len(windows)} Forge window(s)"
+    if not windows or not shutil.which("hyprctl"):
+        return "no Forge window that this tool opened is known; close it on the desktop"
+    open_now = set()
+    try:
+        clients = json.loads(subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True,
+                                            timeout=5).stdout or "[]")
+        open_now = {c.get("address") for c in clients if isinstance(c, dict)}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    closed = 0
+    for address in windows:
+        if address in open_now:
+            subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{address}"], capture_output=True,
+                           timeout=5)
+            closed += 1
+    state["pc_windows"] = []
+    return f"closed {closed} Forge window(s)" if closed else "the Forge window was already closed"
+
+
+def _hide_projector(cfg: dict, args: dict) -> str:
+    if not args.get("turn_off"):
+        return "left as it is (turn_off true switches the projector off, only when the user asks)"
+    player = ((cfg.get("displays") or {}).get("projector") or {}).get("media_player")
+    if not player:
+        raise Fail("displays.projector.media_player is not set in config.json")
+    if DRY:
+        return f"dry run: would turn off {player}"
+    HomeAssistant(cfg).service("media_player", "turn_off", {"entity_id": player})
+    return "projector turned off"
+
+
+# ------------------------------------------------------------------ main
+# The operation table. To add one: write op_<name>(api, args, cfg) returning a dict (or a str), add
+# it here, add <name> to the "operation" enum in tool.json (and to read_operations when it changes
+# nothing), and give its arguments a "For <name>: ..." description there.
+OPERATIONS = {
+    "status": op_status, "attention": op_attention, "answer": op_answer,
+    "search": op_search, "details": op_details, "import": op_import, "generate": op_generate,
+    "design": op_design, "design_script": op_design_script, "edit_design": op_edit_design,
+    "models": op_models, "model": op_model, "analyze": op_analyze, "transform": op_transform, "undo": op_undo,
+    "explain": op_explain, "profiles": op_profiles, "slice": op_slice, "gcodes": op_gcodes,
+    "print": op_print, "pause": op_pause, "resume": op_resume, "cancel": op_cancel, "set": op_set,
+    "snapshot": op_snapshot, "check": op_check, "viewer": op_viewer, "show": op_show, "hide": op_hide,
+}
+
+
+def main() -> int:
+    try:
+        raw = sys.stdin.read()
+        args = json.loads(raw) if raw.strip() else {}
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be a JSON object")
+    except ValueError as exc:
+        print(f"forge: arguments must be a JSON object ({exc})")
+        return 1
+    operation = str(args.get("operation") or "status")
+    handler = OPERATIONS.get(operation)
+    if handler is None:
+        print(f"forge: unknown operation {operation!r}; one of: {', '.join(OPERATIONS)}")
+        return 1
+    try:
+        cfg = load_config()
+        result = handler(Forge(cfg), args, cfg)
+    except Fail as exc:
+        print(f"forge {operation}: {exc}")
+        return 1
+    except TimeoutError as exc:
+        print(f"forge {operation}: Forge did not answer in time ({exc})")
+        return 1
+    print(result if isinstance(result, str) else json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

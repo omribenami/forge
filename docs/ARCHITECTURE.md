@@ -56,7 +56,7 @@ in localStorage). Unset = open on the LAN.
 Server → client frames: `{"type": str, "data": {...}, "ts": float}`. On connect the server sends
 `hello` with a snapshot: `{"printer": PrinterState, "job": JobState|null, "viewer": ViewerState,
 "vision": VisionStatus, "attention": [Attention open]}`.
-Client → server: `{"type":"hello","display":"pc|tablet|phone|<name>"}` and
+Client → server: `{"type":"hello","display":"pc|tablet|phone|projector|<name>"}` and
 `{"type":"viewer.command","data":ViewerCommand}`.
 
 `forge.events.EventBus.publish(type, data)` is the only way to emit. Types:
@@ -158,7 +158,11 @@ Models (models owner):
 - `GET /models/search/{source}/{id}` → detail with `files:[{index,name,size}]` and images
 - `POST /models/import` `{source, id, file_index?}` or `{url}` → Model
 - `POST /models/upload` (multipart `file`) → Model
-- `POST /models/generate` `{prompt}` → Model (LLM writes OpenSCAD, Forge renders it; the .scad is kept so later edits can change parameters)
+- `POST /models/generate` `{prompt?, script?, engine?:"forma"|"openscad"}` → Model. Default engine is
+  Forma (external `forma` binary, GPLv3, called as a subprocess only): the LLM writes Forma-Pipe (each
+  named top-level shape becomes a Part), Forge evaluates it with `--strict --critique` and feeds errors
+  back. `script` = raw Forma-Pipe from the caller, evaluated without an LLM. OpenSCAD is the fallback.
+  The script (.forma/.scad) is kept as the version file so `edit`/`set_param` re-render.
 - `GET /models` → [Model]; `GET /models/{id}` → Model; `DELETE /models/{id}`
 - `GET /models/{id}/glb` → the current version as binary glTF; one mesh node per part, node.name = part id; units mm, Z up as in the printer (the viewer rotates to Y-up itself)
 - `GET /models/{id}/stl` → current version STL; `GET /models/{id}/thumb.png`
@@ -212,3 +216,31 @@ caller must degrade gracefully (no explanations, vision verdict "unknown").
   (min X, max Y-10), keep temps; Resume = restore position, temps, prime, continue.
 - Cancel = stop streaming, turn off heaters and fan, lift Z 10 mm, home X/Y, disable steppers (M84).
 - Vision may only pause, never cancel, on its own.
+
+## Contract additions (models, as built)
+
+- Positions in `cut.at_mm` and `drill.at` are measured from the model's bbox minimum; Analysis has `bounds {min, max}`.
+- Extra op options: `hollow.drain_hole_mm`, `emboss_text.mode: "emboss"|"engrave"`, `scale.factor` may be `[x,y,z]`.
+  A Z `cut` with `keep:"both"` flips the top half onto its cut face beside the bottom half.
+- Model extra fields: `params [{name, value, min, max, description}]`, `engine`, `prompt`, `generation`,
+  `original_name`, `other_files`; versions carry `file`, `script`, `parts`. Model file kind may be `"forma"`.
+- `POST /models/generate` also takes `title`; a bad caller `script` → 422 with Forma's errors.
+- GcodeFile has `segment_count`; all timestamps are epoch seconds. Layer `line_start`/`line_end` are 0-based
+  physical file lines (comments included), `line_end` exclusive; start G-code belongs to layer 0.
+- Profile `kind`: `bundle|print|printer|filament|partial`.
+- Slicing lays out a plate: touching bodies print as one object, separate bodies are dropped flat and arranged.
+- Camera `view` hint (`top|front|iso`) in each camera's config; `GET /vision/cameras` returns it.
+- Attention answers accept a per-attention `?key=` (notification buttons) checked by the vision router.
+
+## Contract additions (server + printer, as built)
+
+- WS: client may send `{"type":"terminal","on":bool}` to receive `printer.log`; after a client hello the server
+  answers `{"type":"display", data:{id, kind, since}}`; an invalid viewer command gets an `error` frame.
+- ViewerCommand `target` may be a display id or a display kind (`tablet`, `projector`...). Targeted commands do
+  not change the shared ViewerState. ViewerState adds `highlight_part`, `annotate`, `auto_rotate_speed`.
+- PrinterState adds `name`, `firmware`; JobState adds `message` (why it failed/cancelled).
+  JobState `layer` is a 0-based index into the layer table (show `layer + 1` to people).
+- A job may start while preheating; homing is refused while a job exists; jog/G-code allowed while paused.
+- File pauses: M600 → pause + Attention `filament`; M0/M1/M25/M226/M601 → pause + Attention `needs_input`.
+- Auth exemptions: `GET /api/snapshots/*` and `POST /api/attention/{id}/answer?key=…` (key checked by vision).
+- JobManager starts a job with `jobs.start_job(gcode_id)`; "done" attentions come from the vision side.

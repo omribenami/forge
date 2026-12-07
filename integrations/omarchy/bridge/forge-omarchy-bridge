@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""forge-omarchy-bridge: Forge's questions and finished prints reach the user through Omarchy.
+
+A small user service on the computer where Omarchy runs (Python standard library only). It keeps a
+WebSocket open to Forge (/api/ws) and:
+
+- attention.new, and every question still open in the hello snapshot after a reconnect: fetches
+  the camera photo and hands Omarchy a notice over its control socket (`notify`, Omarchy's
+  core/inbound.py). Omarchy keeps it, with the photo, in a "3D printer" chat on the phone whose push
+  opens it, says it in a conversation that is open, and the user answers by voice or in that chat
+  ("resume", "cancel it"): the assistant passes the answer to Forge with the forge tool.
+- job.finished: a short notice (finished or failed; a cancelled print only goes into the chat),
+  unless a "done" question from Forge already said it.
+- attention.answered on another screen (the HUD): a line in the chat, so it is not answered twice.
+
+Without Omarchy's notify hook (an older Omarchy, or the assistant is not running) it falls back to
+the Flux phone link directly: a phone notification, and the photo sent as a file.
+Each notice goes out once: delivered ids are kept in a state file.
+
+    forge-omarchy-bridge [--config PATH] [--run-for SECONDS]
+
+Config (JSON; default $XDG_CONFIG_HOME/forge-omarchy-bridge/config.json):
+    forge_url         http://host:8484 (required)
+    token_keyring     secret-tool attributes of Forge's API token, e.g. {"application": "forge",
+                      "service": "api-token"}; or token_file; or $FORGE_API_TOKEN. Never printed.
+    chat              name of the phone chat ("3D printer")
+    wake_on_failure   true: with no conversation open, Omarchy may start one to say a failure
+    notify_finished   false: no notice when a print ends
+    flux_devices      Flux fallback: device ids or names ([] = every paired phone online)
+    finished_grace_s  seconds to wait for a "done" question before saying a print finished (5)
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+BACKOFF = (2, 5, 10, 30, 60)
+IDLE_PING_S = 30        # no frame for this long: ping Forge
+DEAD_AFTER_S = 75       # no frame (not even a pong) for this long: reconnect
+RETRY_PENDING_S = 60    # an undelivered notice is tried again this often
+KEEP_IDS = 500
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def config_path(arg: str | None) -> Path:
+    if arg:
+        return Path(arg).expanduser()
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return Path(base) / "forge-omarchy-bridge" / "config.json"
+
+
+def state_dir() -> Path:
+    base = os.environ.get("FORGE_BRIDGE_STATE_DIR") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "forge-omarchy-bridge")
+    path = Path(base)
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
+
+
+def cache_dir() -> Path:
+    base = os.environ.get("FORGE_BRIDGE_CACHE_DIR") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "forge-omarchy-bridge")
+    path = Path(base)
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return path
+
+
+def keyring(attributes) -> str:
+    if not isinstance(attributes, dict) or not attributes or not shutil.which("secret-tool"):
+        return ""
+    argv = ["secret-tool", "lookup"]
+    for key, value in attributes.items():
+        argv += [str(key), str(value)]
+    try:
+        got = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return got.stdout.strip() if got.returncode == 0 else ""
+
+
+def token_of(cfg: dict) -> str:
+    if os.environ.get("FORGE_API_TOKEN"):
+        return os.environ["FORGE_API_TOKEN"].strip()
+    if cfg.get("token_file"):
+        try:
+            return Path(os.path.expanduser(str(cfg["token_file"]))).read_text().strip()
+        except OSError:
+            pass
+    return keyring(cfg.get("token_keyring"))
+
+
+# ------------------------------------------------------------------ WebSocket (RFC 6455, client side)
+class Closed(Exception):
+    pass
+
+
+class WebSocket:
+    def __init__(self, url: str, token: str, timeout: float = 15):
+        parts = urllib.parse.urlsplit(url)
+        secure = parts.scheme == "https"
+        host, port = parts.hostname or "", parts.port or (443 if secure else 80)
+        raw = socket.create_connection((host, port), timeout=timeout)
+        self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if secure else raw
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = "/api/ws" + (("?" + urllib.parse.urlencode({"token": token})) if token else "")
+        request = [f"GET {path} HTTP/1.1", f"Host: {host}:{port}", "Upgrade: websocket", "Connection: Upgrade",
+                   f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13", "User-Agent: forge-omarchy-bridge"]
+        if token:
+            request.append(f"Authorization: Bearer {token}")
+        self.sock.sendall(("\r\n".join(request) + "\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(4096)
+            if not chunk or len(head) > 65536:
+                raise ConnectionError("Forge closed the WebSocket handshake")
+            head += chunk
+        head, _, self.buffer = head.partition(b"\r\n\r\n")
+        self.partial = b""
+        lines = head.decode("latin-1").split("\r\n")
+        if " 101 " not in lines[0] + " ":
+            raise ConnectionError(f"Forge refused the WebSocket: {lines[0][:80]}")
+        headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:])}
+        expected = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+        if headers.get("sec-websocket-accept") != expected:
+            raise ConnectionError("Forge's WebSocket handshake did not match")
+
+    def _frame(self):
+        """(fin, opcode, payload) of the next whole frame. Nothing is taken from the buffer until a
+        frame is complete, so a read timeout in the middle of one loses nothing."""
+        while True:
+            buf = self.buffer
+            if len(buf) >= 2:
+                n, at = buf[1] & 0x7F, 2
+                if n == 126 and len(buf) >= 4:
+                    n, at = struct.unpack("!H", buf[2:4])[0], 4
+                elif n == 127 and len(buf) >= 10:
+                    n, at = struct.unpack("!Q", buf[2:10])[0], 10
+                if n > 16 * 1024 * 1024:
+                    raise Closed("frame too large")
+                masked = bool(buf[1] & 0x80)
+                if (buf[1] & 0x7F) < 126 or at > 2:
+                    end = at + (4 if masked else 0) + n
+                    if len(buf) >= end:
+                        payload = buf[end - n:end]
+                        if masked:
+                            mask = buf[at:at + 4]
+                            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                        self.buffer = buf[end:]
+                        return bool(buf[0] & 0x80), buf[0] & 0x0F, payload
+            chunk = self.sock.recv(65536)   # may raise socket.timeout: the buffer is intact
+            if not chunk:
+                raise Closed("connection closed")
+            self.buffer += chunk
+
+    def send(self, opcode: int, payload: bytes = b"") -> None:
+        mask = os.urandom(4)
+        n = len(payload)
+        header = bytes([0x80 | opcode])
+        if n < 126:
+            header += bytes([0x80 | n])
+        elif n < 65536:
+            header += bytes([0x80 | 126]) + struct.pack("!H", n)
+        else:
+            header += bytes([0x80 | 127]) + struct.pack("!Q", n)
+        self.sock.sendall(header + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def receive(self) -> str:
+        """The next text message ("" for a pong); answers pings. Raises socket.timeout while idle."""
+        while True:
+            fin, op, payload = self._frame()
+            if op == 0x8:
+                raise Closed("Forge closed the WebSocket")
+            if op == 0x9:
+                self.send(0xA, payload)
+                continue
+            if op == 0xA:
+                return ""
+            if op in (0x1, 0x2):
+                self.partial = payload
+            elif op == 0x0:
+                self.partial += payload
+            else:
+                continue
+            if fin:
+                message, self.partial = self.partial, b""
+                return message.decode("utf-8", "replace")
+
+    def close(self) -> None:
+        try:
+            self.send(0x8, struct.pack("!H", 1000))
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# ------------------------------------------------------------------ delivery
+class Omarchy:
+    """Omarchy's control socket: one `notify <json>` line, one JSON line back."""
+
+    def notify(self, payload: dict) -> str:
+        """"ok", "unsupported" (no notify hook) or "unreachable"."""
+        path = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "omarchy-ai-control.sock"
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(5)
+                client.connect(str(path))
+                client.sendall(("notify " + json.dumps(payload, ensure_ascii=False) + "\n").encode())
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = client.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+            reply = json.loads(data or b"{}")
+        except (OSError, ValueError):
+            return "unreachable"
+        if reply.get("ok"):
+            return "ok"
+        if "unknown" in str(reply.get("error") or "").lower():
+            return "unsupported"
+        log(f"Omarchy refused the notice: {reply.get('error')}")
+        return "refused"
+
+
+class Flux:
+    def __init__(self, devices: list):
+        self.wanted = set(devices or [])
+
+    def _call(self, sock, reader, ident: int, method: str, params: dict) -> dict:
+        sock.sendall(json.dumps({"id": ident, "method": method, "params": params}).encode() + b"\n")
+        while True:
+            line = reader.readline(1 << 20)
+            if not line:
+                raise OSError("fluxd closed the connection")
+            reply = json.loads(line)
+            if reply.get("id") == ident:
+                if reply.get("error"):
+                    raise OSError((reply["error"] or {}).get("message") or "fluxd refused")
+                return reply.get("result") or {}
+
+    def send(self, title: str, body: str, image: str | None) -> bool:
+        path = os.environ.get("FLUX_SOCKET") or os.path.join(
+            os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "flux", "fluxd.sock")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(8)
+                sock.connect(path)
+                creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                if struct.unpack("3i", creds)[1] != os.getuid():
+                    raise OSError("the fluxd socket belongs to another user")
+                reader = sock.makefile("rb")
+                devices = [d for d in self._call(sock, reader, 1, "state", {}).get("devices") or []
+                           if d.get("paired") and d.get("online")
+                           and (not self.wanted or d.get("id") in self.wanted or d.get("name") in self.wanted)]
+                for n, device in enumerate(devices):
+                    self._call(sock, reader, 10 + n * 2, "notify.send",
+                               {"device": device["id"], "title": title[:120], "body": body[:600]})
+                    if image:
+                        self._call(sock, reader, 11 + n * 2, "share.files", {"device": device["id"], "paths": [image]})
+                return bool(devices)
+        except (OSError, ValueError) as exc:
+            log(f"Flux fallback failed: {exc}")
+            return False
+
+
+class Bridge:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.forge = str(cfg.get("forge_url") or "").rstrip("/")
+        if not re.match(r"^https?://[^/\s]+$", self.forge):
+            raise SystemExit("forge_url in the config must look like http://host:8484")
+        self.token = token_of(cfg)
+        self.chat = str(cfg.get("chat") or "3D printer")
+        self.omarchy = Omarchy()
+        self.flux = Flux(cfg.get("flux_devices") or [])
+        self.state_path = state_dir() / "state.json"
+        try:
+            self.state = json.loads(self.state_path.read_text())
+        except (OSError, ValueError):
+            self.state = {}
+        self.state.setdefault("delivered", {})
+        self.pending: dict[str, dict] = {}      # key -> notice not delivered yet
+        self.finished: dict[str, tuple[float, dict]] = {}   # job id -> (due, job) waiting for the grace
+        self.done_jobs: set[str] = set()        # jobs whose "done" question was delivered
+        self.last_retry = 0.0
+
+    # -- state
+    def delivered(self, key: str) -> bool:
+        return key in self.state["delivered"]
+
+    def mark(self, key: str) -> None:
+        self.state["delivered"][key] = time.time()
+        items = sorted(self.state["delivered"].items(), key=lambda kv: kv[1])[-KEEP_IDS:]
+        self.state["delivered"] = dict(items)
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state, indent=1))
+        tmp.replace(self.state_path)
+
+    # -- Forge over HTTP
+    def fetch(self, path: str, timeout: float = 15) -> bytes:
+        url = path if path.startswith("http") else self.forge + path
+        headers = {"Authorization": "Bearer " + self.token} if self.token else {}
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
+            return response.read()
+
+    def photo(self, name: str, snapshot_url: str | None) -> str | None:
+        """The question's photo, else a fresh one from the print camera; a local file path."""
+        data = b""
+        try:
+            if snapshot_url:
+                data = self.fetch(snapshot_url)
+            else:
+                camera = json.loads(self.fetch("/api/vision/status") or b"{}").get("camera_id")
+                if camera:
+                    data = self.fetch(f"/api/vision/cameras/{urllib.parse.quote(str(camera), safe='')}/snapshot.jpg")
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            log(f"no photo for {name}: {exc}")
+        if not data.startswith(b"\xff\xd8\xff"):
+            return None
+        folder = cache_dir()
+        path = folder / f"{re.sub(r'[^A-Za-z0-9_-]', '_', name)}.jpg"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        for old in sorted(folder.glob("*.jpg"), key=lambda p: p.stat().st_mtime)[:-40]:
+            old.unlink(missing_ok=True)
+        return str(path)
+
+    # -- notices
+    def send(self, notice: dict) -> None:
+        key = notice["key"]
+        if self.delivered(key):
+            self.pending.pop(key, None)
+            return
+        chat_only = notice.get("channels") == ["chat"]
+        outcome = self.omarchy.notify(notice)
+        if outcome == "ok":
+            log(f"told Omarchy: {notice['title']}")
+        elif outcome == "refused":
+            log(f"dropped a notice Omarchy will not take: {notice['title']}")
+        elif chat_only:
+            if outcome == "unreachable":   # the chat is Omarchy's: try again when it is back
+                self.pending[key] = notice
+                return
+        elif self.flux.send("Forge · " + notice["title"], notice.get("body") or "", notice.get("image")):
+            log(f"Omarchy {outcome}: sent through Flux: {notice['title']}")
+        else:
+            self.pending[key] = notice
+            return
+        self.pending.pop(key, None)
+        self.mark(key)
+
+    def attention(self, a: dict) -> None:
+        if not isinstance(a, dict) or a.get("status", "open") != "open" or not a.get("id"):
+            return
+        key = f"attention:{a['id']}"
+        if a.get("kind") == "done" and a.get("job_id"):
+            self.done_jobs.add(str(a["job_id"]))
+        if self.delivered(key) or key in self.pending:
+            return
+        options = [o.get("action") for o in a.get("options") or [] if isinstance(o, dict) and o.get("action")]
+        message = " ".join(str(a.get("message") or "").split())
+        answer = (" Answer: " + ", ".join(options) + ".") if options else ""
+        self.send({"source": "forge", "key": key, "title": f"3D printer: {a.get('title') or 'needs you'}"[:120],
+                   "body": (message + answer).strip()[:1000], "urgent": a.get("kind") != "done",
+                   "wake": bool(self.cfg.get("wake_on_failure")) and a.get("kind") == "print_failure",
+                   "chat": self.chat, "image": self.photo(a["id"], a.get("snapshot_url"))})
+
+    def answered(self, a: dict) -> None:
+        if not isinstance(a, dict) or not a.get("id"):
+            return
+        answer = a.get("answer") or {}
+        if not self.delivered(f"attention:{a['id']}") or answer.get("by") == "omarchy":
+            return   # never told, or answered through Omarchy itself
+        self.send({"source": "forge", "key": f"answered:{a['id']}", "channels": ["chat"], "chat": self.chat,
+                   "title": f"3D printer: answered {answer.get('action') or ''} on {answer.get('by') or 'another screen'}"})
+
+    def job_finished(self, job: dict) -> None:
+        if isinstance(job, dict) and job.get("id") and self.cfg.get("notify_finished", True):
+            grace = float(self.cfg.get("finished_grace_s", 5))
+            self.finished[str(job["id"])] = (time.monotonic() + grace, job)
+
+    def due(self) -> None:
+        now = time.monotonic()
+        for job_id, (when, job) in list(self.finished.items()):
+            if when > now:
+                continue
+            del self.finished[job_id]
+            state = job.get("state")
+            key = f"job:{job_id}:{state}"
+            if job_id in self.done_jobs or self.delivered(key) or state not in ("done", "failed", "cancelled"):
+                continue
+            name = job.get("name") or "the print"
+            took = job.get("elapsed_s")
+            took = f" after {int(took) // 3600}h{int(took) % 3600 // 60:02d}m" if took else ""
+            if state == "done":
+                notice = {"title": "3D printer: print finished", "body": f"{name} finished{took}.",
+                          "image": self.photo(f"{job_id}-done", None)}
+            elif state == "failed":
+                why = job.get("paused_reason") or "the printer reported an error"
+                notice = {"title": "3D printer: print failed", "body": f"{name} failed{took}: {why}.", "urgent": True,
+                          "image": self.photo(f"{job_id}-failed", None)}
+            else:
+                notice = {"title": "3D printer: print cancelled", "body": f"{name} was cancelled{took}.",
+                          "channels": ["chat"]}
+            self.send({"source": "forge", "key": key, "chat": self.chat, **notice})
+        if self.pending and now - self.last_retry > RETRY_PENDING_S:
+            self.last_retry = now
+            for notice in list(self.pending.values()):
+                self.send(notice)
+
+    # -- events
+    def handle(self, frame: dict) -> None:
+        kind, data = frame.get("type"), frame.get("data") or {}
+        if kind == "hello":
+            for a in data.get("attention") or []:
+                self.attention(a)
+        elif kind == "attention.new":
+            self.attention(data)
+        elif kind == "attention.answered":
+            self.answered(data)
+        elif kind == "job.finished":
+            self.job_finished(data)
+
+    def run(self, run_for: float | None = None) -> None:
+        stop_at = time.monotonic() + run_for if run_for else None
+        failures = 0
+        while stop_at is None or time.monotonic() < stop_at:
+            try:
+                ws = WebSocket(self.forge, self.token)
+            except (OSError, ConnectionError, ssl.SSLError) as exc:
+                wait = BACKOFF[min(failures, len(BACKOFF) - 1)]
+                failures += 1
+                if failures in (1, 5) or failures % 30 == 0:
+                    log(f"Forge is not reachable at {self.forge} ({exc}); trying again every {wait}s")
+                self._sleep(wait, stop_at)
+                continue
+            failures = 0
+            log(f"connected to {self.forge}")
+            ws.sock.settimeout(1.0)
+            last_frame = time.monotonic()
+            pinged = False
+            try:
+                while stop_at is None or time.monotonic() < stop_at:
+                    self.due()
+                    try:
+                        text = ws.receive()
+                    except socket.timeout:
+                        idle = time.monotonic() - last_frame
+                        if idle > DEAD_AFTER_S:
+                            raise Closed("no answer from Forge")
+                        if idle > IDLE_PING_S and not pinged:
+                            ws.send(0x9, b"bridge")
+                            pinged = True
+                        continue
+                    last_frame, pinged = time.monotonic(), False
+                    if not text:
+                        continue
+                    try:
+                        frame = json.loads(text)
+                    except ValueError:
+                        continue
+                    if isinstance(frame, dict):
+                        self.handle(frame)
+            except (Closed, OSError, ssl.SSLError) as exc:
+                log(f"lost Forge: {exc}; reconnecting")
+                self._sleep(2, stop_at)
+            finally:
+                ws.close()
+
+    def _sleep(self, seconds: float, stop_at: float | None) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and (stop_at is None or time.monotonic() < stop_at):
+            self.due()
+            time.sleep(0.2)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--config", help="config file (default $XDG_CONFIG_HOME/forge-omarchy-bridge/config.json)")
+    parser.add_argument("--run-for", type=float, help="stop after this many seconds (tests)")
+    args = parser.parse_args()
+    path = config_path(args.config)
+    try:
+        cfg = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        log(f"cannot read the config {path}: {exc}")
+        return 2
+    Bridge(cfg).run(args.run_for)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

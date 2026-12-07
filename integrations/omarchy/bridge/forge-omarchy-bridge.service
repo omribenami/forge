@@ -1,0 +1,17 @@
+# Forge -> Omarchy bridge (user service).
+#   install -Dm755 forge-omarchy-bridge ~/.local/bin/forge-omarchy-bridge
+#   install -Dm644 forge-omarchy-bridge.service ~/.config/systemd/user/forge-omarchy-bridge.service
+#   (config: ~/.config/forge-omarchy-bridge/config.json, see bridge.example.json)
+#   systemctl --user daemon-reload && systemctl --user enable --now forge-omarchy-bridge
+[Unit]
+Description=Forge to Omarchy bridge: printer questions and finished prints reach the user
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/forge-omarchy-bridge
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

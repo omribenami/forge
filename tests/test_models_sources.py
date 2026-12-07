@@ -1,0 +1,234 @@
+"""Model sources against recorded-shape responses (httpx.MockTransport), downloads and zip safety."""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import stat
+import zipfile
+
+import httpx
+import pytest
+
+from forge.config import Config
+from forge.models.errors import InvalidRequest, NotFound, Unavailable
+from forge.models.sources import Sources, base
+from forge.models.sources.printables import thumb
+
+# shapes recorded from api.printables.com/graphql/ (trimmed)
+PR_SEARCH = {"data": {"searchPrints2": {"totalCount": 3918, "items": [
+    {"id": "3161", "name": "3D BENCHY", "slug": "3d-benchy", "likesCount": 23077, "downloadCount": 610101,
+     "image": {"filePath": "media/prints/3161/images/20206_70fd/benchy.jpg"},
+     "user": {"publicUsername": "Prusa Research"}, "license": {"name": "Creative Commons — Public Domain"},
+     "summary": "Author: CreativeTools\r\n3DBenchy is a 3D model for testing 3D printers."},
+    {"id": "1192178", "name": "All Terrain Assault Benchy", "slug": "all-terrain-assault-benchy",
+     "likesCount": 2459, "downloadCount": 8658, "image": {"filePath": "media/prints/1192178/images/896/img_1899.jpeg"},
+     "user": {"publicUsername": "soozafone"}, "license": {"name": "Creative Commons — Attribution"},
+     "summary": "Blasting into public domain!"}]}}}
+PR_DETAIL = {"data": {"print": {
+    "id": "3161", "name": "3D BENCHY", "slug": "3d-benchy", "summary": "Author: CreativeTools",
+    "description": "<h3>Update</h3><p>3DBenchy is a <b>3D model</b> for benchmarking.</p>", "likesCount": 23077,
+    "downloadCount": 610101, "datePublished": "2025-02-14T09:26:10+00:00", "user": {"publicUsername": "Prusa Research"},
+    "license": {"name": "Creative Commons — Public Domain"}, "tags": [{"name": "boat"}, {"name": "benchy"}],
+    "images": [{"filePath": "media/prints/3161/images/20206_70fd/benchy.jpg"}],
+    "stls": [{"id": "49068", "name": "3dbenchy.stl", "fileSize": 684},
+             {"id": "49069", "name": "benchy.step", "fileSize": 9}]}}}
+PR_LINK = {"data": {"getDownloadLink": {"ok": True, "errors": None, "output": {
+    "link": "https://files.printables.com/media/prints/3161/stls/123914_1f1d/3dbenchy.stl"}}}}
+
+CUBE_STL = (b"solid cube\n" + b"".join(
+    b"facet normal 0 0 0\n outer loop\n" + b"".join(b"  vertex %d %d %d\n" % v for v in tri) + b" endloop\nendfacet\n"
+    for tri in [((0, 0, 0), (1, 1, 0), (1, 0, 0)), ((0, 0, 0), (0, 1, 0), (1, 1, 0)),
+                ((0, 0, 1), (1, 0, 1), (1, 1, 1)), ((0, 0, 1), (1, 1, 1), (0, 1, 1)),
+                ((0, 0, 0), (1, 0, 0), (1, 0, 1)), ((0, 0, 0), (1, 0, 1), (0, 0, 1)),
+                ((0, 1, 0), (1, 1, 1), (1, 1, 0)), ((0, 1, 0), (0, 1, 1), (1, 1, 1)),
+                ((0, 0, 0), (0, 0, 1), (0, 1, 1)), ((0, 0, 0), (0, 1, 1), (0, 1, 0)),
+                ((1, 0, 0), (1, 1, 0), (1, 1, 1)), ((1, 0, 0), (1, 1, 1), (1, 0, 1))]) + b"endsolid cube\n")
+
+TV_SEARCH = {"total": 1, "hits": [{"id": 763622, "name": "Tiny Benchy", "public_url": "https://www.thingiverse.com/thing:763622",
+                                   "thumbnail": "https://cdn.thingiverse.com/t.jpg", "creator": {"name": "maker"},
+                                   "like_count": 12, "license": "Creative Commons - Attribution"}]}
+MMF_SEARCH = {"total_count": 1, "items": [{"id": 4242, "name": "Dragon Benchy", "url": "https://www.myminifactory.com/object/dragon-benchy-4242",
+                                           "images": [{"thumbnail": {"url": "https://cdn.mmf/t.jpg"}}],
+                                           "designer": {"username": "dragonist"}, "likes": 7,
+                                           "licenses": [{"type": "creative-commons", "value": "CC BY"}]}]}
+
+
+def config(tmp_path, thingiverse=False, mmf=False) -> Config:
+    cfg = Config(data_dir=str(tmp_path / "data"))
+    if thingiverse:
+        (tmp_path / "tv.key").write_text("tv-token-for-tests\n")
+        cfg.sources.thingiverse_token_file = str(tmp_path / "tv.key")
+    if mmf:
+        (tmp_path / "mmf.key").write_text("mmf-key-for-tests\n")
+        cfg.sources.myminifactory_key_file = str(tmp_path / "mmf.key")
+    return cfg
+
+
+def router(calls: list, tv_status=200, slow_mmf: float = 0.0):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        host = request.url.host
+        if host == "api.printables.com":
+            body = json.loads(request.content)
+            if "searchPrints2" in body["query"]:
+                assert body["variables"]["q"] == "benchy"
+                return httpx.Response(200, json=PR_SEARCH)
+            if "getDownloadLink" in body["query"]:
+                assert body["variables"] == {"id": "49068", "printId": "3161"}
+                return httpx.Response(200, json=PR_LINK)
+            if body["variables"].get("id") == "404":
+                return httpx.Response(200, json={"data": {"print": None}})
+            return httpx.Response(200, json=PR_DETAIL)
+        if host == "files.printables.com":
+            return httpx.Response(200, content=CUBE_STL)
+        if host == "api.thingiverse.com":
+            assert request.headers["authorization"] == "Bearer tv-token-for-tests"
+            if tv_status != 200:
+                return httpx.Response(tv_status, text="boom")
+            return httpx.Response(200, json=TV_SEARCH)
+        if host == "www.myminifactory.com":
+            assert request.url.params["key"] == "mmf-key-for-tests"
+            if slow_mmf:
+                await asyncio.sleep(slow_mmf)
+            return httpx.Response(200, json=MMF_SEARCH)
+        return httpx.Response(404)
+    return handler
+
+
+async def test_printables_search_detail_and_download(tmp_path):
+    calls: list = []
+    src = Sources(config(tmp_path), transport=httpx.MockTransport(router(calls)))
+    hits = await src.search("benchy", "printables", 5)
+    assert hits[0] == {
+        "source": "printables", "id": "3161", "title": "3D BENCHY", "author": "Prusa Research",
+        "thumbnail": "https://media.printables.com/media/prints/3161/images/20206_70fd/thumbs/inside/320x240/jpg/benchy.webp",
+        "url": "https://www.printables.com/model/3161-3d-benchy", "likes": 23077, "downloads": 610101,
+        "license": "Creative Commons — Public Domain",
+        "summary": "Author: CreativeTools\n3DBenchy is a 3D model for testing 3D printers."}
+    d = await src.detail("printables", "3161")
+    assert d["description"].startswith("Update\n3DBenchy is a 3D model")
+    assert d["files"] == [{"index": 0, "name": "3dbenchy.stl", "size": 684, "supported": True},
+                          {"index": 1, "name": "benchy.step", "size": 9, "supported": False}]
+    assert d["images"][0].endswith("/thumbs/inside/1280x960/jpg/benchy.webp") and d["tags"] == ["boat", "benchy"]
+    fetched = await src.fetch("printables", "3161", None, tmp_path / "dl")
+    assert fetched.filename == "3dbenchy.stl" and fetched.path.read_bytes() == CUBE_STL
+    assert fetched.info["title"] == "3D BENCHY" and fetched.info["source_url"].endswith("/model/3161-3d-benchy")
+    assert fetched.others == ["benchy.step"]
+    with pytest.raises(InvalidRequest):
+        await src.fetch("printables", "3161", 1, tmp_path / "dl2")  # a STEP file cannot be imported
+    with pytest.raises(NotFound):
+        await src.detail("printables", "404")
+    await src.aclose()
+
+
+async def test_search_all_merges_and_survives_failures(tmp_path):
+    calls: list = []
+    src = Sources(config(tmp_path, thingiverse=True, mmf=True), transport=httpx.MockTransport(router(calls)))
+    hits = await src.search("benchy", "all", 10)
+    assert [(h["source"], h["id"]) for h in hits] == [("printables", "3161"), ("thingiverse", "763622"),
+                                                       ("myminifactory", "4242"), ("printables", "1192178")]
+    assert hits[2]["license"] == "CC BY" and hits[2]["author"] == "dragonist"
+    # thingiverse down + myminifactory too slow: printables still answers
+    src = Sources(config(tmp_path, thingiverse=True, mmf=True), timeout_s=0.3,
+                  transport=httpx.MockTransport(router([], tv_status=500, slow_mmf=2.0)))
+    hits = await src.search("benchy", "all", 10)
+    assert {h["source"] for h in hits} == {"printables"}
+    with pytest.raises(base.SourceError):
+        await src.search("benchy", "thingiverse", 10)
+
+
+async def test_unconfigured_sources_are_skipped(tmp_path):
+    calls: list = []
+    src = Sources(config(tmp_path), transport=httpx.MockTransport(router(calls)))
+    assert src.available() == {"printables": True, "thingiverse": False, "myminifactory": False}
+    hits = await src.search("benchy")
+    assert {h["source"] for h in hits} == {"printables"}
+    assert all(c.url.host == "api.printables.com" for c in calls)
+    with pytest.raises(Unavailable):
+        await src.search("benchy", "thingiverse")
+    with pytest.raises(InvalidRequest):
+        await src.search("benchy", "nowhere")
+    with pytest.raises(InvalidRequest):
+        await src.search("   ")
+
+
+async def test_page_urls_route_to_their_source(tmp_path):
+    calls: list = []
+    src = Sources(config(tmp_path), transport=httpx.MockTransport(router(calls)))
+    assert src.page_source("https://www.printables.com/model/3161-3d-benchy") == ("printables", "3161")
+    assert src.page_source("https://www.printables.com/de/model/3161") == ("printables", "3161")
+    assert src.page_source("https://www.thingiverse.com/thing:763622") == ("thingiverse", "763622")
+    assert src.page_source("https://example.com/model/1") is None
+    fetched = await src.fetch_url("https://www.printables.com/model/3161-3d-benchy", tmp_path / "dl")
+    assert fetched.info["source"] == "printables" and fetched.filename == "3dbenchy.stl"
+
+
+async def test_download_limits(tmp_path):
+    def handler(request):
+        if request.url.path == "/big-header":
+            return httpx.Response(200, headers={"content-length": str(10_000)}, content=b"x" * 10_000)
+        return httpx.Response(200, content=b"y" * 5000)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(InvalidRequest):
+            await base.download(client, "https://h/big-header", tmp_path, max_bytes=1000)
+        with pytest.raises(InvalidRequest):
+            await base.download(client, "https://h/stream", tmp_path, max_bytes=1000)
+        with pytest.raises(InvalidRequest):
+            await base.download(client, "ftp://h/x.stl", tmp_path)
+        path, name = await base.download(client, "https://h/files/model%20one.stl?x=1", tmp_path)
+        assert name == "model one.stl" and path.stat().st_size == 5000
+
+
+def make_zip(entries) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data, attr in entries:
+            info = zipfile.ZipInfo(name)
+            if attr:
+                info.external_attr = attr << 16
+            zf.writestr(info, data)
+    return buf.getvalue()
+
+
+def test_zip_extraction_is_safe(tmp_path):
+    z = tmp_path / "a.zip"
+    z.write_bytes(make_zip([
+        ("../../outside.stl", CUBE_STL, 0),
+        ("/abs/root.stl", CUBE_STL, 0),
+        ("C:/win/drive.stl", CUBE_STL, 0),
+        ("dir/link.stl", b"/etc/passwd", stat.S_IFLNK | 0o777),
+        ("__MACOSX/._junk.stl", b"junk", 0),
+        ("dir/good.stl", CUBE_STL, 0),
+        ("other/good.stl", CUBE_STL, 0),
+        ("notes.txt", b"hello", 0),
+    ]))
+    out = base.extract_models(z, tmp_path / "x")
+    assert sorted(p.name for p in out) == ["good-1.stl", "good.stl"]
+    assert all(p.parent == tmp_path / "x" for p in out)
+    assert not (tmp_path / "outside.stl").exists()
+    # declared and real sizes are both capped
+    with pytest.raises(InvalidRequest):
+        base.extract_models(z, tmp_path / "y", max_file=100)
+    big = tmp_path / "bomb.zip"
+    big.write_bytes(make_zip([("a.stl", b"0" * 200_000, 0), ("b.stl", b"0" * 200_000, 0)]))
+    with pytest.raises(InvalidRequest):
+        base.extract_models(big, tmp_path / "z", max_total=300_000)
+    many = tmp_path / "many.zip"
+    many.write_bytes(make_zip([(f"f{i}.stl", b"x", 0) for i in range(30)]))
+    with pytest.raises(InvalidRequest):
+        base.extract_models(many, tmp_path / "w", max_members=10)
+
+
+def test_pick_and_thumbs():
+    assert base.pick(["a.stl", "b.3mf", "c.stl"], None) == 1
+    assert base.pick(["a.step", "b.stl"], None) == 1
+    assert base.pick(["a.stl", "b.stl"], 1) == 1
+    with pytest.raises(InvalidRequest):
+        base.pick(["a.stl"], 3)
+    with pytest.raises(InvalidRequest):
+        base.pick(["a.step"], None)
+    assert thumb("media/prints/1/images/2/photo.PNG") == \
+        "https://media.printables.com/media/prints/1/images/2/thumbs/inside/320x240/png/photo.webp"
+    assert base.safe_member_name("a/../b.stl") is None and base.safe_member_name("./x/y.stl") == "y.stl"

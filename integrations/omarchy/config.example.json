@@ -1,0 +1,23 @@
+{
+  "forge_url": "http://forge.local:8484",
+  "token_keyring": {"application": "forge", "service": "api-token"},
+
+  "home_assistant": {
+    "url": "http://homeassistant.local:8123",
+    "token_keyring": {"application": "home-assistant", "service": "api-token"}
+  },
+
+  "displays": {
+    "tablet": {
+      "fully_kiosk_device_id": "<Home Assistant device id of the Fully Kiosk tablet>"
+    },
+    "projector": {
+      "show_script": "script.projector_show_url",
+      "url_field": "url",
+      "media_player": "media_player.projector"
+    },
+    "phone": {
+      "flux_devices": []
+    }
+  }
+}

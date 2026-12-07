@@ -1,0 +1,13 @@
+# Build context for deploy/Dockerfile (BuildKit reads <Dockerfile>.dockerignore next to the
+# Dockerfile). Allow-list: only what the image needs.
+*
+!pyproject.toml
+!src/
+!profiles/
+!web/
+**/__pycache__
+**/*.pyc
+web/node_modules
+web/dist
+src/forge/static/*
+!src/forge/static/.keep
