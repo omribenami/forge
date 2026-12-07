@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+data/
+node_modules/
+web/dist/
+src/forge/static/*
+!src/forge/static/.keep
+forge.yaml
+*.key
+.pytest_cache/

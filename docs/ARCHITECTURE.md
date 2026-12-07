@@ -1,0 +1,214 @@
+# Forge — architecture and contract
+
+Forge is a standalone fabrication server: it finds, downloads, generates, modifies and explains
+3D models, slices them, drives a 3D printer end to end, watches the print through a camera with a
+vision model, and presents everything in a holographic "workshop HUD" that runs in any browser
+(PC, wall tablet, phone). Any assistant (Omarchy, Home Assistant, scripts) controls it over the
+HTTP/WebSocket API below. Forge never depends on the assistant.
+
+This file is the CONTRACT between components. Change it only together with every side.
+
+## Runtime
+
+- Python >= 3.11, FastAPI + uvicorn, one process. Default port **8484**.
+- Runs next to the printer (USB). Ships as a Docker image (`deploy/`), with the serial device and
+  `prusa-slicer` + `openscad` + `ffmpeg` inside.
+- Data dir (`config.data_dir`, default `./data`):
+  ```
+  data/models/<model_id>/meta.json            Model record (below)
+  data/models/<model_id>/v<N>.stl|.3mf        versions (v0 = original download)
+  data/models/<model_id>/current.glb          viewer mesh of the current version, one node per part
+  data/models/<model_id>/thumb.png
+  data/gcode/<gcode_id>.gcode + <gcode_id>.json (meta) + <gcode_id>.toolpath.bin + <gcode_id>.layers.json
+  data/snapshots/<yyyymmdd>/<ts>-<camera>.jpg
+  data/timelapse/<job_id>/<frame>.jpg (+ <job_id>.mp4 when done)
+  data/state/*.json                           job history, vision settings, attention requests
+  ```
+- IDs: short url-safe strings (`forge.store.new_id(prefix)`, e.g. `m_8f3k2a`, `g_...`, `j_...`, `a_...`).
+
+## Module ownership
+
+| Area | Files |
+|---|---|
+| core (shared, already written) | `config.py`, `events.py`, `store.py`, `ai.py` |
+| server + printer | `app.py`, `printer/*`, `viewer.py`, `api/printer.py`, `api/viewer.py`, `api/system.py` |
+| models | `models/*`, `api/models.py`, `api/gcode.py` |
+| vision | `vision/*`, `api/vision.py` |
+| HUD | `web/` (Vite + three.js) building into `src/forge/static/` |
+| integration + deploy | `deploy/`, `integrations/omarchy/`, `README.md` |
+
+Each `api/<x>.py` exposes `router = fastapi.APIRouter()`; `app.py` mounts every router under
+`/api` and serves `src/forge/static/` at `/` (SPA fallback to `index.html`).
+Services are reached through `forge.app.services(request)` → an object with attributes
+`config, bus, printer (PrinterManager), jobs (JobManager), library (ModelLibrary),
+gcode (GcodeStore), slicer (Slicer), vision (Watchdog), attention (AttentionBoard), viewer (ViewerHub)`.
+Each component exposes a `create(config, bus, services) -> obj` factory plus optional async
+`start()` / `stop()`; app.py builds them in that order and starts them on startup.
+
+## Auth
+
+If `config.api_token` is set, every `/api` request except `GET /api/health` must carry
+`Authorization: Bearer <token>` or `?token=<token>` (the HUD gets it from its URL once and keeps it
+in localStorage). Unset = open on the LAN.
+
+## Events (WebSocket `GET /api/ws`)
+
+Server → client frames: `{"type": str, "data": {...}, "ts": float}`. On connect the server sends
+`hello` with a snapshot: `{"printer": PrinterState, "job": JobState|null, "viewer": ViewerState,
+"vision": VisionStatus, "attention": [Attention open]}`.
+Client → server: `{"type":"hello","display":"pc|tablet|phone|<name>"}` and
+`{"type":"viewer.command","data":ViewerCommand}`.
+
+`forge.events.EventBus.publish(type, data)` is the only way to emit. Types:
+
+| type | data |
+|---|---|
+| `printer.state` | PrinterState (≤ 2 Hz, and on every change of `state`) |
+| `printer.log` | `{"dir":"tx"|"rx","line":str}` (only when a terminal client asked: throttled) |
+| `job.update` | JobState |
+| `job.finished` | JobState (state done/cancelled/failed) |
+| `model.updated` | Model |
+| `model.parts` | `{"model_id", "parts":[Part]}` |
+| `slice.progress` | `{"model_id","progress":0..1,"message"}` |
+| `slice.done` | GcodeFile |
+| `vision.check` | VisionCheck |
+| `attention.new` / `attention.answered` | Attention |
+| `viewer.command` | ViewerCommand (to every display) |
+| `viewer.state` | ViewerState |
+| `notice` | `{"level":"info|warn|error","text":str}` (spoken/shown by clients) |
+
+## Data shapes (JSON)
+
+```
+PrinterState {
+  connected: bool, backend: "marlin"|"octoprint"|"moonraker"|"simulator",
+  state: "offline"|"connecting"|"idle"|"heating"|"printing"|"pausing"|"paused"|"cancelling"|"error",
+  message: str,                                   # last firmware/backend message or error
+  temps: { hotend: {actual, target}, bed: {actual, target}, chamber?: {...} },
+  position: {x, y, z, e} | null,
+  fan_percent: num, speed_percent: num, flow_percent: num,
+  bed: {x, y, z}                                  # build volume mm
+  job: JobState | null
+}
+JobState {
+  id, gcode_id, name, state: "starting"|"printing"|"pausing"|"paused"|"resuming"|"cancelling"|"done"|"cancelled"|"failed",
+  progress: 0..1 (by bytes/lines sent), line: int, line_count: int,
+  layer: int, layer_count: int, z: float,
+  elapsed_s, remaining_s (slicer estimate scaled by progress) | null,
+  started_at, finished_at | null, paused_reason: str | null, filament_used_mm
+}
+Model {
+  id, title, source: "printables"|"thingiverse"|"myminifactory"|"url"|"upload"|"generated",
+  source_url, author, license, description, created_at,
+  version: int, versions: [{n, op_summary, created_at}],
+  files: [{name, kind:"stl"|"3mf"|"obj"|"step"|"scad"}],
+  analysis: Analysis | null, parts: [Part], thumbnail_url, glb_url
+}
+Analysis {
+  bbox_mm: {x,y,z}, volume_cm3, surface_area_cm2, triangles, watertight: bool,
+  est_filament_g, est_print_minutes | null, overhang_ratio, fits_bed: bool,
+  issues: [{level:"info|warn|error", text}]
+}
+Part {
+  id ("p0".."pN", also the GLB node name), name, description, function, print_notes,
+  color: "#rrggbb", bbox_mm: {min:[x,y,z], max:[x,y,z]}, centroid: [x,y,z], volume_cm3,
+  explode: [dx,dy,dz]   # unit direction for the exploded view
+}
+GcodeFile {
+  id, name, model_id | null, created_at, size_bytes, line_count, layer_count,
+  est_seconds | null, filament_mm | null, filament_g | null, max_z,
+  bbox: {min:[x,y,z], max:[x,y,z]}, slicer, profile, settings: {layer_height, infill, supports, ...}
+}
+VisionCheck {
+  id, at, job_id | null, camera_id, snapshot_url,
+  verdict: "ok"|"warning"|"failure"|"unknown", confidence: 0..1,
+  issues: [{kind:"spaghetti"|"detached"|"layer_shift"|"blob"|"warping"|"stringing"|"under_extrusion"|"no_extrusion"|"bed_empty"|"obstruction"|"other", text}],
+  summary: str, action_taken: "none"|"paused"|"asked"
+}
+VisionStatus { enabled, camera_id, interval_s, pause_threshold, warn_threshold, last: VisionCheck | null }
+Attention {
+  id, created_at, kind: "print_failure"|"needs_input"|"filament"|"done", job_id | null,
+  title, message, snapshot_url | null,
+  options: [{action:"resume"|"cancel"|"ignore"|"retry_check"|"custom", label}],
+  status: "open"|"answered"|"expired", answer: {action, note, by, at} | null
+}
+ViewerState {
+  model_id | null, gcode_id | null, mode, explode: 0..1, focus_part | null, isolated: bool,
+  layer: int | null, auto_rotate: bool, camera: {yaw, pitch, distance} , displays: [{id, kind, since}]
+}
+ViewerCommand { cmd, args: {...}, target: "all" | <display id> }
+```
+
+## REST endpoints (all under `/api`)
+
+System: `GET /health` → `{ok, version}`; `GET /system` → `{version, config_summary, capabilities:{slicer, openscad, ffmpeg, ai, cameras}}`.
+
+Printer (server+printer owner):
+- `GET /printer` → PrinterState
+- `POST /printer/connect` `{port?, baud?}`; `POST /printer/disconnect`
+- `POST /printer/gcode` `{lines:[str]}` (refused while printing unless the line is in the live-tune allow list: M104/M140/M106/M107/M220/M221/M290 babystep)
+- `POST /printer/home` `{axes:"XYZ"}`; `POST /printer/jog` `{x?,y?,z?,feed?}` (relative); `POST /printer/temperature` `{hotend?, bed?}`
+- `POST /printer/fan` `{percent}`; `POST /printer/speed` `{percent}`; `POST /printer/flow` `{percent}`; `POST /printer/babystep` `{z_mm}`
+- `POST /printer/emergency_stop` (M112, then reconnect required)
+- `POST /jobs` `{gcode_id}` → JobState (409 if busy/offline); `GET /jobs/current` → JobState|null; `GET /jobs` → history
+- `POST /jobs/current/pause` `{reason?}`, `POST /jobs/current/resume`, `POST /jobs/current/cancel` `{reason?}`
+
+Models (models owner):
+- `GET /models/search?q=&source=all|printables|thingiverse|myminifactory&limit=20` → `[SearchHit{source, id, title, author, thumbnail, url, likes, downloads, license, summary}]`
+- `GET /models/search/{source}/{id}` → detail with `files:[{index,name,size}]` and images
+- `POST /models/import` `{source, id, file_index?}` or `{url}` → Model
+- `POST /models/upload` (multipart `file`) → Model
+- `POST /models/generate` `{prompt}` → Model (LLM writes OpenSCAD, Forge renders it; the .scad is kept so later edits can change parameters)
+- `GET /models` → [Model]; `GET /models/{id}` → Model; `DELETE /models/{id}`
+- `GET /models/{id}/glb` → the current version as binary glTF; one mesh node per part, node.name = part id; units mm, Z up as in the printer (the viewer rotates to Y-up itself)
+- `GET /models/{id}/stl` → current version STL; `GET /models/{id}/thumb.png`
+- `POST /models/{id}/transform` `{ops:[Op]}` → Model (new version). Op is one of
+  `{op:"scale", factor?:num, size_mm?:{x?,y?,z?}, uniform?:true}`, `{op:"rotate", axis:"x|y|z", degrees}`,
+  `{op:"mirror", axis}`, `{op:"lay_flat"}` (best face down), `{op:"center"}` (bed centre, z=0),
+  `{op:"cut", axis, at_mm, keep:"below|above|both"}`, `{op:"repair"}`, `{op:"hollow", wall_mm}`,
+  `{op:"drill", diameter_mm, axis, at:[x,y]}`, `{op:"emboss_text", text, face:"top|front|...", depth_mm, size_mm}`,
+  `{op:"set_param", name, value}` (generated/.scad models only), `{op:"edit", instruction}` (LLM edit of a .scad model)
+- `POST /models/{id}/undo` → Model; `GET /models/{id}/analysis` → Analysis
+- `POST /models/{id}/parts/explain` → 202; emits `model.parts` when the LLM has named/explained the parts
+- `POST /models/{id}/slice` `{profile?, overrides?:{layer_height, infill_percent, supports:bool, brim:bool, nozzle_temp, bed_temp}}` → 202 + `slice.progress`/`slice.done`; or `?wait=1` → GcodeFile
+- `GET /profiles` → `[{id, name, printer, kind}]`
+
+G-code (models owner): `GET /gcode`, `GET /gcode/{id}`, `POST /gcode/upload` (multipart), `DELETE /gcode/{id}`,
+`GET /gcode/{id}/file`, `GET /gcode/{id}/layers` → `[{z, line_start, line_end, seg_start, seg_count}]`,
+`GET /gcode/{id}/toolpath.bin` → little-endian Float32Array, 7 floats per extrusion segment:
+`x0,y0,z0,x1,y1,z1,type` in file order; type: 1 outer wall, 2 inner wall, 3 infill, 4 solid infill,
+5 top solid, 6 support, 7 skirt/brim, 8 bridge, 9 other. Travel moves are omitted.
+The JobManager uses `layers` (`line_start`) to turn the current line into `layer`.
+
+Vision (vision owner):
+- `GET /vision/cameras` → `[{id, name, kind}]`; `GET /vision/cameras/{id}/snapshot.jpg`; `GET /vision/cameras/{id}/stream` (MJPEG)
+- `GET /vision/status` → VisionStatus; `PUT /vision/settings` `{enabled?, camera_id?, interval_s?, pause_threshold?, warn_threshold?}`
+- `POST /vision/check` → VisionCheck (now); `GET /vision/checks?job_id=` → [VisionCheck]
+- `GET /snapshots/{path}` → stored jpg
+- `GET /attention` → [Attention]; `POST /attention/{id}/answer` `{action, note?, by?}` → Attention
+  (resume → jobs.resume, cancel → jobs.cancel, ignore → resume and suppress the same issue kind for 10 min)
+- `GET /timelapse/{job_id}.mp4`
+
+Viewer (server owner): `GET /viewer/state`; `POST /viewer/command` ViewerCommand → ViewerState; `GET /viewer/displays`.
+Commands (`cmd` → `args`): `load_model{model_id}`, `load_gcode{gcode_id}`, `live{}` (follow the active job),
+`rotate{yaw?, pitch?, roll?}` (degrees, relative), `set_view{preset:"front|back|left|right|top|bottom|iso"}`,
+`zoom{factor}` (>1 closer), `explode{amount:0..1}`, `focus_part{part_id}`, `isolate_part{part_id}`, `show_all{}`,
+`highlight_part{part_id}`, `layer{index? , fraction?}`, `mode{mode:"hologram|solid|xray|wireframe|toolpath|live"}`,
+`auto_rotate{on, speed?}`, `annotate{on}`, `reset{}`, `scan{}` (replay the hologram build-up effect), `say{text}` (caption on screen).
+The hub keeps ViewerState for late joiners and rebroadcasts each command as `viewer.command`.
+
+## AI
+
+`forge.ai.AI` (already written): OpenAI-compatible chat completions (default the Vercel AI Gateway).
+`await ai.complete(system, user, *, images=[jpeg bytes], json_schema=None, model=None)` → str or parsed dict.
+Models from config: `ai.text_model`, `ai.vision_model`. `ai.available` is False without a key; every
+caller must degrade gracefully (no explanations, vision verdict "unknown").
+
+## Safety rules (printer)
+
+- Never start a job unless state is idle and temps are not in error; never send G-code to a
+  disconnected backend; thermal runaway / firmware `Error:` → state error + `notice` + Attention.
+- Pause = finish the current move, retract 1 mm, lift Z 5 mm (bounded by max Z), park at
+  (min X, max Y-10), keep temps; Resume = restore position, temps, prime, continue.
+- Cancel = stop streaming, turn off heaters and fan, lift Z 10 mm, home X/Y, disable steppers (M84).
+- Vision may only pause, never cancel, on its own.
