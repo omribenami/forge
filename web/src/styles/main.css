@@ -735,8 +735,8 @@ body.dragging-file .drop-hint { display: flex; }
 .sheet { display: none; }
 .layout-phone { --top: 50px; --edge: 10px; --touch: 40px; --fs: 15px; --stage-h: 54vh; }
 @supports (height: 1dvh) { .layout-phone { --stage-h: 54dvh; } }
-.layout-phone .stage { bottom: auto; height: var(--stage-h); }
-.layout-phone .fx { bottom: auto; height: var(--stage-h); }
+.layout-phone:not(.kiosk) .stage { bottom: auto; height: var(--stage-h); }
+.layout-phone:not(.kiosk) .fx { bottom: auto; height: var(--stage-h); }
 .layout-phone .col, .layout-phone .left-handle { display: none !important; }
 .layout-phone .topbar { gap: 8px; padding: 0 10px; }
 .layout-phone .brand small, .layout-phone .status .st:not(.link), .layout-phone .btn.share { display: none; }

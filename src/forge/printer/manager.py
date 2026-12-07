@@ -167,6 +167,18 @@ class PrinterManager:
         """Connect at startup and again after the connection is lost (not after a user disconnect)."""
         while True:
             st = self.backend.status
+            jobs = getattr(self.services, "jobs", None)
+            idle = (jobs.current() if jobs is not None else None) is None
+            if (self._auto_connect and st.connected and st.state == "error" and idle
+                    and getattr(self.backend, "comms_lost", False)):
+                # The link went silent (a USB hiccup, the printer power-cycled): reconnect rather than stay
+                # in error and refuse every print. A firmware halt (thermal, kill) is left for the user.
+                log.warning("the printer stopped responding; reconnecting")
+                try:
+                    await self.backend.disconnect()
+                except Exception:  # noqa: BLE001
+                    log.exception("disconnect before reconnecting failed")
+                st = self.backend.status
             if self._auto_connect and not st.connected and st.state != "connecting":
                 try:
                     await self.backend.connect()

@@ -37,6 +37,12 @@ Displays (`show` / `hide`, `target`):
 - `phone`: a link through the Flux phone link (`share.url` on the user's fluxd socket).
 - `all`: pc, tablet and phone (never the projector unless named).
 
+For a phone call, configure `forge_lan_url` and `forge_tailscale_url` with the two
+addresses of the **Forge server** (which may be a different computer from Omarchy).
+The phone chooses the address matching its current call connection and tries the
+other address if the page cannot connect. Both links preserve model selection and
+authentication. `forge_url` remains the tool's API address and the default LAN URL.
+
 The HUD URL is `<forge_url>/?display=<kind>[&model=..|&gcode=..][&kiosk=1][&token=..]`; with a model
 or G-code the tool also sends `load_model` / `load_gcode` to `/api/viewer/command`, so displays that
 already show Forge switch at once, and every later `viewer` command reaches all of them.

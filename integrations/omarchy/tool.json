@@ -1,6 +1,6 @@
 {
   "name": "forge",
-  "description": "3D printing through Forge, the user's fabrication server: design a custom part from a description (design, edit_design; Forma CAD), find models online (search, details, import), change a model (transform, undo), explain its parts, slice it, start, pause, resume or cancel prints, tune temperatures, fan and speed, look at the print through its camera (snapshot, check), answer the printer's questions (attention, answer) and drive the 3D viewer (viewer: rotate, view, zoom, explode, focus a part, layers, modes, captions) on the PC, the wall tablet, the projector or the phone (show, hide). For any 3D-printing or design request follow the 3d-printing skill. Safety: start a print or heat up only after the user said yes (confirmed true); cancel only when the user asked; when the printer asks something, tell the user and pass their answer with operation answer.",
+  "description": "3D printing through Forge, the user's fabrication server: design a custom part from a description (design, edit_design; Forma CAD), find models online (search, details, import), change a model (transform, undo), explain its parts, slice it, start, pause, resume or cancel prints, tune temperatures, fan and speed, look at the print through its camera (snapshot, check), answer the printer's questions (attention, answer) and drive the 3D viewer (viewer: rotate, view, zoom, explode, focus a part, layers, modes, captions) on the PC, the wall tablet, the projector or the phone (show, hide); during a phone call, search results and models appear on the call screen itself. For any 3D-printing or design request follow the 3d-printing skill. Safety: start a print or heat up only after the user said yes (confirmed true); cancel only when the user asked; when the printer asks something, tell the user and pass their answer with operation answer.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -37,7 +37,7 @@
           "show",
           "hide"
         ],
-        "description": "status: printer, job, open questions, camera watch, what the viewer shows. attention: the printer's open questions. answer: reply to one (action). search: models online (query). details: one search result's files (source, id). import: add a model to the library (source+id, or url, or a local path). design: design a new part with Forma from a description (description, name). design_script: build a Forma-Pipe script written by you or a coding task (script or path). edit_design: change a designed part (model_id, instruction). generate: make a model with OpenSCAD instead (prompt). models: the library. model: one model with its parts. analyze: size, fit, time, filament, problems. transform: change a model (ops); undo: back one version. explain: name and explain each part. profiles: slicer profiles. slice: make G-code (model_id, profile, settings). gcodes: sliced files. print: start one (gcode_id; confirmed). pause/resume/cancel the current print. set: hotend, bed, fan_percent, speed_percent, flow_percent. snapshot: a camera photo. check: the vision model judges the print now. viewer: a command to the 3D viewer (cmd, args, target). show: open the viewer on a display (target, model_id or gcode_id). hide: take it off a display."
+        "description": "status: printer, job, open questions, camera watch, what the viewer shows. attention: the printer's open questions. answer: reply to one (action). search: models online (query); in a phone call their pictures appear numbered on the phone screen at once. details: one search result's files (source, id). import: add a model to the library (source+id, or url, or a local path). design: design a new part with Forma from a description (description, name). design_script: build a Forma-Pipe script written by you or a coding task (script or path). edit_design: change a designed part (model_id, instruction). generate: make a model with OpenSCAD instead (prompt). models: the library. model: one model with its parts. analyze: size, fit, time, filament, problems. transform: change a model (ops); undo: back one version. explain: name and explain each part. profiles: slicer profiles. slice: make G-code (model_id, profile, settings). gcodes: sliced files. print: start one (gcode_id; confirmed). pause/resume/cancel the current print. set: hotend, bed, fan_percent, speed_percent, flow_percent. snapshot: a camera photo. check: the vision model judges the print now. viewer: a command to the 3D viewer (cmd, args, target). show: open the 3D viewer on a display (target; model_id, gcode_id, or result N of the last search, or source+id: imported first). While the user talks on the phone, use target phone: it opens inside the call screen and the talk goes on. hide: take it off a display."
       },
       "query": {
         "type": "string",
@@ -402,6 +402,10 @@
       "brief": {
         "type": "boolean",
         "description": "For status: one short line."
+      },
+      "result": {
+        "type": "integer",
+        "description": "show: the number of a result of the last search (the user says 'number 2'); it is imported first."
       }
     },
     "required": [

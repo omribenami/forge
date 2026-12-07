@@ -180,6 +180,7 @@ class MarlinBackend(PrinterBackend):
         self._generation = 0
         self._ready = False             # port open and the firmware answered the handshake
         self._halted = False            # the firmware stopped: refuse commands until restart/reconnect
+        self.comms_lost = False         # halted because the link went silent, not by a firmware error
         self._closing = False
         self._handshaking = False
         self._handshake_ok: asyncio.Event | None = None
@@ -280,6 +281,7 @@ class MarlinBackend(PrinterBackend):
         self._transport = await self._loop.run_in_executor(self._tx, self._transport_factory, port, baud)
         self._reset_protocol()
         self._halted = False
+        self.comms_lost = False
         self.motion = MotionState()
         self.firmware_info = {}
         st = self.status
@@ -756,6 +758,7 @@ class MarlinBackend(PrinterBackend):
     def _provoke(self, now: float, why: str) -> None:
         self._timeouts += 1
         if self._timeouts > self.max_timeouts:
+            self.comms_lost = True   # the manager reconnects by itself when no print is running
             self._fatal("The printer stopped responding")
             return
         log.warning("%s; sending M105", why)

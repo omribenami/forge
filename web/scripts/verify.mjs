@@ -237,6 +237,19 @@ if (want('phone')) {
 }
 
 // ---------------------------------------------------------------- projector (HY300-class, low preset)
+if (want('phone-kiosk')) {
+  const { ctx, page, errors } = await open('phone-kiosk', { width: 412, height: 650 }, '?display=phone&kiosk=1&model=m_bitbox02&boot=0', { touch: true, mobile: true, dpr: 2 });
+  const state = await page.evaluate(() => {
+    const v = window.__forge.viewer;
+    return { model: v.model?.info.id, stageHeight: v.container.getBoundingClientRect().height, height: innerHeight };
+  });
+  check('phone kiosk fills its viewport', Math.abs(state.stageHeight - state.height) < 2, JSON.stringify(state));
+  check('phone kiosk loads the requested model', state.model === 'm_bitbox02', state.model);
+  await shot(page, 'phone-kiosk.png');
+  done('phone-kiosk', errors);
+  await ctx.close();
+}
+
 if (want('projector')) {
   const { ctx, page, errors } = await open('projector', { width: 1280, height: 720 }, '?display=projector&kiosk=1&boot=0');
   const q = await page.evaluate(() => {

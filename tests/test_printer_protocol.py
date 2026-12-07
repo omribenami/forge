@@ -449,3 +449,57 @@ async def test_simulator_backend_speaks_the_same_protocol():
         assert backend.status.state == "idle" and not backend.sim.halted
     finally:
         await backend.disconnect()
+
+
+async def test_manager_reconnects_after_the_printer_went_silent(monkeypatch):
+    from forge.events import EventBus
+    from forge.printer import manager as manager_mod
+
+    silent = {"on": False}
+
+    def special(cmd: str, n: int | None) -> list[str] | None:
+        return [] if silent["on"] else None              # a silent link: no ok, nothing
+
+    port = ScriptedSerial(Firmware(special))
+    backend = MarlinBackend(config(), transport_factory=lambda _p, _b: port)
+    backend.ok_timeout, backend.max_timeouts = 0.2, 1
+    monkeypatch.setattr(manager_mod, "RECONNECT_INTERVAL_S", 0.1)
+    services = type("S", (), {"jobs": None, "attention": None})()
+    mgr = manager_mod.PrinterManager(config(), EventBus(), services, backend=backend)
+    await mgr.start()
+    try:
+        await until(lambda: backend.status.state == "idle")
+        silent["on"] = True
+        with pytest.raises(PrinterError):
+            await asyncio.wait_for(backend.send("G1 X5"), 5)
+        assert backend.status.state == "error" and backend.comms_lost
+        silent["on"] = False                               # the link is back (USB hiccup over)
+        await until(lambda: backend.status.connected and backend.status.state == "idle", 5)
+        assert not backend.comms_lost
+    finally:
+        await mgr.stop()
+
+
+async def test_manager_leaves_a_firmware_halt_alone(monkeypatch):
+    from forge.events import EventBus
+    from forge.printer import manager as manager_mod
+
+    def special(cmd: str, n: int | None) -> list[str] | None:
+        if cmd == "M104 S200":
+            return ["Error:Thermal Runaway, system stopped! Heater_ID: 0", "Error:Printer halted. kill() called!"]
+        return None
+
+    port = ScriptedSerial(Firmware(special))
+    backend = MarlinBackend(config(), transport_factory=lambda _p, _b: port)
+    monkeypatch.setattr(manager_mod, "RECONNECT_INTERVAL_S", 0.05)
+    services = type("S", (), {"jobs": None, "attention": None})()
+    mgr = manager_mod.PrinterManager(config(), EventBus(), services, backend=backend)
+    await mgr.start()
+    try:
+        await until(lambda: backend.status.state == "idle")
+        with pytest.raises(PrinterError):
+            await backend.send("M104 S200")
+        await asyncio.sleep(0.4)                            # several reconnect rounds
+        assert backend.status.state == "error" and not backend.comms_lost
+    finally:
+        await mgr.stop()

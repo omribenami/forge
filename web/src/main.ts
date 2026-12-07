@@ -42,6 +42,20 @@ const commander = new Commander(viewer, link, {
   say: (text) => caption.say(text),
   feed: (c, remote) => feed.show(c, remote),
 });
+// An explicit display link must work even when the server has no current model.
+const requestedModel = env.params.get('model');
+const requestedGcode = env.params.get('gcode');
+if (requestedGcode) commander.act('load_gcode', { gcode_id: requestedGcode });
+else if (requestedModel) commander.act('load_model', { model_id: requestedModel });
+let initialSelection = true;
+function syncViewer(state: ViewerState): void {
+  if (initialSelection && (requestedModel || requestedGcode)) {
+    initialSelection = false;
+    return;
+  }
+  initialSelection = false;
+  commander.sync(state);
+}
 const input = new Input(viewer, shell.stage, commander);
 const readout = buildReadout(shell, viewer);
 const placeFloating = () => {
@@ -132,7 +146,7 @@ link.on('hello', (d: Hello & Record<string, any>) => {
   if (d.you?.id) commander.myIds.add(String(d.you.id));
   if (d.viewer) {
     identify(d.viewer.displays);
-    if (store.share.value !== 'solo' || !viewer.model) commander.sync(d.viewer);
+    if (store.share.value !== 'solo' || !viewer.model) syncViewer(d.viewer);
   }
 });
 link.on('printer.state', (p: PrinterState) => {
@@ -187,7 +201,7 @@ setTimeout(async () => {
       api.get<PrinterState>('/api/printer').catch(() => null),
     ]);
     if (printer) { store.printer.set(printer); store.job.set(printer.job ?? null); }
-    if (state && !helloSeen) commander.sync(state);
+    if (state && !helloSeen) syncViewer(state);
   } catch { /* offline: standby hologram stays */ }
 }, 4000);
 

@@ -15,6 +15,7 @@ or phone push). The Forge API itself is still called.
 from __future__ import annotations
 
 import json
+import ipaddress
 import mimetypes
 import os
 import re
@@ -68,6 +69,12 @@ def load_config() -> dict:
     if not re.match(r"^https?://[^/\s]+$", url):
         raise Fail("forge_url in config.json must look like http://host:8484")
     cfg["forge_url"] = url
+    for key in ("forge_lan_url", "forge_tailscale_url"):
+        if cfg.get(key):
+            value = str(cfg[key]).rstrip("/")
+            if not re.match(r"^https?://[^/\s]+$", value):
+                raise Fail(f"{key} must look like http://host:8484")
+            cfg[key] = value
     return cfg
 
 
@@ -379,11 +386,29 @@ def op_search(api: Forge, args: dict, cfg: dict):
     query = str(need(args, "query", "what to look for")).strip()
     hits = api.get("/models/search", query={"q": query, "source": args.get("source") or "all",
                                             "limit": int(args.get("limit") or 8)}, timeout=40) or []
-    return {"results": [clean({"source": h.get("source"), "id": h.get("id"), "title": h.get("title"),
-                               "author": h.get("author"), "likes": h.get("likes"), "downloads": h.get("downloads"),
-                               "license": h.get("license"), "summary": (h.get("summary") or "")[:160] or None})
-                        for h in hits if isinstance(h, dict)][:20],
-            "next": "import one with operation import (source + id), then show it"}
+    hits = [h for h in hits if isinstance(h, dict)][:12]
+    # Results with a picture first, so the numbers on the phone screen and in this list match.
+    hits.sort(key=lambda h: not re.match(r"https?://", str(h.get("thumbnail") or "")))
+    results = [clean({"n": i + 1, "source": h.get("source"), "id": h.get("id"), "title": h.get("title"),
+                      "author": h.get("author"), "likes": h.get("likes"), "downloads": h.get("downloads"),
+                      "license": h.get("license"), "summary": (h.get("summary") or "")[:160] or None})
+               for i, h in enumerate(hits)]
+    state = read_state()
+    state["last_search"] = [{"n": r["n"], "source": r.get("source"), "id": r.get("id"), "title": r.get("title")}
+                            for r in results]
+    if not DRY:
+        write_state(state)
+    pictures = [{"src": h["thumbnail"], "caption": " · ".join(str(x) for x in (h.get("title"), h.get("author")) if x)}
+                for h in hits if re.match(r"https?://", str(h.get("thumbnail") or ""))]
+    shown = 0
+    if pictures and not DRY:
+        shown = omarchy_display({"title": f"{query} — say a number", "images": pictures}) or 0
+    out = {"results": results}
+    if shown:
+        out["on_the_phone_screen"] = (f"results 1-{len(pictures)} are on the phone screen now as numbered pictures: "
+                                      "describe them briefly and let the user pick a number")
+    out["next"] = "to see one in 3D: operation show with result N (it imports it first) and target phone"
+    return out
 
 
 def op_details(api: Forge, args: dict, cfg: dict):
@@ -888,7 +913,39 @@ class Flux:
             self.sock.close()
 
 
-def show_phone(cfg: dict, url: str) -> str:
+def omarchy_display(payload: dict) -> int | None:
+    """Shows a page on the screen of the phone call in progress (Omarchy's control socket,
+    `display <json>`): it opens in front of the call view while the conversation goes on.
+    The number of calls that got it, or None when Omarchy cannot do it."""
+    path = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "omarchy-ai-control.sock"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(str(path))
+            client.sendall(("display " + json.dumps(payload, ensure_ascii=False) + "\n").encode())
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = client.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        reply = json.loads(data or b"{}")
+    except (OSError, ValueError):
+        return None
+    return int(reply.get("phone_calls") or 0) if reply.get("ok") else None
+
+
+def show_phone(cfg: dict, url: str, title: str = "") -> str:
+    # In a call: the viewer pops up inside the call's own screen and the talk goes on.
+    if DRY:
+        return f"dry run: would show {redact(url)} on the phone call's screen (or send the link)"
+    suffix = url.removeprefix(cfg["forge_url"])
+    urls = {"lan": cfg.get("forge_lan_url", cfg["forge_url"]) + suffix}
+    if cfg.get("forge_tailscale_url"):
+        urls["tailscale"] = cfg["forge_tailscale_url"] + suffix
+    calls = omarchy_display({"url": url, "urls": urls, "title": title or "3D model"})
+    if calls:
+        return "shown on the phone, in front of the call; the conversation goes on"
     wanted = set(((cfg.get("displays") or {}).get("phone") or {}).get("flux_devices") or [])
     try:
         flux = Flux()
@@ -904,7 +961,12 @@ def show_phone(cfg: dict, url: str) -> str:
         if DRY:
             return f"dry run: would send the link {redact(url)} to {names}"
         for d in devices:
-            flux.call("share.url", {"device": d["id"], "url": url})
+            try:
+                address = ipaddress.ip_address(d.get("ip", ""))
+                tail = address in ipaddress.ip_network("100.64.0.0/10") or address in ipaddress.ip_network("fd7a:115c:a1e0::/48")
+            except ValueError:
+                tail = False
+            flux.call("share.url", {"device": d["id"], "url": urls.get("tailscale" if tail else "lan", url)})
         return f"link sent to {names}: tap it to open"
     except OSError as exc:
         raise Fail(f"the phone link failed: {exc}") from None
@@ -924,19 +986,69 @@ def _targets(args: dict) -> list[str]:
     return [target]
 
 
+def model_title(api: Forge, mid, gid) -> str:
+    try:
+        if mid:
+            return str((api.get(f"/models/{q(mid)}") or {}).get("title") or "")
+        if gid:
+            return str((api.get(f"/gcode/{q(gid)}") or {}).get("name") or "")
+    except Fail:
+        pass
+    return ""
+
+
+def _picked(api: Forge, args: dict) -> str | None:
+    """A search result to show (result N of the last search, or source + id): imported first."""
+    source, ident = args.get("source"), args.get("id")
+    if args.get("result") not in (None, ""):
+        try:
+            n = int(args["result"])
+        except (TypeError, ValueError):
+            raise Fail("result is the number of a search result, e.g. 2") from None
+        found = [r for r in read_state().get("last_search") or [] if r.get("n") == n]
+        if not found:
+            raise Fail(f"there is no result {n} in the last search; search again")
+        source, ident = found[0].get("source"), found[0].get("id")
+    if not (source and ident):
+        return None
+    if DRY:
+        return f"dry-{source}-{ident}"
+    model = api.post("/models/import", clean({"source": source, "id": str(ident), "file_index": args.get("file_index")}),
+                     timeout=110)
+    return (model or {}).get("id")
+
+
 def op_show(api: Forge, args: dict, cfg: dict):
     targets = _targets(args)
-    mid, gid = args.get("model_id"), args.get("gcode_id")
+    mid, gid = args.get("model_id") or _picked(api, args), args.get("gcode_id")
+    if not mid and not gid and args.get("query"):
+        # A named model must not silently turn into an empty HUD.
+        query = str(args["query"]).strip().casefold()
+        models = api.get("/models") or []
+        matches = [m for m in models if query == str(m.get("title", "")).casefold()]
+        if not matches:
+            words = set(re.findall(r"\w+", query))
+            matches = [m for m in models if words and words <= set(re.findall(r"\w+", str(m.get("title", "")).casefold()))]
+        if not matches:
+            raise Fail("no imported model matches query; search/import it first or give model_id")
+        identities = {(m.get("source"), m.get("source_id") or m.get("id")) for m in matches}
+        if len(identities) > 1:
+            raise Fail("several models match query; choose model_id from the library")
+        mid = matches[0]["id"]
+    if not mid and not gid:
+        state = api.get("/viewer/state") or {}
+        mid, gid = state.get("model_id"), state.get("gcode_id")
     if mid or gid:   # displays that already show Forge switch at once
         api.post("/viewer/command", {"cmd": "load_gcode" if gid else "load_model",
                                      "args": {"gcode_id": gid} if gid else {"model_id": mid}, "target": "all"})
     shown, failed, link = {}, {}, ""
     for target in targets:
-        kiosk = bool(args.get("kiosk")) or target in ("tablet", "projector")
+        kiosk = bool(args.get("kiosk")) or target in ("tablet", "projector", "phone")
         url = hud_url(cfg, target, mid, gid, kiosk, api.token)
         link = redact(url)
         try:
-            shown[target] = SHOW[target](cfg, url)
+            shown[target] = (show_phone(cfg, url, model_title(api, mid, gid)) if target == "phone"
+                             else SHOW[target](cfg, url))
         except Fail as exc:
             failed[target] = str(exc)
     if not shown:
@@ -960,7 +1072,8 @@ def op_hide(api: Forge, args: dict, cfg: dict):
             elif target == "projector":
                 done[target] = _hide_projector(cfg, args)
             else:
-                done[target] = "nothing to close on the phone"
+                calls = None if DRY else omarchy_display({"close": True})
+                done[target] = "closed on the phone's call screen" if calls else "nothing to close on the phone"
         except Fail as exc:
             failed[target] = str(exc)
     if not DRY:
