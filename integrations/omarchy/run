@@ -1009,12 +1009,30 @@ def _picked(api: Forge, args: dict) -> str | None:
         if not found:
             raise Fail(f"there is no result {n} in the last search; search again")
         source, ident = found[0].get("source"), found[0].get("id")
+    if ident and not source:  # a search result's id alone: its source is in the last search
+        found = [r for r in read_state().get("last_search") or [] if str(r.get("id")) == str(ident)]
+        if not found:
+            raise Fail(f"no search result with id {ident}; pass source too, or search again and use result N")
+        source = found[0].get("source")
+    if source and not ident:
+        raise Fail("source needs the result's id too (or use result N of the last search)")
     if not (source and ident):
         return None
     if DRY:
         return f"dry-{source}-{ident}"
-    model = api.post("/models/import", clean({"source": source, "id": str(ident), "file_index": args.get("file_index")}),
-                     timeout=110)
+    if args.get("file_index") in (None, ""):  # imported before: show that copy (importing again is slow and duplicates it)
+        known = [m for m in api.get("/models") or [] if isinstance(m, dict)
+                 and m.get("source") == source and str(m.get("source_id")) == str(ident)]
+        if known:
+            return max(known, key=lambda m: m.get("created_at") or 0).get("id")
+    try:
+        model = api.post("/models/import", clean({"source": source, "id": str(ident), "file_index": args.get("file_index")}),
+                         timeout=100)
+    except Fail as exc:
+        if "in time" in str(exc):  # Forge keeps preparing it; the next show finds the finished copy
+            raise Fail("Forge is still preparing this model (big models take a minute or two on the print server); "
+                       "tell the user and run the same show again in a minute") from None
+        raise
     return (model or {}).get("id")
 
 
