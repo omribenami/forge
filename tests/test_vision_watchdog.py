@@ -47,7 +47,7 @@ async def wait_for(predicate, timeout=5.0):
 
 
 async def test_confident_failure_pauses_and_asks(tmp_path):
-    r = build(tmp_path, failure(0.92))
+    r = build(tmp_path, failure(0.95))
     check = await r.wd.check_now()
     assert (check["verdict"], check["action_taken"]) == ("failure", "paused")
     assert r.jobs.names() == ["pause"] and r.jobs.calls[0][1].startswith("vision: ")
@@ -72,6 +72,14 @@ async def test_probable_failure_needs_two_in_a_row(tmp_path):
     second = await r.wd.check_now()
     assert second["action_taken"] == "paused" and r.jobs.names() == ["pause"]
     await r.board.drain()
+
+
+async def test_one_misread_frame_does_not_pause(tmp_path):
+    # 2026-12-08: a night IR frame with the toolhead over the part read as "plate empty" at 0.8
+    r = build(tmp_path, OK, failure(0.8, "detached"), OK)
+    for _ in range(3):
+        assert (await r.wd.check_now())["action_taken"] == "none"
+    assert r.jobs.names() == [] and r.board.list() == []
 
 
 async def test_an_ok_check_resets_the_strikes(tmp_path):

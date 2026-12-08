@@ -50,7 +50,7 @@ class VisionSettings(BaseModel):
     enabled: bool = True
     camera_id: str = ""
     interval_s: float = Field(60.0, ge=10, le=3600)
-    pause_threshold: float = Field(0.8, ge=0, le=1)
+    pause_threshold: float = Field(0.95, ge=0, le=1)
     warn_threshold: float = Field(0.5, ge=0, le=1)
     first_check_after_layers: int = Field(2, ge=0, le=100000)
     timelapse: bool = True

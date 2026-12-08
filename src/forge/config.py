@@ -61,7 +61,7 @@ class VisionConfig(BaseModel):
     enabled: bool = True
     camera_id: str = ""
     interval_s: float = 60
-    pause_threshold: float = 0.8
+    pause_threshold: float = 0.95
     warn_threshold: float = 0.5
     first_check_after_layers: int = 2
     timelapse: bool = True

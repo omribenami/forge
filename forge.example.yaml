@@ -44,7 +44,7 @@ vision:
   enabled: true
   camera_id: ""                     # the camera that watches the print (an id below)
   interval_s: 60                    # seconds between checks while printing
-  pause_threshold: 0.8              # failure confidence that pauses the print and asks the user
+  pause_threshold: 0.95             # failure confidence that pauses at once; lower needs two failures in a row
   warn_threshold: 0.5               # confidence that only warns
   first_check_after_layers: 2
   timelapse: true
