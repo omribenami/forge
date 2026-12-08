@@ -41,7 +41,8 @@ Each `api/<x>.py` exposes `router = fastapi.APIRouter()`; `app.py` mounts every 
 `/api` and serves `src/forge/static/` at `/` (SPA fallback to `index.html`).
 Services are reached through `forge.app.services(request)` → an object with attributes
 `config, bus, printer (PrinterManager), jobs (JobManager), library (ModelLibrary),
-gcode (GcodeStore), slicer (Slicer), vision (Watchdog), attention (AttentionBoard), viewer (ViewerHub)`.
+gcode (GcodeStore), slicer (Slicer), vision (Watchdog), attention (AttentionBoard), viewer (ViewerHub),
+projects (ProjectStore)`.
 Each component exposes a `create(config, bus, services) -> obj` factory plus optional async
 `start()` / `stop()`; app.py builds them in that order and starts them on startup.
 
@@ -76,6 +77,7 @@ Client → server: `{"type":"hello","display":"pc|tablet|phone|projector|<name>"
 | `viewer.command` | ViewerCommand (to every display) |
 | `viewer.state` | ViewerState |
 | `notice` | `{"level":"info|warn|error","text":str}` (spoken/shown by clients) |
+| `project.updated` | Project (as GET returns it), or `{"id", "deleted": true}` |
 
 ## Data shapes (JSON)
 
@@ -244,3 +246,48 @@ caller must degrade gracefully (no explanations, vision verdict "unknown").
 - File pauses: M600 → pause + Attention `filament`; M0/M1/M25/M226/M601 → pause + Attention `needs_input`.
 - Auth exemptions: `GET /api/snapshots/*` and `POST /api/attention/{id}/answer?key=…` (key checked by vision).
 - JobManager starts a job with `jobs.start_job(gcode_id)`; "done" attentions come from the vision side.
+
+## Contract additions (print projects, as built)
+
+A model page often has several files (parts, versions, sizes). A project plans and tracks printing
+some of them over days. Owner: `forge/projects.py` (ProjectStore, built last, optional like the
+models area) + `api/projects.py`; stored in `data/state/projects.json`.
+
+```
+Project {
+  id ("p_..."), title, source: "printables"|"thingiverse"|"myminifactory"|"library", source_id | null, source_url,
+  created_at, updated_at, notes, description (the designer's summary),
+  items: [Item],
+  # derived on every read:
+  progress: {done, total, fraction, items_done, items_total},   # done/total count copies (quantity); skipped items left out
+  next_item: n | null,                                          # first pending/sliced item, else the first failed one
+  importing: int,                                               # files still being imported
+  totals: {est_seconds, filament_g, remaining_seconds, remaining_g, estimated: bool}   # x quantity
+}
+Item {
+  n (1-based), name (the source file name), label (readable: "Shark_v2.0_A.stl" -> "Shark v2.0 A"),
+  model_id | null (null while importing), quantity (default 1), done_count,
+  status: "pending"|"sliced"|"printing"|"done"|"failed"|"skipped", gcode_id | null, job_ids: [], note,
+  file_index (source projects), importing?: true, error?: str (import failed),
+  est_seconds, filament_g, est: bool   # per copy: the slice's numbers, else the model analysis (est true)
+  title, thumbnail_url                 # of the model, on reads
+}
+```
+
+- `POST /projects` `{source, id, files?: [index | name] | "all", quantity?: {name|label|n: copies}, title?, notes?}`
+  -> Project. "all" (default) = every STL/3MF/OBJ/zip file of the source model. Each file becomes its own Model;
+  a file already imported from the same source+id+file name (Model `source_file` or `original_name`) is reused.
+  Imports run in the background one after the other (`project.updated` after each); `?wait=1` waits for them.
+  New models of a several-file project are titled `"<model title> · <label>"` and carry `source_file`.
+- `POST /projects` `{title?, model_ids: [...], quantity?, notes?}` -> Project from library models (source `library`).
+- `GET /projects` (newest change first), `GET /projects/{id}`, `DELETE /projects/{id}` (models stay).
+- `PATCH /projects/{id}/items/{n}` `{status?, quantity?, done_count?, note?}` -> Project. Manual tracking: status
+  `done` raises done_count to quantity; changing done_count/quantity alone re-derives done/sliced/pending.
+- Automatic tracking (bus listener; every project holding the model/G-code is updated):
+  `slice.done` for an item's model -> gcode_id, est numbers, status `sliced` (not while `printing`; `done`/`skipped`
+  keep their status). A model sliced before it joined a project is adopted the same way.
+  `job.update` with an active state and a new job id whose gcode_id is an item's (else whose G-code's model is the
+  item's model), for items pending/sliced/failed -> `printing`, job id appended.
+  `job.finished` for that job: done -> done_count + 1, `done` once done_count >= quantity else back to `sliced`;
+  failed/cancelled -> `failed` (gcode kept). On start, items left `printing` are settled from the job history.
+

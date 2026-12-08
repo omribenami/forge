@@ -4,6 +4,7 @@
 import { store } from '../store';
 import type { GcodeFile, JobState, Model, PrinterState } from '../types';
 import { fmtNum, h, s } from '../util';
+import { api } from '../net/api';
 
 const SPOOL_G = 1000;              // a standard spool
 const G_PER_M = 2.98;              // 1.75 mm PLA: about 3 g per meter
@@ -141,6 +142,13 @@ export function buildSpecs(): HTMLElement {
     const b = p?.bed ? `${p.bed.x}x${p.bed.y}` : '';
     if (b !== lastBed) { lastBed = b; render(); }
   }, true);
+  // Kiosk/projector displays have no library panel to load the sliced files: fetch them once here.
+  let fetched = false;
+  store.model.on((m) => {
+    if (!m || fetched || store.gcodes.value.length || slicedFor(m)) return;
+    fetched = true;
+    api.get<GcodeFile[]>('/api/gcode').then((list) => { if (!store.gcodes.value.length) store.gcodes.set(list); }).catch(() => { fetched = false; });
+  });
   render();
   return dock;
 }

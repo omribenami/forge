@@ -5,11 +5,11 @@ import { computeLayout, env, type Layout } from '../env';
 import type { Rect } from '../viewer/callouts';
 import { h } from '../util';
 
-export type PanelKey = 'parts' | 'model' | 'library' | 'printer' | 'job' | 'camera';
-export type LeftTab = 'parts' | 'model';
-export type SheetTab = 'parts' | 'model' | 'library' | 'print' | 'camera';
+export type PanelKey = 'parts' | 'model' | 'project' | 'library' | 'printer' | 'job' | 'camera';
+export type LeftTab = 'parts' | 'model' | 'project';
+export type SheetTab = 'parts' | 'model' | 'project' | 'library' | 'print' | 'camera';
 
-const SHEET_TABS: [SheetTab, string][] = [['parts', 'Parts'], ['model', 'Model'], ['library', 'Library'], ['print', 'Print'], ['camera', 'Cam']];
+const SHEET_TABS: [SheetTab, string][] = [['parts', 'Parts'], ['model', 'Model'], ['project', 'Project'], ['library', 'Library'], ['print', 'Print'], ['camera', 'Cam']];
 
 export class Shell {
   readonly app: HTMLElement;
@@ -91,8 +91,8 @@ export class Shell {
   private buildTabs(): void {
     const t = (key: LeftTab, label: string) => h('button', { class: 'tab', type: 'button', dataset: { tab: key }, onclick: () => this.setLeftTab(key) }, label);
     this.leftTabs.append(
-      t('parts', 'PARTS'), t('model', 'MODEL'),
-      h('button', { class: 'tab lib', type: 'button', onclick: () => this.openLibrary(true) }, 'LIBRARY ↗'),
+      t('parts', 'PARTS'), t('model', 'MODEL'), t('project', 'PROJECT'),
+      h('button', { class: 'tab lib', type: 'button', title: 'Library', onclick: () => this.openLibrary(true) }, 'LIB ↗'),
       h('button', { class: 'tab collapse', type: 'button', title: 'Hide panel', onclick: () => this.toggleLeft(false) }, '◂'),
     );
     for (const [key, label] of SHEET_TABS) {
@@ -133,7 +133,7 @@ export class Shell {
   reveal(key: PanelKey): void {
     if (this.layout === 'phone') this.setSheetTab(key === 'printer' || key === 'job' ? 'print' : (key as SheetTab));
     else if (key === 'library') this.openLibrary(true);
-    else if (key === 'parts' || key === 'model') this.setLeftTab(key);
+    else if (key === 'parts' || key === 'model' || key === 'project') this.setLeftTab(key);
   }
 
   openLibrary(on: boolean): void {
@@ -153,7 +153,7 @@ export class Shell {
       return this.sheetTab === tab;
     }
     if (key === 'library') return this.libraryOpen;
-    if (key === 'parts' || key === 'model') return this.leftOpen && this.leftTab === key;
+    if (key === 'parts' || key === 'model' || key === 'project') return this.leftOpen && this.leftTab === key;
     return true;
   }
 
@@ -166,14 +166,14 @@ export class Shell {
     const P = (k: PanelKey) => this.panels.get(k);
     if (!env.kiosk) {
       if (l === 'phone') {
-        for (const k of ['parts', 'model', 'library', 'printer', 'job', 'camera'] as PanelKey[]) {
+        for (const k of ['parts', 'model', 'project', 'library', 'printer', 'job', 'camera'] as PanelKey[]) {
           const el = P(k);
           if (!el) continue;
           if (el.parentElement !== this.sheetBody) this.sheetBody.append(el);
           el.hidden = !this.isVisible(k);
         }
       } else {
-        for (const k of ['parts', 'model'] as PanelKey[]) {
+        for (const k of ['parts', 'model', 'project'] as PanelKey[]) {
           const el = P(k);
           if (!el) continue;
           if (el.parentElement !== this.leftBody) this.leftBody.append(el);

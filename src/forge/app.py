@@ -5,9 +5,9 @@ HUD's own routes.
     forge --config forge.yaml                  or   uvicorn --factory forge.app:create_app
 
 Components are built in the contract's order (printer, jobs, library, gcode, slicer, vision,
-attention, viewer) with `<module>.create(config, bus, services)` and started in that order (stopped
+attention, viewer, projects) with `<module>.create(config, bus, services)` and started in that order (stopped
 in reverse). The models and vision components are optional: one that is missing or fails to load is
-logged and left None, and the server runs without it.
+logged and left None, and the server runs without it (so are print projects).
 """
 from __future__ import annotations
 
@@ -45,9 +45,9 @@ from .viewer import ViewerCommandError
 log = logging.getLogger("forge")
 
 STATIC_DIR = Path(__file__).parent / "static"
-ORDER = ("printer", "jobs", "library", "gcode", "slicer", "vision", "attention", "viewer")
+ORDER = ("printer", "jobs", "library", "gcode", "slicer", "vision", "attention", "viewer", "projects")
 OPTIONAL = {"library": "forge.models.library", "gcode": "forge.models.gcode", "slicer": "forge.models.slicer",
-            "vision": "forge.vision.watchdog", "attention": "forge.vision.attention"}
+            "vision": "forge.vision.watchdog", "attention": "forge.vision.attention", "projects": "forge.projects"}
 _ANSWER_PATH = re.compile(r"/api/attention/[^/]+/answer")
 _PLACEHOLDER = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Forge</title>
 <meta name="viewport" content="width=device-width, initial-scale=1"></head>
@@ -72,6 +72,7 @@ class Services:
         self.vision: Any = None
         self.attention: Any = None
         self.viewer: Any = None
+        self.projects: Any = None
 
     async def start(self) -> None:
         for name in ORDER:

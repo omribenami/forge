@@ -1,6 +1,6 @@
 {
   "name": "forge",
-  "description": "3D printing through Forge, the user's fabrication server: design a custom part from a description (design, edit_design; Forma CAD), find models online (search, details, import), change a model (transform, undo), explain its parts, slice it, start, pause, resume or cancel prints, tune temperatures, fan and speed, look at the print through its camera (snapshot, check), answer the printer's questions (attention, answer) and drive the 3D viewer (viewer: rotate, view, zoom, explode, focus a part, layers, modes, captions) on the PC, the wall tablet, the projector or the phone (show, hide); during a phone call, search results and models appear on the call screen itself. For any 3D-printing or design request follow the 3d-printing skill. Safety: start a print or heat up only after the user said yes (confirmed true); cancel only when the user asked; when the printer asks something, tell the user and pass their answer with operation answer. Viewer: when a model is on a screen and the user says explode/rotate/turn/zoom/label/hide supports, call operation viewer every time and only say the view changed after that call answered ok. Slicing: choose the settings as a 3D-printing expert (designer notes first; articulated / print-in-place models: no supports and no brim) and act on check_first in the slice answer.",
+  "description": "3D printing through Forge, the user's fabrication server: design a custom part from a description (design, edit_design; Forma CAD), find models online (search, details, import), change a model (transform, undo), explain its parts, plan and track multi-file prints as projects (project_start, project, project_update), slice it, start, pause, resume or cancel prints, tune temperatures, fan and speed, look at the print through its camera (snapshot, check), answer the printer's questions (attention, answer) and drive the 3D viewer (viewer: rotate, view, zoom, explode, focus a part, layers, modes, captions) on the PC, the wall tablet, the projector or the phone (show, hide); during a phone call, search results and models appear on the call screen itself. For any 3D-printing or design request follow the 3d-printing skill. Safety: start a print or heat up only after the user said yes (confirmed true); cancel only when the user asked; when the printer asks something, tell the user and pass their answer with operation answer. Viewer: when a model is on a screen and the user says explode/rotate/turn/zoom/label/hide supports, call operation viewer every time and only say the view changed after that call answered ok. Slicing: choose the settings as a 3D-printing expert (designer notes first; articulated / print-in-place models: no supports and no brim) and act on check_first in the slice answer.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -35,13 +35,17 @@
           "check",
           "viewer",
           "show",
-          "hide"
+          "hide",
+          "project_start",
+          "projects",
+          "project",
+          "project_update"
         ],
-        "description": "status: printer, job, open questions, camera watch, what the viewer shows. attention: the printer's open questions. answer: reply to one (action). search: models online (query); in a phone call their pictures appear numbered on the phone screen at once. details: one search result's files (source, id). import: add a model to the library (source+id, or url, or a local path). design: design a new part with Forma from a description (description, name). design_script: build a Forma-Pipe script written by you or a coding task (script or path). edit_design: change a designed part (model_id, instruction). generate: make a model with OpenSCAD instead (prompt). models: the library. model: one model with its parts. analyze: size, fit, time, filament, problems. transform: change a model (ops); undo: back one version. explain: name and explain each part. profiles: slicer profiles. slice: make G-code (model_id, profile, settings). gcodes: sliced files. print: start one (gcode_id; confirmed). pause/resume/cancel the current print. set: hotend, bed, fan_percent, speed_percent, flow_percent. snapshot: a camera photo. check: the vision model judges the print now. viewer: a command to the 3D viewer (cmd, args, target); cmd supports with args {on: false} hides the support structures (shown green in the sliced view), {on: true} shows them. show: open the 3D viewer on a display (target; model_id, gcode_id, or result N of the last search, or source+id: imported first). While the user talks on the phone, use target phone: it opens inside the call screen and the talk goes on. hide: take it off a display."
+        "description": "status: printer, job, open questions, camera watch, what the viewer shows. attention: the printer's open questions. answer: reply to one (action). search: models online (query); in a phone call their pictures appear numbered on the phone screen at once. details: one search result's files (source, id). import: add a model to the library (source+id, or url, or a local path). design: design a new part with Forma from a description (description, name). design_script: build a Forma-Pipe script written by you or a coding task (script or path). edit_design: change a designed part (model_id, instruction). generate: make a model with OpenSCAD instead (prompt). models: the library. model: one model with its parts. analyze: size, fit, time, filament, problems. transform: change a model (ops); undo: back one version. explain: name and explain each part. profiles: slicer profiles. slice: make G-code (model_id, profile, settings). gcodes: sliced files. print: start one (gcode_id; confirmed). pause/resume/cancel the current print. set: hotend, bed, fan_percent, speed_percent, flow_percent. snapshot: a camera photo. check: the vision model judges the print now. viewer: a command to the 3D viewer (cmd, args, target); cmd supports with args {on: false} hides the support structures (shown green in the sliced view), {on: true} shows them. show: open the 3D viewer on a display (target; model_id, gcode_id, or result N of the last search, or source+id: imported first). While the user talks on the phone, use target phone: it opens inside the call screen and the talk goes on. hide: take it off a display. project_start: plan a model that comes as several files (parts, versions, sizes) as a print project (result N or source+id; files; copies) or from library models (model_ids); Forge imports each file and ticks items off as prints finish. projects: every project with its progress. project: one project's checklist, next item and time/filament left (project_id, or query = words of its title; default the last one). project_update: correct one item by hand (n or item; status, quantity, done_count, note), e.g. the user already printed the tail."
       },
       "query": {
         "type": "string",
-        "description": "For search: what to look for, in English (e.g. 'wall hook for 20 mm pipe')."
+        "description": "For search: what to look for, in English (e.g. 'wall hook for 20 mm pipe'). For project/project_update: words of the project's title (e.g. 'shark')."
       },
       "source": {
         "type": "string",
@@ -51,11 +55,11 @@
           "thingiverse",
           "myminifactory"
         ],
-        "description": "For search (default all), details and import: the site of the result."
+        "description": "For search (default all), details, import and project_start: the site of the result."
       },
       "id": {
         "type": "string",
-        "description": "For details/import: the search result's id."
+        "description": "For details/import/project_start: the search result's id."
       },
       "file_index": {
         "type": "integer",
@@ -79,7 +83,7 @@
       },
       "name": {
         "type": "string",
-        "description": "For design/design_script: a short name for the new model."
+        "description": "For design/design_script: a short name for the new model. For project_start: the project's title (default the model's)."
       },
       "script": {
         "type": "string",
@@ -278,7 +282,7 @@
       },
       "note": {
         "type": "string",
-        "description": "For answer/pause/cancel: the user's words, kept with the job."
+        "description": "For answer/pause/cancel: the user's words, kept with the job. For project_update: a note on the item. For project_start: a note on the project."
       },
       "camera_id": {
         "type": "string",
@@ -397,7 +401,7 @@
       },
       "limit": {
         "type": "integer",
-        "description": "For search/models/gcodes: how many (default 8-15)."
+        "description": "For search/models/gcodes/projects: how many (default 8-15)."
       },
       "brief": {
         "type": "boolean",
@@ -405,7 +409,60 @@
       },
       "result": {
         "type": "integer",
-        "description": "show: the number of a result of the last search (the user says 'number 2'); it is imported first."
+        "description": "show, details, project_start: the number of a result of the last search (the user says 'number 2'); show imports it first."
+      },
+      "files": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "For project_start: which files of the model to print, as indexes from details ('0', '3') or file names; leave out for every printable file."
+      },
+      "copies": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "integer"
+        },
+        "description": "For project_start: how many of a file to print, by file name or item number, e.g. {\"Shark_v2.0_B.stl\": 2}; default 1 each."
+      },
+      "model_ids": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "For project_start: library models (m_...) to group as a project instead of a search result."
+      },
+      "project_id": {
+        "type": "string",
+        "description": "For project/project_update: the project (p_...); default the last one used."
+      },
+      "n": {
+        "type": "integer",
+        "description": "For project_update: the item number from operation project."
+      },
+      "item": {
+        "type": "string",
+        "description": "For project_update: the item's name instead of n (e.g. 'Shark v2.0 B')."
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "sliced",
+          "printing",
+          "done",
+          "failed",
+          "skipped"
+        ],
+        "description": "For project_update: the item's new status (done = printed, skipped = not needed)."
+      },
+      "quantity": {
+        "type": "integer",
+        "description": "For project_update: how many copies of the item to print."
+      },
+      "done_count": {
+        "type": "integer",
+        "description": "For project_update: how many copies are already printed."
       }
     },
     "required": [
@@ -423,7 +480,9 @@
     "profiles",
     "gcodes",
     "snapshot",
-    "check"
+    "check",
+    "projects",
+    "project"
   ],
   "context": {
     "args": {

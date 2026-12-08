@@ -42,6 +42,8 @@ class FakeForge:
                            "snapshot_url": "/api/snapshots/x.jpg", "status": "open", "answer": None,
                            "options": [{"action": "resume", "label": "Resume"}, {"action": "cancel", "label": "Cancel"},
                                        {"action": "ignore", "label": "Ignore"}]}]
+        self.projects: list[dict] = []
+        self.project_gets = 0
         self.gcodes = [{"id": "g_old", "name": "old.gcode", "model_id": "m_cube", "created_at": "2026-01-01T00:00:00",
                         "est_seconds": 600, "filament_g": 2.0, "layer_count": 20, "settings": {}}]
 
@@ -52,6 +54,29 @@ class FakeForge:
                 "license": "CC0", "parts": parts,
                 "analysis": {"bbox_mm": {"x": 20, "y": 20, "z": 10}, "fits_bed": True, "est_print_minutes": 25,
                              "est_filament_g": 4.1, "issues": [{"level": "warn", "text": "thin wall"}]}}
+
+    def new_project(self, body: dict) -> dict:
+        names = ["Shark_v2.0_A.stl", "Shark_v2.0_B.stl", "Shark-Shark_v4_A.stl"]
+        items = [{"n": k + 1, "name": n, "label": n[:-4].replace("_", " "), "model_id": "m_cube" if k == 0 else None,
+                  "importing": k > 0, "quantity": 1, "done_count": 0, "status": "pending", "gcode_id": None,
+                  "job_ids": [], "note": "", "est_seconds": 1500, "filament_g": 4.0, "est": True}
+                 for k, n in enumerate(names)]
+        proj = {"id": f"p_test{len(self.projects) + 1}", "title": body.get("title") or "Articulated Shark",
+                "source": body.get("source"), "source_id": body.get("id"), "notes": "", "description": "Print in place.",
+                "items": items}
+        self.projects.append(proj)
+        return self.derive(proj)
+
+    @staticmethod
+    def derive(proj: dict) -> dict:
+        items = proj["items"]
+        done = [it for it in items if it["status"] == "done"]
+        nxt = next((it["n"] for it in items if it["status"] in ("pending", "sliced")), None)
+        left = sum(it["est_seconds"] for it in items if it["status"] != "done")
+        return dict(proj, next_item=nxt, importing=sum(1 for it in items if it.get("importing")),
+                    progress={"done": len(done), "total": len(items), "items_done": len(done), "items_total": len(items)},
+                    totals={"est_seconds": 4500, "filament_g": 12.0, "remaining_seconds": left,
+                            "remaining_g": 4.0 * (len(items) - len(done)), "estimated": True})
 
     def job(self, state="printing"):
         return {"id": "j_1", "gcode_id": "g_new", "name": "cube", "state": state, "progress": 0.42, "line": 10,
@@ -80,8 +105,32 @@ class FakeForge:
         if p == "/models/search":
             return 200, [{"source": "printables", "id": "123", "title": f"Hook for {query.get('q')}", "author": "a",
                           "likes": 5, "downloads": 9, "license": "CC-BY", "summary": "a hook", "url": "https://x"}]
+        if p == "/models/search/printables/178032":
+            return 200, {"title": "Articulated Shark", "summary": "Print in place.",
+                         "files": [{"index": k, "name": n, "size": 1000} for k, n in enumerate(
+                             ["Shark_v2.0_A.stl", "Shark_v2.0_B.stl", "Shark-Shark_v4_A.stl", "manual.pdf"])]}
         if p.startswith("/models/search/"):
             return 200, {"title": "Hook", "files": [{"index": 0, "name": "hook.stl", "size": 1000}]}
+        if p == "/projects" and method == "POST":
+            return 200, self.new_project(body)
+        if p == "/projects":
+            return 200, [self.derive(x) for x in reversed(self.projects)]
+        if p.startswith("/projects/"):
+            parts = p.split("/")
+            proj = next((x for x in self.projects if x["id"] == parts[2]), None)
+            if proj is None:
+                return 404, {"detail": f"project {parts[2]} not found"}
+            if method == "PATCH" and len(parts) == 5:
+                item = next(it for it in proj["items"] if it["n"] == int(parts[4]))
+                item.update(body)
+                if body.get("status") == "done":
+                    item["done_count"] = item["quantity"]
+                return 200, self.derive(proj)
+            self.project_gets += 1
+            for it in proj["items"]:            # the background imports finish
+                if it.get("importing"):
+                    it.update(importing=False, model_id=f"m_{it['n']}")
+            return 200, self.derive(proj)
         if p == "/models/generate" and isinstance(body, dict) and body.get("engine") == "forma":
             designed = dict(self.model("m_slow" if "slow" in str(body.get("prompt")) else "m_design"),
                             source="generated", thumbnail_url="/api/models/m_design/thumb.png",
@@ -198,6 +247,12 @@ def serve(fake) -> ThreadingHTTPServer:
         def do_POST(self):
             self._do("POST")
 
+        def do_PATCH(self):
+            self._do("PATCH")
+
+        def do_DELETE(self):
+            self._do("DELETE")
+
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -303,6 +358,45 @@ def main() -> int:
     check(r["results"][0]["id"] == "123" and "pipe 20 mm" in r["results"][0]["title"], "search", r)
     r = run({"operation": "details", "source": "printables", "id": "123"})
     check(r.get("files", [{}])[0].get("name") == "hook.stl", "details", r)
+    check("several_files" not in r, "one file: no project hint", r)
+
+    # multi-file prints: projects
+    r = run({"operation": "details", "source": "printables", "id": "178032"})
+    check("project_start" in r.get("several_files", "") and r.get("file_count") == "3 printable file(s) of 4"
+          and r["files"][3].get("printable") is False, "details: several files hint", r)
+    run({"operation": "project"}, expect_ok=False)
+    check("no print projects" in outputs[-1], "project before any exists", outputs[-1])
+    r = run({"operation": "project_start", "result": 1}, extra={"FORGE_TOOL_PROJECT_WAIT": "4"})
+    check(posted("/projects")[-1][2] == {"source": "printables", "id": "123", "files": "all"}, "project_start result N",
+          forge.calls[-1])
+    proj = r.get("project", {})
+    check(proj.get("project_id") == "p_test1" and len(proj.get("checklist", [])) == 3 and "importing" not in proj
+          and proj.get("next", {}).get("name") == "Shark v2.0 A" and "note" not in r, "project_start waits for imports", r)
+    r = run({"operation": "project_start", "source": "printables", "id": "178032", "files": ["0", "Shark_v2.0_B.stl"],
+             "copies": {"Shark_v2.0_B.stl": 2}, "name": "Shark"}, extra={"FORGE_TOOL_PROJECT_WAIT": "0"})
+    check(posted("/projects")[-1][2] == {"source": "printables", "id": "178032", "files": ["0", "Shark_v2.0_B.stl"],
+                                         "quantity": {"Shark_v2.0_B.stl": 2}, "title": "Shark"}, "project_start files/copies",
+          forge.calls[-1])
+    check("still importing" in r.get("note", "") and "2 file(s)" in r.get("project", {}).get("importing", ""),
+          "project_start reports imports still running", r)
+    run({"operation": "project_start", "files": ["0"]}, expect_ok=False)
+    check("needs result N" in outputs[-1], "project_start needs a model", outputs[-1])
+    r = run({"operation": "projects"})
+    check([p.get("project_id") for p in r.get("projects", [])] == ["p_test2", "p_test1"]
+          and r["projects"][0].get("progress") == "0/3 parts done" and "checklist" not in r["projects"][0], "projects", r)
+    r = run({"operation": "project"})          # the last one used
+    check(r.get("project", {}).get("project_id") == "p_test2", "project defaults to the last one", r)
+    r = run({"operation": "project", "query": "articulated shark", "project_id": None})
+    check(r.get("project", {}).get("project_id") == "p_test1" and r["project"].get("time_left"), "project by query", r)
+    r = run({"operation": "project_update", "project_id": "p_test1", "n": 2, "status": "done", "note": "printed at work"})
+    check([c[2] for c in forge.calls if c[0] == "PATCH"][-1] == {"status": "done", "note": "printed at work"}
+          and r.get("project", {}).get("progress") == "1/3 parts done", "project_update", r)
+    r = run({"operation": "project_update", "project_id": "p_test1", "item": "shark-shark v4 a", "done_count": 1})
+    check([c for c in forge.calls if c[0] == "PATCH"][-1][1] == "/api/projects/p_test1/items/3", "project_update by name",
+          forge.calls[-1])
+    run({"operation": "project_update", "project_id": "p_test1", "n": 1, "status": "eaten"}, expect_ok=False)
+    run({"operation": "project_update", "project_id": "p_test1", "n": 1}, expect_ok=False)
+    check("needs status" in outputs[-1], "project_update needs a change", outputs[-1])
     r = run({"operation": "import", "source": "printables", "id": "123"})
     check(r["imported"]["id"] == "m_cube" and posted("/models/import")[-1][2] == {"source": "printables", "id": "123"},
           "import source/id", forge.calls[-1])

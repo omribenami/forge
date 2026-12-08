@@ -202,3 +202,42 @@ export interface Hello {
   vision: VisionStatus | null;
   attention: Attention[];
 }
+
+export type ProjectItemStatus = 'pending' | 'sliced' | 'printing' | 'done' | 'failed' | 'skipped';
+
+export interface ProjectItem {
+  n: number;
+  name: string;
+  label?: string;
+  model_id: string | null;
+  quantity: number;
+  done_count: number;
+  status: ProjectItemStatus;
+  gcode_id: string | null;
+  job_ids?: string[];
+  note?: string;
+  importing?: boolean;
+  error?: string;
+  est_seconds?: number | null;
+  filament_g?: number | null;
+  est?: boolean;
+  title?: string;
+  thumbnail_url?: string;
+}
+
+export interface Project {
+  id: string;
+  title: string;
+  source: string;
+  source_id?: string | null;
+  source_url?: string;
+  created_at?: number;
+  updated_at?: number;
+  notes?: string;
+  description?: string;
+  items: ProjectItem[];
+  progress: { done: number; total: number; fraction: number; items_done: number; items_total: number };
+  next_item: number | null;
+  importing?: number;
+  totals: { est_seconds: number | null; filament_g: number | null; remaining_seconds: number | null; remaining_g: number | null; estimated: boolean };
+}

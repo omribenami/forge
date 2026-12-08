@@ -117,6 +117,61 @@ function addGcode({ id = rid('g'), name, model_id = null, settings }) {
 addGcode({ id: 'g_spurgear1', name: 'spur_gear_24t_0.2mm_PLA.gcode' });
 addGcode({ id: 'g_gearbox01', name: 'planetary_sun_gear_0.2mm_PLA.gcode', model_id: 'm_gearbx01' });
 
+// ------------------------------------------------------------------ print projects (multi-file models)
+const projects = [];
+function projectView(pr) {
+  const items = pr.items.map((it) => {
+    const m = it.model_id ? models.get(it.model_id) : null;
+    const g = it.gcode_id ? gcodes.get(it.gcode_id)?.meta : null;
+    const est = !g;
+    const a = m ? m.analysis : null;
+    return { ...it, title: m?.title, thumbnail_url: m?.thumbnail_url, est,
+      est_seconds: g ? it.est_seconds ?? g.est_seconds : a ? a.est_print_minutes * 60 : null,
+      filament_g: g ? it.filament_g ?? g.filament_g : a ? a.est_filament_g : null };
+  });
+  const live = items.filter((it) => it.status !== 'skipped');
+  const total = live.reduce((t, it) => t + it.quantity, 0);
+  const done = live.reduce((t, it) => t + Math.min(it.done_count, it.quantity), 0);
+  const left = (k) => live.filter((it) => it.status !== 'done').reduce((t, it) => t + (it[k] || 0) * (it.quantity - Math.min(it.done_count, it.quantity)), 0);
+  const all = (k) => live.reduce((t, it) => t + (it[k] || 0) * it.quantity, 0);
+  const next = (items.find((it) => it.status === 'pending' || it.status === 'sliced') || items.find((it) => it.status === 'failed'))?.n ?? null;
+  return { ...pr, items,
+    progress: { done, total, fraction: total ? +(done / total).toFixed(4) : 0, items_done: live.filter((it) => it.status === 'done').length, items_total: live.length },
+    next_item: next, importing: items.filter((it) => it.importing).length,
+    totals: { est_seconds: Math.round(all('est_seconds')) || null, filament_g: +all('filament_g').toFixed(1) || null,
+      remaining_seconds: Math.round(left('est_seconds')) || null, remaining_g: +left('filament_g').toFixed(1) || null,
+      estimated: live.some((it) => it.est) } };
+}
+const item = (n, name, model_id, status, extra = {}) => ({
+  n, name, label: name.replace(/\.(stl|3mf|obj)$/i, '').replace(/[_\s]+/g, ' ').trim(), model_id, quantity: 1, done_count: status === 'done' ? 1 : 0,
+  status, gcode_id: null, job_ids: [], note: '', ...extra,
+});
+// one model per project file, as Forge imports them (titled "<model> · <file>")
+for (const [id, label, asset] of [['m_gbsun002', 'Sun Gear 24T', ASSETS.knob], ['m_gbpln003', 'Planet Gear 12T', ASSETS.knob],
+  ['m_gbcar004', 'Planet Carrier', ASSETS.bitholder], ['m_gbcov005', 'Ring Gear Cover', ASSETS.gearbox], ['m_gbsht006', 'Output Shaft 8mm', ASSETS.knob],
+  ['m_gbsht007', 'Output Shaft 5mm alt', ASSETS.knob]]) {
+  addModel({ id, title: `Planetary Gearbox 4:1 · ${label}`, source: 'printables', asset, author: 'kinematic_lab' });
+}
+projects.push({
+  id: 'p_gearbox1', title: 'Planetary Gearbox 4:1', source: 'printables', source_id: '000000',
+  source_url: 'https://www.printables.com/model/000000-planetary-gearbox', created_at: now() - 86400 * 2, updated_at: now() - 600,
+  notes: 'Black PETG for the gears', description: 'Housing, sun, three planets, carrier and cover. Print the planets 3x.',
+  items: [
+    item(1, 'Gearbox_Housing_v3.stl', 'm_gearbx01', 'done'),
+    item(2, 'Sun_Gear_24T.stl', 'm_gbsun002', 'done', { gcode_id: 'g_gearbox01' }),
+    item(3, 'Planet_Gear_12T.stl', 'm_gbpln003', 'printing', { quantity: 3, done_count: 1, gcode_id: 'g_spurgear1', note: 'print 3x' }),
+    item(4, 'Planet_Carrier.stl', 'm_gbcar004', 'sliced', { gcode_id: 'g_gearbox01' }),
+    item(5, 'Ring_Gear_Cover.stl', 'm_gbcov005', 'failed', { gcode_id: 'g_gearbox01', note: 'warped corner' }),
+    item(6, 'Output_Shaft_8mm.stl', 'm_gbsht006', 'pending'),
+    item(7, 'Output_Shaft_5mm_alt.stl', 'm_gbsht007', 'skipped', { note: 'alternative size' }),
+    item(8, 'Mounting_Plate_NEMA17.stl', null, 'pending', { importing: true }),
+  ],
+});
+projects.push({
+  id: 'p_deskset2', title: 'Desk Set', source: 'library', source_id: null, source_url: '', created_at: now() - 86400 * 4, updated_at: now() - 86400,
+  notes: '', description: '', items: [item(1, 'Hex Bit Holder', 'm_bitbox02', 'done'), item(2, 'Potentiometer Knob', 'm_knob0003', 'pending', { quantity: 4 })],
+});
+
 const CATALOG = [
   ['printables', '214337', 'Planetary Gearbox 4:1 (NEMA17)', 'kinematic_lab', 2140, 18700],
   ['thingiverse', '4821775', 'Parametric Spur Gear Set', 'gearhead', 980, 25400],
@@ -586,6 +641,40 @@ route('POST', '/api/attention/([^/]+)/answer', (req, res, body, q, m) => {
 route('GET', '/api/timelapse/(.+)', (req, res) => err(res, 404, 'no timelapse in the mock'));
 
 // viewer
+route('GET', '/api/projects', (req, res) => json(res, [...projects].sort((a, b) => b.updated_at - a.updated_at).map(projectView)));
+route('GET', '/api/projects/([^/]+)', (req, res, body, q, m) => {
+  const pr = projects.find((x) => x.id === m[1]);
+  return pr ? json(res, projectView(pr)) : err(res, 404, `project ${m[1]} not found`);
+});
+route('PATCH', '/api/projects/([^/]+)/items/(\\d+)', (req, res, body, q, m) => {
+  const pr = projects.find((x) => x.id === m[1]);
+  const it = pr?.items.find((x) => x.n === Number(m[2]));
+  if (!it) return err(res, 404, 'no such project item');
+  for (const k of ['status', 'quantity', 'note', 'done_count']) if (body[k] !== undefined) it[k] = body[k];
+  if (body.status === 'done') it.done_count = Math.max(it.done_count, it.quantity);
+  pr.updated_at = now();
+  const view = projectView(pr);
+  publish('project.updated', view);
+  json(res, view);
+});
+route('POST', '/api/projects', (req, res, body) => {
+  const ids = Array.isArray(body.model_ids) ? body.model_ids.filter((id) => models.has(id)) : [];
+  if (!ids.length) return err(res, 422, 'the mock only makes projects from model_ids');
+  const pr = { id: rid('p'), title: body.title || models.get(ids[0]).title, source: 'library', source_id: null, source_url: '',
+    created_at: now(), updated_at: now(), notes: body.notes || '', description: '',
+    items: ids.map((id, k) => item(k + 1, models.get(id).title, id, 'pending')) };
+  projects.push(pr);
+  const view = projectView(pr);
+  publish('project.updated', view);
+  json(res, view);
+});
+route('DELETE', '/api/projects/([^/]+)', (req, res, body, q, m) => {
+  const k = projects.findIndex((x) => x.id === m[1]);
+  if (k >= 0) projects.splice(k, 1);
+  publish('project.updated', { id: m[1], deleted: true });
+  json(res, { ok: true });
+});
+
 route('GET', '/api/viewer/state', (req, res) => json(res, viewer));
 route('POST', '/api/viewer/command', (req, res, body) => json(res, command(body)));
 route('GET', '/api/viewer/displays', (req, res) => json(res, viewer.displays));
@@ -603,11 +692,21 @@ route('POST', '/mock/attention', (req, res, body) => {
   publish('attention.new', att);
   json(res, att);
 });
+route('POST', '/mock/project', (req, res, body) => {
+  const pr = projects[0];
+  const it = pr.items.find((x) => x.n === Number(body.n || 3));
+  if (!it) return err(res, 404, 'no such item');
+  it.status = body.status || 'done';
+  if (it.status === 'done') it.done_count = it.quantity;
+  pr.updated_at = now();
+  publish('project.updated', projectView(pr));
+  json(res, projectView(pr));
+});
 route('POST', '/mock/say', (req, res, body) => json(res, command({ cmd: 'say', args: { text: body.text || 'Hello.' } })));
 route('POST', '/mock/notice', (req, res, body) => { publish('notice', { level: body.level || 'info', text: body.text || 'Notice' }); json(res, { ok: true }); });
 route('POST', '/mock/scenario', (req, res, body) => { setScenario(body.name || 'idle'); json(res, { ok: true, scenario }); });
 route('GET', '/mock', (req, res) => json(res, {
-  triggers: ['POST /mock/attention {kind?,title?,message?}', 'POST /mock/say {text}', 'POST /mock/notice {level,text}', 'POST /mock/scenario {name: idle|printing}'],
+  triggers: ['POST /mock/attention {kind?,title?,message?}', 'POST /mock/project {status?, n?} (project item update)', 'POST /mock/say {text}', 'POST /mock/notice {level,text}', 'POST /mock/scenario {name: idle|printing}'],
 }));
 
 function setScenario(name) {

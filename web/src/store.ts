@@ -1,6 +1,6 @@
 // Tiny reactive store: one Signal per slice of server/UI state.
 import type {
-  Attention, DisplayInfo, GcodeFile, JobState, Model, PrinterState, VisionCheck, VisionStatus, ViewerMode,
+  Attention, DisplayInfo, GcodeFile, JobState, Model, PrinterState, Project, VisionCheck, VisionStatus, ViewerMode,
 } from './types';
 import type { LinkStatus } from './net/link';
 
@@ -55,6 +55,7 @@ export const store = {
   gcodes: new Signal<GcodeFile[]>([]),
   slice: new Signal<{ model_id: string; progress: number; message: string } | null>(null),
   lastSlice: new Signal<GcodeFile | null>(null),
+  projects: new Signal<Project[]>([]),
   view: new Signal<ViewSnapshot>({
     mode: 'hologram', explode: 0, focus: null, isolated: false, selected: null, layer: null, layerCount: 0, section: null,
     autoRotate: false, annotate: false, supports: true, hasModel: false, hasToolpath: false, loading: null,

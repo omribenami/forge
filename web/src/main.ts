@@ -28,6 +28,7 @@ import { buildLibrary } from './panels/library';
 import { buildPrinter } from './panels/printer';
 import { buildJob } from './panels/job';
 import { buildCamera } from './panels/camera';
+import { buildProject, buildProjectLine, loadProjects, projectUpdated } from './panels/project';
 
 initToken();
 
@@ -61,6 +62,9 @@ const input = new Input(viewer, shell.stage, commander);
 const readout = buildReadout(shell, viewer);
 const specs = buildSpecs();
 shell.app.append(specs);
+// kiosk/projector: one project line under the spec dock (its own element; the dock stays as it is)
+const projectLine = env.kiosk || env.projector ? buildProjectLine() : null;
+if (projectLine) shell.app.append(projectLine);
 const placeFloating = () => {
   const f = viewer.freeRect;
   // The spec dock: a column beside the hologram on wide screens, a row above it on phone/kiosk/projector.
@@ -68,11 +72,21 @@ const placeFloating = () => {
   specs.classList.toggle('row', row);
   specs.style.left = row ? `${Math.round(f.x + f.w / 2)}px` : `${Math.round(f.x + 14)}px`;
   specs.style.top = `${Math.round(f.y + (row ? 4 : 56))}px`;
+  if (projectLine) {
+    const dock = specs.classList.contains('on') ? specs.getBoundingClientRect() : null;
+    projectLine.style.left = `${Math.round(f.x + f.w / 2)}px`;
+    projectLine.style.top = `${Math.round(dock && dock.height ? dock.bottom + 8 : f.y + 4)}px`;
+  }
   shell.caption.style.left = `${Math.round(f.x + f.w / 2)}px`;
   shell.caption.style.bottom = env.projector ? '13vh' : `${Math.round(innerHeight - (f.y + f.h) + 14)}px`;
   shell.feed.style.left = `${Math.round(f.x + f.w / 2)}px`;
   shell.feed.style.top = `${Math.round(f.y + 6)}px`;
 };
+if (projectLine) {
+  // the dock grows when its numbers arrive: keep the line right under it
+  new ResizeObserver(() => placeFloating()).observe(specs);
+  for (const sig of [store.model, store.projects] as const) (sig as { on: (fn: () => void, lazy?: boolean) => void }).on(() => requestAnimationFrame(placeFloating), true);
+}
 viewer.onFrame = (_dt, now) => {
   input.update(now);
   readout(now);
@@ -119,6 +133,7 @@ else {
   shell.register('printer', buildPrinter(notify).el);
   shell.register('job', buildJob(commander, notify).el);
   shell.register('camera', buildCamera(shell, notify).el);
+  shell.register('project', buildProject(commander).el);
 }
 shell.apply();
 const attention = new AttentionOverlay(shell.attention, notify);
@@ -146,6 +161,7 @@ link.onStatus((s) => {
 });
 link.on('hello', (d: Hello & Record<string, any>) => {
   helloSeen = true;
+  void loadProjects();
   if (d.printer) store.printer.set(d.printer);
   store.job.set(d.job ?? d.printer?.job ?? null);
   if (d.vision) store.vision.set(d.vision);
@@ -190,6 +206,7 @@ link.on('slice.done', (g: GcodeFile) => {
   notify('info', `Sliced: ${g.name}`);
 });
 link.on('vision.check', (c: VisionCheck) => store.lastCheck.set(c));
+link.on('project.updated', (p) => projectUpdated(p));
 link.on('attention.new', (a: Attention) => attention.push(a));
 link.on('attention.answered', (a: Attention) => attention.answered(a));
 link.on('viewer.command', (c: ViewerCommand) => commander.remote(c));
@@ -209,6 +226,7 @@ setTimeout(async () => {
       api.get<PrinterState>('/api/printer').catch(() => null),
     ]);
     if (printer) { store.printer.set(printer); store.job.set(printer.job ?? null); }
+    void loadProjects();
     if (state && !helloSeen) syncViewer(state);
   } catch { /* offline: standby hologram stays */ }
 }, 4000);

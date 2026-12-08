@@ -186,6 +186,9 @@ class Forge:
     def post(self, path, body=None, **kw):
         return self.request("POST", path, {} if body is None else body, **kw)
 
+    def patch(self, path, body=None, **kw):
+        return self.request("PATCH", path, {} if body is None else body, **kw)
+
 
 def q(value) -> str:
     return urllib.parse.quote(str(value), safe="")
@@ -411,13 +414,26 @@ def op_search(api: Forge, args: dict, cfg: dict):
     return out
 
 
+MODEL_FILE = re.compile(r"\.(stl|3mf|obj|zip)$", re.I)
+
+
 def op_details(api: Forge, args: dict, cfg: dict):
-    source, ident = need(args, "source"), need(args, "id", "the search result id")
+    source, ident = _source_ref(args)
+    if not (source and ident):
+        raise Fail("details needs source and id (or result N of the last search)")
     d = api.get(f"/models/search/{q(source)}/{q(ident)}", timeout=40) or {}
-    return clean({"source": source, "id": ident, "title": d.get("title"), "author": d.get("author"),
-                  "license": d.get("license"), "summary": (d.get("summary") or d.get("description") or "")[:500],
-                  "files": [clean({"index": f.get("index"), "name": f.get("name"), "size": f.get("size")})
-                            for f in d.get("files") or [] if isinstance(f, dict)][:30]})
+    files = [f for f in d.get("files") or [] if isinstance(f, dict)]
+    printable = [f for f in files if MODEL_FILE.search(str(f.get("name") or ""))]
+    out = {"source": source, "id": ident, "title": d.get("title"), "author": d.get("author"),
+           "license": d.get("license"), "summary": (d.get("summary") or d.get("description") or "")[:500],
+           "file_count": f"{len(printable)} printable file(s)" + (f" of {len(files)}" if len(files) != len(printable) else ""),
+           "files": [clean({"index": f.get("index"), "name": f.get("name"), "size": f.get("size"),
+                            "printable": None if f in printable else False}) for f in files][:30]}
+    if len(printable) > 1:
+        out["several_files"] = ("several files: consider project_start. Read the names and the summary to tell "
+                                "parts of one object (print them all) from alternative versions or sizes (pick one); "
+                                "ask the user only if it is genuinely unclear")
+    return clean(out)
 
 
 def _multipart(path: Path) -> tuple[bytes, str]:
@@ -717,6 +733,154 @@ def op_set(api: Forge, args: dict, cfg: dict):
             api.post(path, {"percent": values[key]})
             done[key] = f"{values[key]:g}%"
     return {"set": done, "printer": printer_brief(api.get("/printer"))}
+
+
+# ------------------------------------------------------------------ operations: projects
+PROJECT_WAIT_S = float(os.environ.get("FORGE_TOOL_PROJECT_WAIT") or 60)   # waiting for the imports
+ITEM_MARK = {"pending": "to do", "sliced": "sliced, ready to print", "printing": "printing now", "done": "done",
+             "failed": "failed, print again", "skipped": "skipped"}
+ITEM_STATUSES = tuple(ITEM_MARK)
+
+
+def project_item(it: dict) -> dict:
+    q_ = int(it.get("quantity") or 1)
+    return clean({"n": it.get("n"), "name": it.get("label") or it.get("name"), "file": it.get("name"),
+                  "status": ITEM_MARK.get(it.get("status"), it.get("status")),
+                  "copies": f"{it.get('done_count', 0)}/{q_} done" if q_ > 1 else None,
+                  "model_id": it.get("model_id"), "gcode_id": it.get("gcode_id"),
+                  "time": (duration(it.get("est_seconds")) or "") + (" (estimate)" if it.get("est") else "") or None,
+                  "grams": it.get("filament_g"), "note": it.get("note"),
+                  "importing": True if it.get("importing") else None, "problem": it.get("error")})
+
+
+def project_brief(p: dict, full: bool = True) -> dict:
+    p = p if isinstance(p, dict) else {}
+    prog, tot = p.get("progress") or {}, p.get("totals") or {}
+    items = [it for it in p.get("items") or [] if isinstance(it, dict)]
+    nxt = next((it for it in items if it.get("n") == p.get("next_item")), None)
+    est = " (estimate: some parts are not sliced yet)" if tot.get("estimated") else ""
+    out = {"project_id": p.get("id"), "title": p.get("title"),
+           "progress": f"{prog.get('items_done', 0)}/{prog.get('items_total', len(items))} parts done"
+                       + (f" ({prog.get('done', 0)}/{prog.get('total')} prints)"
+                          if prog.get("total") != prog.get("items_total") else ""),
+           "next": project_item(nxt) if nxt else ("nothing left: every part is done" if items and not p.get("importing")
+                                                   else None),
+           "time_left": (duration(tot.get("remaining_seconds")) or "") + est if tot.get("remaining_seconds") else None,
+           "filament_left_g": tot.get("remaining_g"),
+           "importing": f"{p['importing']} file(s) still importing" if p.get("importing") else None}
+    if full:
+        out["checklist"] = [project_item(it) for it in items]
+        out["total_time"] = duration(tot.get("est_seconds"))
+        out["total_filament_g"] = tot.get("filament_g")
+        out["notes"] = p.get("notes")
+        out["designer_notes"] = (p.get("description") or "")[:400] or None
+    return clean(out)
+
+
+def _remember_project(pid) -> None:
+    if pid and not DRY:
+        state = read_state()
+        state["last_project"] = pid
+        write_state(state)
+
+
+def _project(api: Forge, args: dict) -> dict:
+    """The project meant: project_id, else one whose title matches query, else the last one used, else the newest."""
+    if args.get("project_id"):
+        return api.get(f"/projects/{q(args['project_id'])}") or {}
+    projects = [p for p in api.get("/projects") or [] if isinstance(p, dict)]
+    if not projects:
+        raise Fail("there are no print projects yet; start one with project_start")
+    query = str(args.get("query") or "").strip().casefold()
+    if query:
+        words = set(re.findall(r"\w+", query))
+        found = [p for p in projects if words and words <= set(re.findall(r"\w+", str(p.get("title", "")).casefold()))]
+        if not found:
+            raise Fail("no project matches query; projects: " + "; ".join(f"{p.get('id')}: {p.get('title')}" for p in projects))
+        return found[0]
+    last = read_state().get("last_project")
+    return next((p for p in projects if p.get("id") == last), projects[0])
+
+
+def op_project_start(api: Forge, args: dict, cfg: dict):
+    files = args.get("files")
+    if isinstance(files, (int, str)) and files != "all":
+        files = [files]
+    quantity = args.get("copies") if args.get("copies") is not None else args.get("quantity")
+    if quantity is not None and not isinstance(quantity, dict):
+        raise Fail("copies is an object of file name (or item number) to how many, e.g. {\"tail.stl\": 2}")
+    quantity = {str(k): v for k, v in quantity.items()} if quantity else None
+    if args.get("model_ids"):
+        body = clean({"title": args.get("name"), "model_ids": args["model_ids"], "quantity": quantity,
+                      "notes": args.get("note")})
+    else:
+        source, ident = _source_ref(args)
+        if not (source and ident):
+            raise Fail("project_start needs result N of the last search, or source + id (or model_ids from the library)")
+        body = clean({"source": source, "id": ident, "files": files or "all", "quantity": quantity,
+                      "title": args.get("name"), "notes": args.get("note")})
+    p = api.post("/projects", body, timeout=60) or {}
+    pid = p.get("id")
+    _remember_project(pid)
+    deadline = time.monotonic() + PROJECT_WAIT_S
+    while pid and p.get("importing") and time.monotonic() < deadline:
+        time.sleep(min(3.0, max(0.2, PROJECT_WAIT_S / 20)))
+        p = api.get(f"/projects/{q(pid)}") or p
+    out = {"project": project_brief(p)}
+    if p.get("importing"):
+        out["note"] = ("Forge is still importing some files (big models take a minute or two each); "
+                       "say so and check with operation project in a minute")
+    out["next"] = ("work item by item: show the next item's model_id, slice it with the printing judgment, "
+                   "print after the user confirms; Forge ticks items off by itself as prints finish")
+    return out
+
+
+def op_projects(api: Forge, args: dict, cfg: dict):
+    projects = [p for p in api.get("/projects") or [] if isinstance(p, dict)]
+    return {"projects": [project_brief(p, full=False) for p in projects[: int(args.get("limit") or 10)]]} if projects \
+        else {"projects": [], "note": "no print projects yet"}
+
+
+def op_project(api: Forge, args: dict, cfg: dict):
+    p = _project(api, args)
+    _remember_project(p.get("id"))
+    return {"project": project_brief(p)}
+
+
+def op_project_update(api: Forge, args: dict, cfg: dict):
+    p = _project(api, args)
+    items = [it for it in p.get("items") or [] if isinstance(it, dict)]
+    n = args.get("n")
+    if n in (None, "") and args.get("item"):
+        wanted = str(args["item"]).strip().casefold()
+        found = [it for it in items if wanted in (str(it.get("label") or "").casefold(), str(it.get("name") or "").casefold())]
+        if not found:
+            found = [it for it in items if wanted in str(it.get("label") or "").casefold()]
+        if len(found) != 1:
+            raise Fail(("several" if found else "no") + f" items match {args['item']!r}; pass n: "
+                       + "; ".join(f"{it.get('n')}: {it.get('label')}" for it in items))
+        n = found[0]["n"]
+    if n in (None, ""):
+        raise Fail("project_update needs n (the item number from operation project) or item (its name)")
+    body = {}
+    if args.get("status") not in (None, ""):
+        status = str(args["status"]).lower()
+        if status not in ITEM_STATUSES:
+            raise Fail(f"status must be one of: {', '.join(ITEM_STATUSES)}")
+        body["status"] = status
+    for key in ("quantity", "done_count"):
+        if args.get(key) is not None:
+            try:
+                body[key] = int(args[key])
+            except (TypeError, ValueError):
+                raise Fail(f"for project_update, {key} is a whole number") from None
+    if args.get("note") is not None:
+        body["note"] = str(args["note"])
+    if not body:
+        raise Fail("project_update needs status, quantity, done_count or note")
+    p = api.patch(f"/projects/{q(p['id'])}/items/{q(n)}", body) or {}
+    _remember_project(p.get("id"))
+    return {"updated": n, "project": project_brief(p, full=False)}
 
 
 # ------------------------------------------------------------------ operations: camera
@@ -1025,9 +1189,11 @@ def model_title(api: Forge, mid, gid) -> str:
     return ""
 
 
-def _picked(api: Forge, args: dict) -> str | None:
-    """A search result to show (result N of the last search, or source + id): imported first."""
+def _source_ref(args: dict) -> tuple[str | None, str | None]:
+    """(source, id) of a search result: result N of the last search, or source + id, or an id of it."""
     source, ident = args.get("source"), args.get("id")
+    if source == "all":
+        source = None
     if args.get("result") not in (None, ""):
         try:
             n = int(args["result"])
@@ -1044,6 +1210,12 @@ def _picked(api: Forge, args: dict) -> str | None:
         source = found[0].get("source")
     if source and not ident:
         raise Fail("source needs the result's id too (or use result N of the last search)")
+    return source, (str(ident) if ident not in (None, "") else None)
+
+
+def _picked(api: Forge, args: dict) -> str | None:
+    """A search result to show (result N of the last search, or source + id): imported first."""
+    source, ident = _source_ref(args)
     if not (source and ident):
         return None
     if DRY:
@@ -1193,6 +1365,8 @@ OPERATIONS = {
     "explain": op_explain, "profiles": op_profiles, "slice": op_slice, "gcodes": op_gcodes,
     "print": op_print, "pause": op_pause, "resume": op_resume, "cancel": op_cancel, "set": op_set,
     "snapshot": op_snapshot, "check": op_check, "viewer": op_viewer, "show": op_show, "hide": op_hide,
+    "project_start": op_project_start, "projects": op_projects, "project": op_project,
+    "project_update": op_project_update,
 }
 
 
