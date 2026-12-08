@@ -2,12 +2,14 @@
 
 While a job prints (from layer `first_check_after_layers` on), it looks through the active camera
 every `interval_s` (and on demand) and lets the judge compare the frame with the EXPECTED shape.
-Policy for a "failure" verdict:
-- confidence >= pause_threshold: pause the job and open a print_failure attention request;
-- confidence >= warn_threshold: look again after interval/3 and pause only on a second failure
-  in a row;
-- an issue kind the user chose to ignore is not acted on for 10 minutes.
-"warning" verdicts become `notice` events. The watchdog never cancels a job.
+Policy for a "failure" verdict (the camera judge misreads often enough that it never stops a print itself):
+- confidence >= pause_threshold (the alert threshold, 95% by default): open a print_failure attention
+  request with the photo and the reason, and let the user decide: stop (pause), cancel, or false alarm.
+  The print keeps going meanwhile;
+- lower confidence: only a `notice` event;
+- an issue kind the user called a false alarm (or ignored) is not raised again for 10 minutes.
+"warning" verdicts become `notice` events. The watchdog never pauses or cancels a job by itself.
+Each alert, with its pictures, and the user's decision go into the dataset (vision/dataset.py).
 
 It also grabs a timelapse frame per layer change, assembles the video when the job ends, and
 opens a "done" attention request with a photo of the finished (or failed) print.
@@ -32,6 +34,7 @@ from ..events import EventBus
 from ..store import new_id, read_json, write_json
 from .cameras import Camera, CameraRegistry, SnapshotStore
 from .context import current_job, gcode_layers, gcode_meta, toolpath_path
+from .dataset import Dataset
 from .judge import ISSUE_KINDS, KIND_LABELS, FrameStats, FrameTracker, Judge, frame_stats, result
 from .render import ExpectedRenderer
 from .timelapse import Timelapse
@@ -43,7 +46,6 @@ NOTICE_REPEAT_S = 900.0
 SNAPSHOT_KEEP_DAYS = 30
 HISTORY_KEEP = 300
 HISTORY_MAX_BYTES = 5 * 1024 * 1024
-STRIKES_TO_PAUSE = 2
 
 
 class VisionSettings(BaseModel):
@@ -87,6 +89,7 @@ class Watchdog:
         self.timelapse = Timelapse(config.data)
         self.renderer = ExpectedRenderer()
         self.judge = judge or Judge(self._ai)
+        self.dataset = Dataset(config.data / "dataset" / "vision", model=str(getattr(config.ai, "vision_model", "") or ""))
         state = config.data / "state"
         self._settings_path = state / "vision.json"
         self._history_path = state / "vision_checks.jsonl"
@@ -267,7 +270,7 @@ class Watchdog:
             self._notice_once(f"frozen:{cam.id}", "warn", "Vision: the camera picture stopped changing; the feed may be frozen.")
         printing = job is not None and job.get("state") == "printing"
         if act and printing:
-            check["action_taken"] = await self._apply_policy(check, frame, job)
+            check["action_taken"] = await self._apply_policy(check, frame, job, expected, context)
         else:
             self._schedule(s.interval_s)
         self._prev_frame = frame
@@ -301,35 +304,27 @@ class Watchdog:
                 log.exception("expected-shape render failed for %s", gid)
         return ctx, expected
 
-    async def _apply_policy(self, check: dict, frame: bytes, job: dict) -> str:
+    async def _apply_policy(self, check: dict, frame: bytes, job: dict, expected: bytes | None = None,
+                            context: dict | None = None) -> str:
         s = self.settings
         verdict, conf = check["verdict"], check["confidence"]
         kinds = {i["kind"] for i in check["issues"]} or {"other"}
-        if verdict == "failure" and conf >= s.warn_threshold:
+        if verdict == "failure" and conf >= s.pause_threshold:
             active = {k for k in kinds if self._suppressed.get(k, 0.0) <= time.time()}
             if not active:
-                check["summary"] = (check["summary"] + " (not acted on: ignored for now as asked)").strip()
+                check["summary"] = (check["summary"] + " (not acted on: called a false alarm recently)").strip()
                 self._schedule(s.interval_s)
                 return "none"
-            if conf < s.pause_threshold:
-                self._strikes += 1
-                if self._strikes < STRIKES_TO_PAUSE:
-                    soon = s.interval_s / 3
-                    self._schedule(soon)
-                    self._notice("warn", f"Vision: possible {_labels(active)} ({conf:.0%}); checking again in {soon:.0f} s.")
-                    return "none"
-            self._strikes = 0
-            return await self._pause_and_ask(check, frame, job, active)
-        if verdict == "unknown":   # a blind look neither clears nor adds a strike
-            self._schedule(s.interval_s / 3 if self._strikes else s.interval_s)
-            return "none"
-        self._strikes = 0
+            return await self._ask(check, frame, job, active, expected, context)
         if verdict in ("warning", "failure"):
-            self._notice_once("warn:" + ",".join(sorted(kinds)), "warn", f"Vision: {check['summary']}")
+            self._notice_once("warn:" + ",".join(sorted(kinds)), "warn",
+                              f"Vision: {check['summary']} ({conf:.0%}; not asked below {s.pause_threshold:.0%})")
         self._schedule(s.interval_s)
         return "none"
 
-    async def _pause_and_ask(self, check: dict, frame: bytes, job: dict, kinds: set[str]) -> str:
+    async def _ask(self, check: dict, frame: bytes, job: dict, kinds: set[str], expected: bytes | None,
+                   context: dict | None) -> str:
+        """Show the user the photo and the reason and let them decide; the print keeps going."""
         current = await current_job(self.services)
         if not current or current.get("id") != job.get("id") or current.get("state") != "printing":
             self._schedule(self.settings.interval_s)
@@ -339,27 +334,25 @@ class Watchdog:
                                      for a in board.list("open")):
             self._schedule(self.settings.interval_s)
             return "none"   # already asking about this job
-        paused = False
-        try:
-            await self.services.jobs.pause(f"vision: {check['summary'] or _labels(kinds)}"[:200])
-            paused = True
-        except Exception as exc:  # noqa: BLE001
-            log.error("vision could not pause the job: %s", exc)
+        sample = await asyncio.to_thread(self.dataset.record_alert, check, frame, expected, context, job)
         label = _labels(kinds)
         layer = f", layer {job['layer']}/{job.get('layer_count') or '?'}" if job.get("layer") is not None else ""
-        title = f"Print paused: {label}" if paused else f"Print problem: {label}"
+        title = f"Possible print problem: {label}"
         message = (f"{check['summary']} (confidence {check['confidence']:.0%}{layer}). "
-                   + ("The print is paused." if paused else "Pausing failed: the print is still running."))
+                   "The print is still going: stop it, or say it is a false alarm.")
+        asked = False
         if board is not None:
             try:
                 board.open(kind="print_failure", title=title, message=message, job_id=job["id"],
                            snapshot=None if check["snapshot_url"] else frame, snapshot_url=check["snapshot_url"],
-                           meta={"issue_kinds": sorted(kinds), "check_id": check["id"]})
+                           options=["pause", "cancel", "false_alarm"],
+                           meta={"issue_kinds": sorted(kinds), "check_id": check["id"], "sample": sample})
+                asked = True
             except Exception:  # noqa: BLE001
                 log.exception("could not open the print_failure attention request")
         self._notice("error", f"Vision: {title}")
         self._schedule(self.settings.interval_s)
-        return "paused" if paused else "asked"
+        return "asked" if asked else "none"
 
     def _finish(self, check: dict) -> dict:
         self._history.append(check)

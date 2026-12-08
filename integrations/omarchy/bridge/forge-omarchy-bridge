@@ -12,6 +12,10 @@ WebSocket open to Forge (/api/ws) and:
 - job.finished: a short notice (finished or failed; a cancelled print only goes into the chat),
   unless a "done" question from Forge already said it.
 - attention.answered on another screen (the HUD): a line in the chat, so it is not answered twice.
+- a question with job answers (a vision alert: Stop / Cancel print / False alarm) also goes straight to
+  the phone through Flux as a notification with the photo and those buttons (fluxd notify.send with
+  image + actions); a tap answers Forge (by "phone"), and an answer anywhere else clears it. Omarchy
+  then skips its own plain phone push for that question.
 
 Without Omarchy's notify hook (an older Omarchy, or the assistant is not running) it falls back to
 the Flux phone link directly: a phone notification, and the photo sent as a file.
@@ -43,6 +47,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -285,6 +290,125 @@ class Flux:
             return False
 
 
+BUTTON_ACTIONS = ("pause", "cancel", "false_alarm", "resume", "ignore")   # in this order, at most 3
+
+
+def buttons(a: dict) -> list[dict]:
+    """The phone buttons of a question: its job answers, at most 3."""
+    offered = {o.get("action"): o.get("label") or o.get("action") for o in a.get("options") or []
+               if isinstance(o, dict) and o.get("action")}
+    return [{"id": act, "label": str(offered[act])[:30]} for act in BUTTON_ACTIONS if act in offered][:3]
+
+
+class FluxButtons:
+    """Phone notifications with a photo and answer buttons (fluxd notify.send/notify.wait/notify.cancel)."""
+
+    def __init__(self, devices: list, answer):
+        self.wanted = set(devices or [])
+        self.answer = answer            # answer(attention_id, action) -> bool
+        self.sent: dict[str, list[tuple[str, str]]] = {}    # attention id -> [(device, notification id)]
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def _open():
+        path = os.environ.get("FLUX_SOCKET") or os.path.join(
+            os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "flux", "fluxd.sock")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(70)
+            sock.connect(path)
+            creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            if struct.unpack("3i", creds)[1] != os.getuid():
+                raise OSError("the fluxd socket belongs to another user")
+        except OSError:
+            sock.close()
+            raise
+        return sock, sock.makefile("rb")
+
+    @staticmethod
+    def _call(sock, reader, ident: int, method: str, params: dict) -> dict:
+        sock.sendall(json.dumps({"id": ident, "method": method, "params": params}).encode() + b"\n")
+        while True:
+            line = reader.readline(16 << 20)
+            if not line:
+                raise OSError("fluxd closed the connection")
+            reply = json.loads(line)
+            if reply.get("id") == ident:
+                if reply.get("error"):
+                    raise OSError((reply["error"] or {}).get("message") or "fluxd refused")
+                return reply.get("result") or {}
+
+    def send(self, attention_id: str, title: str, body: str, image: str | None, actions: list[dict]) -> bool:
+        """True when at least one phone took it with buttons (an older fluxd returns no id)."""
+        try:
+            sock, reader = self._open()
+        except OSError as exc:
+            log(f"Flux buttons: {exc}")
+            return False
+        sent = []
+        try:
+            devices = [d for d in self._call(sock, reader, 1, "state", {}).get("devices") or []
+                       if d.get("paired") and d.get("online")
+                       and (not self.wanted or d.get("id") in self.wanted or d.get("name") in self.wanted)]
+            for n, device in enumerate(devices):
+                params = {"device": device["id"], "title": title[:120], "body": body[:600], "actions": actions}
+                if image:
+                    params["image"] = image
+                result = self._call(sock, reader, 10 + n, "notify.send", params)
+                if result.get("id"):
+                    sent.append((device["id"], str(result["id"])))
+        except (OSError, ValueError) as exc:
+            log(f"Flux buttons: {exc}")
+        finally:
+            sock.close()
+        if not sent:
+            return False
+        with self.lock:
+            self.sent[attention_id] = sent
+        for _device, nid in sent:
+            threading.Thread(target=self._wait, args=(attention_id, nid), daemon=True).start()
+        log(f"phone buttons sent for {attention_id}: {', '.join(a['label'] for a in actions)}")
+        return True
+
+    def _wait(self, attention_id: str, nid: str) -> None:
+        while True:
+            try:
+                sock, reader = self._open()
+                try:
+                    result = self._call(sock, reader, 1, "notify.wait", {"id": nid})
+                finally:
+                    sock.close()
+            except (OSError, ValueError) as exc:
+                if "No notification" in str(exc):
+                    return
+                time.sleep(10)          # fluxd restarting: try again
+                continue
+            state = result.get("state")
+            if state == "pending":
+                continue
+            if state == "tapped" and result.get("action"):
+                ok = self.answer(attention_id, str(result["action"]))
+                log(f"phone tapped {result['action']} for {attention_id}: {'done' if ok else 'Forge refused'}")
+                self.clear(attention_id, keep=nid)
+            return
+
+    def clear(self, attention_id: str, keep: str = "") -> None:
+        """Remove the question's notifications from the phones (answered somewhere)."""
+        with self.lock:
+            sent = self.sent.pop(attention_id, [])
+        for device, nid in sent:
+            if nid == keep:
+                continue
+            try:
+                sock, reader = self._open()
+                try:
+                    self._call(sock, reader, 1, "notify.cancel", {"device": device, "id": nid})
+                finally:
+                    sock.close()
+            except (OSError, ValueError):
+                pass
+
+
 class Bridge:
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -295,6 +419,7 @@ class Bridge:
         self.chat = str(cfg.get("chat") or "3D printer")
         self.omarchy = Omarchy()
         self.flux = Flux(cfg.get("flux_devices") or [])
+        self.buttons = FluxButtons(cfg.get("flux_devices") or [], self.answer)
         self.state_path = state_dir() / "state.json"
         try:
             self.state = json.loads(self.state_path.read_text())
@@ -324,6 +449,21 @@ class Bridge:
         headers = {"Authorization": "Bearer " + self.token} if self.token else {}
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
             return response.read()
+
+    def answer(self, attention_id: str, action: str) -> bool:
+        """Answer a Forge question (a tap on the phone)."""
+        url = f"{self.forge}/api/attention/{urllib.parse.quote(attention_id, safe='')}/answer"
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        body = json.dumps({"action": action, "by": "phone"}).encode()
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers, method="POST"),
+                                        timeout=30) as response:
+                return 200 <= response.status < 300
+        except (urllib.error.URLError, OSError) as exc:
+            log(f"answer {action} for {attention_id} failed: {exc}")
+            return False
 
     def photo(self, name: str, snapshot_url: str | None) -> str | None:
         """The question's photo, else a fresh one from the print camera; a local file path."""
@@ -355,11 +495,14 @@ class Bridge:
             self.pending.pop(key, None)
             return
         chat_only = notice.get("channels") == ["chat"]
+        phone_has_it = notice.pop("_phone", False)
         outcome = self.omarchy.notify(notice)
         if outcome == "ok":
             log(f"told Omarchy: {notice['title']}")
         elif outcome == "refused":
             log(f"dropped a notice Omarchy will not take: {notice['title']}")
+        elif phone_has_it:
+            log(f"Omarchy {outcome}: the phone already has it with buttons: {notice['title']}")
         elif chat_only:
             if outcome == "unreachable":   # the chat is Omarchy's: try again when it is back
                 self.pending[key] = notice
@@ -383,14 +526,22 @@ class Bridge:
         options = [o.get("action") for o in a.get("options") or [] if isinstance(o, dict) and o.get("action")]
         message = " ".join(str(a.get("message") or "").split())
         answer = (" Answer: " + ", ".join(options) + ".") if options else ""
-        self.send({"source": "forge", "key": key, "title": f"3D printer: {a.get('title') or 'needs you'}"[:120],
-                   "body": (message + answer).strip()[:1000], "urgent": a.get("kind") != "done",
-                   "wake": bool(self.cfg.get("wake_on_failure")) and a.get("kind") == "print_failure",
-                   "chat": self.chat, "image": self.photo(a["id"], a.get("snapshot_url"))})
+        title = f"3D printer: {a.get('title') or 'needs you'}"[:120]
+        image = self.photo(a["id"], a.get("snapshot_url"))
+        notice = {"source": "forge", "key": key, "title": title,
+                  "body": (message + answer).strip()[:1000], "urgent": a.get("kind") != "done",
+                  "wake": bool(self.cfg.get("wake_on_failure")) and a.get("kind") == "print_failure",
+                  "chat": self.chat, "image": image}
+        actions = buttons(a)
+        if actions and self.buttons.send(a["id"], title, message[:600], image, actions):
+            notice["channels"] = ["voice", "desktop", "chat"]   # the phone already has it, with buttons
+            notice["_phone"] = True
+        self.send(notice)
 
     def answered(self, a: dict) -> None:
         if not isinstance(a, dict) or not a.get("id"):
             return
+        self.buttons.clear(a["id"])
         answer = a.get("answer") or {}
         if not self.delivered(f"attention:{a['id']}") or answer.get("by") == "omarchy":
             return   # never told, or answered through Omarchy itself

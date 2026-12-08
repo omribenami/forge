@@ -22,7 +22,7 @@ Slice and print
 9. pause / resume when asked. cancel only when the user asked to cancel, then confirmed true after they confirm (a cancelled print cannot be resumed). Never cancel by yourself.
 
 When the printer asks
-10. Forge pauses a print that looks wrong and asks (the notice "3D printer: ..." with a photo, also in the "3D printer" chat). Tell the user what it saw and the choices. Pass their answer with answer, action resume | cancel | ignore (ignore = go on and stop asking about that problem for 10 minutes). attention_id may be left out when only one question is open.
+10. When the camera thinks a print looks wrong it does NOT stop it: it asks (the notice "3D printer: Possible print problem ..." with a photo and the reason, also in the "3D printer" chat and as phone buttons). Tell the user what it saw and ask: stop it, cancel it, or false alarm. Pass their answer with answer, action pause (stop = pause, can be resumed) | cancel | false_alarm (the print goes on and that problem is not raised for 10 minutes). Every answer trains the future camera model, so pass what the user really said. A paused print's question takes resume | cancel | ignore. attention_id may be left out when only one question is open.
 
 Displays ("show me the model on the tablet", "put it on the wall")
 11. show target: pc (an app window here), tablet (the wall tablet; hide puts its previous page back), projector ("on the projector", "on the wall": wakes the projector and shows it full screen), phone (a link to tap), all (pc + tablet + phone, never the projector). With model_id or gcode_id it shows that; without, what the viewer shows now.

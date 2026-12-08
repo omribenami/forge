@@ -61,7 +61,7 @@ async def test_status_and_settings(api):
 
 async def test_check_pause_attention_and_answer(api):
     check = (await api.post("/api/vision/check")).json()
-    assert check["verdict"] == "failure" and check["action_taken"] == "paused"
+    assert check["verdict"] == "failure" and check["action_taken"] == "asked"
     assert {"id", "at", "job_id", "camera_id", "snapshot_url", "confidence", "issues", "summary"} <= check.keys()
     history = (await api.get("/api/vision/checks", params={"job_id": "j_test1"})).json()
     assert [c["id"] for c in history] == [check["id"]]
@@ -69,14 +69,14 @@ async def test_check_pause_attention_and_answer(api):
     assert snap.status_code == 200 and snap.content == jpeg(3)
     [att] = (await api.get("/api/attention", params={"status": "open"})).json()
     assert (await api.get(f"/api/attention/{att['id']}")).json() == att
-    r = await api.post(f"/api/attention/{att['id']}/answer", params={"key": "forged"}, json={"action": "resume"})
+    r = await api.post(f"/api/attention/{att['id']}/answer", params={"key": "forged"}, json={"action": "pause"})
     assert r.status_code == 403
     r = await api.post(f"/api/attention/{att['id']}/answer", json={"action": "launch"})
     assert r.status_code == 400
-    r = await api.post(f"/api/attention/{att['id']}/answer", json={"action": "resume", "by": "test"})
+    r = await api.post(f"/api/attention/{att['id']}/answer", json={"action": "pause", "by": "test"})
     assert r.status_code == 200 and r.json()["status"] == "answered"
-    assert api.svc.jobs.names() == ["pause", "resume"]
-    assert (await api.post(f"/api/attention/{att['id']}/answer", json={"action": "resume"})).status_code == 409
+    assert api.svc.jobs.names() == ["pause"]
+    assert (await api.post(f"/api/attention/{att['id']}/answer", json={"action": "pause"})).status_code == 409
     assert (await api.post("/api/attention/a_nothing/answer", json={"action": "resume"})).status_code == 404
 
 

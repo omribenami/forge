@@ -276,9 +276,11 @@
           "cancel",
           "ignore",
           "retry_check",
+          "pause",
+          "false_alarm",
           "custom"
         ],
-        "description": "For answer: the user's answer to the printer's question."
+        "description": "For answer: the user's answer to the printer's question. A vision alert (the print still going) takes pause (stop it), cancel, or false_alarm."
       },
       "note": {
         "type": "string",

@@ -30,9 +30,9 @@ from .notify import Notifier
 log = logging.getLogger(__name__)
 
 KINDS = ("print_failure", "needs_input", "filament", "done")
-ACTIONS = ("resume", "cancel", "ignore", "retry_check", "custom")
+ACTIONS = ("resume", "cancel", "ignore", "retry_check", "pause", "false_alarm", "custom")
 LABELS = {"resume": "Resume", "cancel": "Cancel print", "ignore": "Ignore 10 min", "retry_check": "Check again",
-          "custom": "OK"}
+          "pause": "Stop", "false_alarm": "False alarm", "custom": "OK"}
 DEFAULT_OPTIONS = {"print_failure": ["resume", "cancel", "ignore", "retry_check"], "filament": ["resume", "cancel"],
                    "needs_input": ["custom"], "done": ["custom"]}
 IGNORE_FOR_S = 600
@@ -41,7 +41,7 @@ PHOTO_TIMEOUT_S = 10.0
 _PUBLIC = ("id", "created_at", "kind", "job_id", "title", "message", "snapshot_url", "options", "status", "answer")
 _PAUSED = ("paused", "pausing")
 _ENDED = ("done", "cancelled", "failed", "cancelling")
-_JOB_ACTIONS = {"resume", "cancel", "ignore", "retry_check"}
+_JOB_ACTIONS = {"resume", "cancel", "ignore", "retry_check", "pause", "false_alarm"}
 
 
 def _asks_about_job(rec: dict) -> bool:
@@ -198,8 +198,10 @@ class AttentionBoard:
 
     # ---- answer -------------------------------------------------------------------------------
     async def answer(self, id: str, action: str, note: str = "", by: str = "", *, key: str | None = None) -> dict:
-        """Carry out a human answer: resume / cancel the job, ignore (resume and suppress this
-        issue kind for 10 min), retry_check (look again now and ask anew), or custom (recorded)."""
+        """Carry out a human answer: resume / cancel the job, pause (stop a print that is still going),
+        ignore or false_alarm (resume if paused, and do not raise this issue kind for 10 min),
+        retry_check (look again now and ask anew), or custom (recorded). A vision alert's answer also
+        labels its dataset sample."""
         rec = self._find(id)
         if rec is None:
             raise AttentionError(404, "no such attention request")
@@ -222,6 +224,13 @@ class AttentionBoard:
                 self._save()
         finally:
             self._inflight.discard(id)
+        sample = (rec.get("meta") or {}).get("sample")
+        vision = getattr(self.services, "vision", None)
+        if sample and vision is not None and getattr(vision, "dataset", None) is not None:
+            try:
+                await asyncio.to_thread(vision.dataset.record_decision, sample, action, str(by or ""), str(note or ""))
+            except Exception:  # noqa: BLE001 - the dataset never blocks an answer
+                log.exception("could not record the decision for %s", sample)
         public = _public(rec)
         self.bus.publish("attention.answered", public)
         self._spawn(self.notifier.attention_closed(public))
@@ -238,13 +247,15 @@ class AttentionBoard:
         ours = job is not None and rec.get("job_id") in (None, job.get("id"))
         state = job.get("state") if job else None
         try:
-            if action == "ignore":
+            if action in ("ignore", "false_alarm"):
                 kinds = rec.get("meta", {}).get("issue_kinds") or []
                 vision = getattr(self.services, "vision", None)
                 if kinds and vision is not None and hasattr(vision, "suppress"):
                     vision.suppress(kinds, IGNORE_FOR_S)
-            if action in ("resume", "ignore") and ours and state in _PAUSED:
+            if action in ("resume", "ignore", "false_alarm") and ours and state in _PAUSED:
                 await jobs.resume()
+            elif action == "pause" and ours and state not in _PAUSED and state not in _ENDED and state is not None:
+                await jobs.pause(f"stopped by {by or 'user'} after a vision alert")
             elif action == "cancel" and ours and state not in _ENDED:
                 who = by or "user"
                 await jobs.cancel(f"attention: cancelled by {who}" + (f" ({note})" if note else ""))

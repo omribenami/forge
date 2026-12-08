@@ -1,8 +1,10 @@
-"""Watchdog policy: pause on a confident failure, two strikes on a probable one, ignore suppresses
-an issue kind, never cancel; scheduling, settings, history, timelapse and the finished photo."""
+"""Watchdog policy: a confident failure asks the user (photo, reason, stop / cancel / false alarm) and
+never pauses by itself; a false alarm suppresses an issue kind; every alert and decision goes into
+the dataset; scheduling, settings, history, timelapse and the finished photo."""
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import time
 from types import SimpleNamespace
@@ -46,49 +48,46 @@ async def wait_for(predicate, timeout=5.0):
         await asyncio.sleep(0.02)
 
 
-async def test_confident_failure_pauses_and_asks(tmp_path):
-    r = build(tmp_path, failure(0.95))
+async def test_confident_failure_asks_and_keeps_printing(tmp_path):
+    r = build(tmp_path, failure(0.96))
     check = await r.wd.check_now()
-    assert (check["verdict"], check["action_taken"]) == ("failure", "paused")
-    assert r.jobs.names() == ["pause"] and r.jobs.calls[0][1].startswith("vision: ")
+    assert (check["verdict"], check["action_taken"]) == ("failure", "asked")
+    assert r.jobs.names() == [] and r.jobs.job["state"] == "printing"     # never paused by the camera
     [att] = r.board.list("open")
     assert att["kind"] == "print_failure" and att["job_id"] == "j_test1"
-    assert [o["action"] for o in att["options"]] == ["resume", "cancel", "ignore", "retry_check"]
-    assert att["title"] == "Print paused: spaghetti"
+    assert [(o["action"], o["label"]) for o in att["options"]] == [("pause", "Stop"), ("cancel", "Cancel print"),
+                                                                    ("false_alarm", "False alarm")]
+    assert att["title"] == "Possible print problem: spaghetti" and "still going" in att["message"]
     assert att["snapshot_url"] == check["snapshot_url"] and r.wd.snapshots.read_url(att["snapshot_url"])
+    sample = r.wd.dataset.root / time.strftime("%Y%m%d") / check["id"]
+    assert (sample / "frame.jpg").read_bytes() and (sample / "sample.json").is_file()
+    assert not (sample / "decision.json").exists()
     types = r.rec.types()
     assert types.index("attention.new") < types.index("vision.check")
-    assert r.rec.of("vision.check")[0]["action_taken"] == "paused"
     assert any(n["level"] == "error" for n in r.rec.of("notice"))
     await r.board.drain()
 
 
-async def test_probable_failure_needs_two_in_a_row(tmp_path):
-    r = build(tmp_path, failure(0.6), failure(0.65))
-    first = await r.wd.check_now()
-    assert first["action_taken"] == "none" and r.jobs.names() == []
-    assert 15 < r.wd._next_due - time.monotonic() <= 20          # re-check after interval / 3
-    assert "checking again" in r.rec.of("notice")[-1]["text"]
-    second = await r.wd.check_now()
-    assert second["action_taken"] == "paused" and r.jobs.names() == ["pause"]
-    await r.board.drain()
-
-
-async def test_one_misread_frame_does_not_pause(tmp_path):
+async def test_below_the_threshold_only_notifies(tmp_path):
     # 2026-12-08: a night IR frame with the toolhead over the part read as "plate empty" at 0.8
-    r = build(tmp_path, OK, failure(0.8, "detached"), OK)
-    for _ in range(3):
+    r = build(tmp_path, OK, failure(0.8, "detached"), failure(0.94), OK)
+    for _ in range(4):
         assert (await r.wd.check_now())["action_taken"] == "none"
     assert r.jobs.names() == [] and r.board.list() == []
+    assert any("not asked below 95%" in n["text"] for n in r.rec.of("notice"))
 
 
-async def test_an_ok_check_resets_the_strikes(tmp_path):
-    r = build(tmp_path, failure(0.6), OK, failure(0.6), {"verdict": "unknown", "confidence": 0, "issues": []},
-              failure(0.6))
-    for _ in range(4):
-        await r.wd.check_now()
-    assert r.jobs.names() == []
-    assert (await r.wd.check_now())["action_taken"] == "paused"   # unknown neither clears nor adds a strike
+async def test_stop_pauses_and_labels_the_sample(tmp_path):
+    r = build(tmp_path, failure(0.97))
+    check = await r.wd.check_now()
+    [att] = r.board.list("open")
+    await r.board.answer(att["id"], "pause", by="phone")
+    assert r.jobs.names() == ["pause"] and r.jobs.job["state"] == "paused"
+    sample = r.wd.dataset.root / time.strftime("%Y%m%d") / check["id"]
+    decision = json.loads((sample / "decision.json").read_text())
+    assert (decision["action"], decision["label"], decision["by"]) == ("pause", "failure", "phone")
+    [line] = (r.wd.dataset.root / "labels.jsonl").read_text().splitlines()
+    assert json.loads(line)["label"] == "failure" and json.loads(line)["confidence"] == 0.97
     await r.board.drain()
 
 
@@ -101,51 +100,38 @@ async def test_low_confidence_failure_and_warning_only_notify(tmp_path):
     assert sum("stringing" in t.lower() for t in notices) == 1    # repeated warnings are not re-announced
 
 
-async def test_ignore_resumes_and_suppresses_that_kind_for_ten_minutes(tmp_path):
+async def test_false_alarm_keeps_printing_suppresses_and_labels(tmp_path):
     r = build(tmp_path, failure(0.95), failure(0.95), failure(0.95, "detached"))
-    await r.wd.check_now()
+    first = await r.wd.check_now()
     [att] = r.board.list("open")
-    answered = await r.board.answer(att["id"], "ignore", by="phone")
-    assert answered["status"] == "answered" and answered["answer"]["action"] == "ignore"
-    assert r.jobs.names() == ["pause", "resume"]
-    assert 590 < r.wd.status()["suppressed"]["spaghetti"] - time.time() <= 601   # whole seconds in status
+    answered = await r.board.answer(att["id"], "false_alarm", by="phone")
+    assert answered["status"] == "answered" and answered["answer"]["action"] == "false_alarm"
+    assert r.jobs.names() == [] and r.jobs.job["state"] == "printing"
+    assert 590 < r.wd.status()["suppressed"]["spaghetti"] - time.time() <= 601
+    decision = json.loads((r.wd.dataset.root / time.strftime("%Y%m%d") / first["id"] / "decision.json").read_text())
+    assert decision["label"] == "ok"
     again = await r.wd.check_now()
-    assert again["action_taken"] == "none" and "ignored" in again["summary"]
-    assert r.jobs.names() == ["pause", "resume"]
-    other = await r.wd.check_now()   # a different problem is not covered by the ignore
-    assert other["action_taken"] == "paused" and r.jobs.names() == ["pause", "resume", "pause"]
+    assert again["action_taken"] == "none" and "false alarm" in again["summary"]
+    other = await r.wd.check_now()   # a different problem is not covered
+    assert other["action_taken"] == "asked"
     await r.board.drain()
 
 
 async def test_suppression_expires(tmp_path):
     r = build(tmp_path, failure(0.95))
     r.wd.suppress(["spaghetti"], seconds=-1)
-    assert (await r.wd.check_now())["action_taken"] == "paused"
+    assert (await r.wd.check_now())["action_taken"] == "asked"
     await r.board.drain()
 
 
-async def test_the_watchdog_never_cancels(tmp_path):
+async def test_the_watchdog_never_pauses_or_cancels(tmp_path):
     replies = [failure(1.0), failure(1.0, "detached"), failure(1.0, "blob"), failure(0.99, "bed_empty")]
     r = build(tmp_path, *replies)
     for _ in replies:
         await r.wd.check_now()
         for att in r.board.list("open"):
-            await r.board.answer(att["id"], "resume")
-    assert "cancel" not in r.jobs.names() and r.jobs.names().count("pause") == len(replies)
-    await r.board.drain()
-
-
-async def test_failed_pause_still_asks(tmp_path):
-    r = build(tmp_path, failure(0.95))
-
-    async def refuse(reason=""):
-        raise RuntimeError("printer busy")
-
-    r.jobs.pause = refuse
-    check = await r.wd.check_now()
-    assert check["action_taken"] == "asked"
-    [att] = r.board.list("open")
-    assert "still running" in att["message"] and att["title"].startswith("Print problem")
+            await r.board.answer(att["id"], "false_alarm")
+    assert r.jobs.names() == []
     await r.board.drain()
 
 
@@ -226,22 +212,22 @@ async def test_scheduler_waits_for_the_first_layers_then_checks(tmp_path):
 
 
 async def test_retry_check_asks_again_and_keeps_the_job_paused(tmp_path):
-    r = build(tmp_path, failure(0.95), OK)
-    await r.wd.check_now()
-    [att] = r.board.list("open")
+    r = build(tmp_path, OK, job=printing_job(state="paused"))
+    att = r.board.open(kind="print_failure", title="Print paused", message="m", job_id="j_test1",
+                       options=["resume", "cancel", "retry_check"])
     await r.board.answer(att["id"], "retry_check", by="hud")
     await r.board.drain()
     [follow] = r.board.list("open")
     assert follow["kind"] == "needs_input" and follow["title"] == "Re-check: the print looks OK"
     assert [o["action"] for o in follow["options"]] == ["resume", "cancel", "retry_check"]
-    assert r.jobs.names() == ["pause"] and r.jobs.job["state"] == "paused"
+    assert r.jobs.names() == [] and r.jobs.job["state"] == "paused"
 
     r.ai.replies = [failure(0.9)]
     await r.board.answer(follow["id"], "retry_check")
     await r.board.drain()
     [still] = r.board.list("open")
     assert still["kind"] == "print_failure" and still["title"].startswith("Still looks wrong")
-    assert r.jobs.names() == ["pause"]
+    assert r.jobs.names() == []
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")

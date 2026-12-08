@@ -43,7 +43,7 @@ VIEWER_COMMANDS = {
 }
 VIEWER_ARGS = ("yaw", "pitch", "roll", "preset", "factor", "amount", "part_id", "index", "fraction", "mode", "on",
                "speed", "text", "model_id", "gcode_id")
-ANSWERS = ("resume", "cancel", "ignore", "retry_check", "custom")
+ANSWERS = ("resume", "cancel", "ignore", "retry_check", "pause", "false_alarm", "custom")
 SLICE_SETTINGS = ("layer_height", "infill_percent", "supports", "brim", "nozzle_temp", "bed_temp")
 # Plausible values only: a misheard "two thousand degrees" is refused, not sent.
 LIMITS = {"hotend": (0, 300), "bed": (0, 120), "fan_percent": (0, 100), "speed_percent": (10, 300),
@@ -354,7 +354,7 @@ def op_attention(api: Forge, args: dict, cfg: dict):
 
 
 def op_answer(api: Forge, args: dict, cfg: dict):
-    action = str(need(args, "action", "resume, cancel, ignore, retry_check or custom")).lower()
+    action = str(need(args, "action", "resume, cancel, ignore, retry_check, pause, false_alarm or custom")).lower()
     if action not in ANSWERS:
         raise Fail(f"action must be one of: {', '.join(ANSWERS)}")
     open_ = [a for a in api.get("/attention") or [] if isinstance(a, dict) and a.get("status") == "open"]
