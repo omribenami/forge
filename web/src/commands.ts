@@ -5,6 +5,7 @@ import { store } from './store';
 import type { Link } from './net/link';
 import type { ViewerCommand, ViewerMode, ViewerState } from './types';
 import { ALL_MODES, type Viewer } from './viewer/viewer';
+import { slicedFor } from './hud/specs';
 
 export interface CommandHooks {
   say(text: string): void;
@@ -110,6 +111,14 @@ export class Commander {
       case 'annotate':
         v.setAnnotate(a.on !== false);
         break;
+      case 'supports': {
+        const on = a.on !== false;
+        v.setSupports(on);
+        // Supports come from the slicer: showing them on a model means looking at its sliced toolpath.
+        const sliced = slicedFor(store.model.value);
+        if (on && !v.toolpath && sliced) await v.loadGcode(sliced.id, { mode: 'toolpath' });
+        break;
+      }
       case 'reset':
         v.reset();
         break;

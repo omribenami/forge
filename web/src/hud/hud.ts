@@ -115,6 +115,8 @@ export function buildViewbar(shell: Shell, viewer: Viewer, cmd: Commander, extra
     h('button', { class: 'tog', type: 'button', title, onclick: fn }, h('i', null, icon), h('span', { class: 'lbl' }, label));
   const autoBtn = toggle('⟳', 'AUTO', 'Auto-rotate (Space)', () => cmd.act('auto_rotate', { on: !viewer.rig.autoRotate }));
   const labelBtn = toggle('◫', 'LABELS', 'Callouts + dimensions', () => cmd.act('annotate', { on: !viewer.annotate }));
+  const supportBtn = toggle('⫶', 'SUPPORTS', 'Show or hide support structures (green)', () => cmd.act('supports', { on: !viewer.supports }));
+  supportBtn.classList.add('supports');
   const scanBtn = toggle('▤', 'SCAN', 'Replay the scan-in', () => cmd.act('scan'));
   const resetBtn = toggle('⌖', 'RESET', 'Reset view (R)', () => cmd.act('reset'));
   const allBtn = toggle('◎', 'ALL', 'Show all parts (Esc)', () => cmd.act('show_all'));
@@ -128,7 +130,7 @@ export function buildViewbar(shell: Shell, viewer: Viewer, cmd: Commander, extra
     h('div', { class: 'vb-row' },
       h('label', { class: 'sl explode' }, h('span', null, 'EXPLODE'), explode, explodeVal),
       layerWrap,
-      h('div', { class: 'togs' }, autoBtn, labelBtn, scanBtn, allBtn, resetBtn, handsBtn)),
+      h('div', { class: 'togs' }, autoBtn, labelBtn, supportBtn, scanBtn, allBtn, resetBtn, handsBtn)),
   );
   store.view.on((v) => {
     for (const b of modeBtns) b.classList.toggle('on', b.dataset.mode === v.mode);
@@ -149,6 +151,8 @@ export function buildViewbar(shell: Shell, viewer: Viewer, cmd: Commander, extra
     }
     autoBtn.classList.toggle('on', v.autoRotate);
     labelBtn.classList.toggle('on', v.annotate);
+    supportBtn.classList.toggle('on', v.supports);
+    supportBtn.style.display = v.hasToolpath ? '' : 'none';
     allBtn.classList.toggle('on', !!v.focus);
   });
 }
@@ -235,6 +239,7 @@ export class Feed {
       layer: a.index !== undefined ? `#${a.index}` : `${Math.round((Number(a.fraction) || 0) * 100)}%`,
       auto_rotate: a.on === false ? 'OFF' : 'ON',
       annotate: a.on === false ? 'OFF' : 'ON',
+      supports: a.on === false ? 'HIDDEN' : 'SHOWN',
       load_model: String(a.model_id || ''),
       load_gcode: String(a.gcode_id || ''),
     };

@@ -161,6 +161,7 @@ export interface ViewerState {
   isolated: boolean;
   layer: number | null;
   auto_rotate: boolean;
+  supports?: boolean;
   camera?: { yaw?: number; pitch?: number; distance?: number } | null;
   displays?: DisplayInfo[];
 }

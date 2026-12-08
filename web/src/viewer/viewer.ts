@@ -44,6 +44,7 @@ export class Viewer {
   mode: ViewerMode = 'hologram';
   explode = 0;
   annotate = false;
+  supports = true;
   focusId: string | null = null;
   isolated = false;
   selectedId: string | null = null;
@@ -592,6 +593,13 @@ export class Viewer {
     this.emit();
   }
 
+  /** Support structures of the sliced toolpath: drawn green, or hidden. */
+  setSupports(on: boolean): void {
+    this.supports = !!on;
+    shared.uSupports.value = this.supports ? 1 : 0;
+    this.emit();
+  }
+
   setAnnotate(on: boolean): void {
     this.annotate = !!on;
     this.model?.setDims(this.annotate, this.model.info.analysis?.bbox_mm);
@@ -656,6 +664,7 @@ export class Viewer {
     if (s.focus_part && this.findPart(s.focus_part)) this.focusPart(s.focus_part, !!s.isolated);
     if (s.layer !== null && s.layer !== undefined && this.toolpath && this.mode === 'toolpath') this.toolpath.setLayer(s.layer);
     if (typeof s.auto_rotate === 'boolean' && !(env.projector && !s.auto_rotate)) this.setAutoRotate(s.auto_rotate);
+    if (typeof s.supports === 'boolean' && s.supports !== this.supports) this.setSupports(s.supports);
     const cam = s.camera;
     if (cam && Number.isFinite(cam.yaw) && Number.isFinite(cam.pitch)) this.rig.setAngles(cam.yaw!, cam.pitch!);
     if (cam && Number(cam.distance) > 0.05 && Number(cam.distance) < 20) this.rig.tDist = this.rig.fitDist * Number(cam.distance);
@@ -697,6 +706,7 @@ export class Viewer {
       section: this.section,
       autoRotate: this.rig.autoRotate,
       annotate: this.annotate,
+      supports: this.supports,
       hasModel: !!this.model,
       hasToolpath: !!tp,
       loading: this.loading,

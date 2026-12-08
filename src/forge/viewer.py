@@ -29,7 +29,7 @@ DEFAULT_CAMERA = {"yaw": 45.0, "pitch": 35.264, "distance": 1.0}
 MIN_DISTANCE, MAX_DISTANCE = 0.1, 10.0
 COMMANDS = frozenset({"load_model", "load_gcode", "live", "rotate", "set_view", "zoom", "explode", "focus_part",
                       "isolate_part", "show_all", "highlight_part", "layer", "mode", "auto_rotate", "annotate",
-                      "reset", "scan", "say"})
+                      "supports", "reset", "scan", "say"})
 
 
 class ViewerCommandError(ValueError):
@@ -42,7 +42,8 @@ class ViewerCommandError(ValueError):
 def _initial_state() -> dict[str, Any]:
     return {"model_id": None, "gcode_id": None, "mode": "hologram", "explode": 0.0, "focus_part": None,
             "isolated": False, "layer": None, "auto_rotate": False, "auto_rotate_speed": 10.0,
-            "camera": dict(DEFAULT_CAMERA), "highlight_part": None, "annotate": False}
+            "camera": dict(DEFAULT_CAMERA), "highlight_part": None, "annotate": False,
+            "supports": True}
 
 
 def _number(args: dict, key: str, default: float | None = None) -> float:
@@ -177,6 +178,8 @@ class ViewerHub:
             if args.get("speed") is not None:
                 out["speed"] = _number(args, "speed")
             return out
+        if cmd == "supports":
+            return {"on": _flag(args, "on")}
         if cmd == "annotate":
             return {"on": _flag(args, "on")}
         if cmd == "say":
@@ -269,6 +272,8 @@ class ViewerHub:
                 s["auto_rotate_speed"] = args["speed"]
         elif cmd == "annotate":
             s["annotate"] = args["on"]
+        elif cmd == "supports":
+            s["supports"] = args["on"]
         elif cmd == "reset":
             s.update(camera=dict(DEFAULT_CAMERA), explode=0.0, focus_part=None, isolated=False,
                      highlight_part=None, layer=None, auto_rotate=False)

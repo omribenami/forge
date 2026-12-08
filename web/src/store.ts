@@ -31,6 +31,7 @@ export interface ViewSnapshot {
   section: number | null;
   autoRotate: boolean;
   annotate: boolean;
+  supports: boolean;
   hasModel: boolean;
   hasToolpath: boolean;
   loading: string | null;
@@ -56,7 +57,7 @@ export const store = {
   lastSlice: new Signal<GcodeFile | null>(null),
   view: new Signal<ViewSnapshot>({
     mode: 'hologram', explode: 0, focus: null, isolated: false, selected: null, layer: null, layerCount: 0, section: null,
-    autoRotate: false, annotate: false, hasModel: false, hasToolpath: false, loading: null,
+    autoRotate: false, annotate: false, supports: true, hasModel: false, hasToolpath: false, loading: null,
   }),
   share: new Signal<ShareMode>('follow'),
   temps: {

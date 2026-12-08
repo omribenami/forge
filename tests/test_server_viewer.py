@@ -112,3 +112,15 @@ async def test_displays_and_targets(hub):
     hub.unregister_display(tablet["id"])
     assert [d["id"] for d in hub.displays()] == [phone["id"]]
     assert [d["kind"] for d in sent(hub, "viewer.state")[-1]["displays"]] == ["phone"]
+
+
+async def test_supports_toggle_is_shared_state(hub):
+    viewer = hub
+    assert viewer.state["supports"] is True
+    await viewer.command({"cmd": "supports", "args": {"on": False}})
+    assert viewer.state["supports"] is False
+    assert sent(viewer, "viewer.command")[-1]["args"] == {"on": False}
+    await viewer.command({"cmd": "supports", "args": {"on": "on"}})
+    assert viewer.state["supports"] is True
+    with pytest.raises(ViewerCommandError):
+        await viewer.command({"cmd": "supports", "args": {"on": "maybe"}})

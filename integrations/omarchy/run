@@ -38,7 +38,7 @@ DISPLAYS = ("pc", "tablet", "projector", "phone")
 ALL_DISPLAYS = ("pc", "tablet", "phone")   # "all" never wakes the projector: name it to use it
 VIEWER_COMMANDS = {
     "load_model", "load_gcode", "live", "rotate", "set_view", "zoom", "explode", "focus_part",
-    "isolate_part", "show_all", "highlight_part", "layer", "mode", "auto_rotate", "annotate", "reset",
+    "isolate_part", "show_all", "highlight_part", "layer", "mode", "auto_rotate", "annotate", "supports", "reset",
     "scan", "say",
 }
 VIEWER_ARGS = ("yaw", "pitch", "roll", "preset", "factor", "amount", "part_id", "index", "fraction", "mode", "on",

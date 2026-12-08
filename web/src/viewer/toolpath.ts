@@ -17,8 +17,10 @@ attribute float aType;
 uniform vec3 uPal[10];
 varying vec3 vCol;
 varying float vY;
+varying float vSupport;
 void main() {
   vCol = uPal[int(clamp(aType, 0.0, 9.0) + 0.5)];
+  vSupport = abs(aType - 6.0) < 0.5 ? 1.0 : 0.0;
   vec4 w = modelMatrix * vec4(position, 1.0);
   vY = w.y;
   gl_Position = projectionMatrix * viewMatrix * w;
@@ -26,15 +28,17 @@ void main() {
 `;
 
 const FRAG = /* glsl */ `
-uniform float uMode, uTime, uClipY, uScanEdge, uGain;
+uniform float uMode, uTime, uClipY, uScanEdge, uGain, uSupports;
 uniform vec3 uGhost;
 varying vec3 vCol;
 varying float vY;
+varying float vSupport;
 void main() {
   if (vY > uClipY) discard;
+  if (vSupport > 0.5 && uSupports < 0.5) discard;   // supports hidden
   vec3 c;
-  if (uMode < 0.5) c = vCol * 0.68;
-  else if (uMode < 1.5) c = uGhost * 0.035 * uGain;
+  if (uMode < 0.5) c = vSupport > 0.5 ? vCol * 0.95 : vCol * 0.68;   // supports stand out in green
+  else if (uMode < 1.5) c = (vSupport > 0.5 ? vCol * 0.09 : uGhost * 0.035) * uGain;  // still green when not yet printed
   else c = mix(vCol, vec3(1.0), 0.3) * (0.8 + 0.25 * sin(uTime * 8.0)) * uGain;
   float edge = smoothstep(uClipY - 0.05, uClipY, vY) * uScanEdge;
   c += vec3(0.75, 0.96, 1.0) * edge * 2.0;
@@ -50,7 +54,7 @@ function makeMat(mode: number): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uPal: { value: pal }, uMode: { value: mode }, uTime: shared.uTime, uClipY: shared.uClipY,
-      uScanEdge: shared.uScanEdge, uGain: shared.uGain, uGhost: { value: new THREE.Color('#46d9ff') },
+      uScanEdge: shared.uScanEdge, uGain: shared.uGain, uSupports: shared.uSupports, uGhost: { value: new THREE.Color('#46d9ff') },
     },
     vertexShader: VERT,
     fragmentShader: FRAG,

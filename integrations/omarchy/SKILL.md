@@ -34,7 +34,7 @@ Displays ("show me the model on the tablet", "put it on the wall")
    "show me the <part>": focus_part {part_id}; "only that part": isolate_part; "show everything": show_all
    "show layer 40" / "halfway up": layer {index: 40} / {fraction: 0.5} (with G-code loaded)
    looks: mode {mode: hologram|solid|xray|wireframe|toolpath|live} (live follows the print)
-   "spin it": auto_rotate {on: true}; "label the parts": annotate {on: true}; a caption: say {text}; start over: reset
+   "spin it": auto_rotate {on: true}; "label the parts": annotate {on: true}; "hide the supports" / "show the supports": supports {on: false|true} (supports are drawn green in the sliced view; showing them on a model opens its sliced toolpath); a caption: say {text}; start over: reset
 13. When done: hide target tablet (back to its page). hide projector leaves it on; turn_off true only when the user asks to switch the projector off.
 
 Intricate designs

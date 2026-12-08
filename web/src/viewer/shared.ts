@@ -16,6 +16,8 @@ export const shared = {
   uMaxY: { value: 1 },
   /** global hologram gain (boosted when bloom is off) */
   uGain: { value: 1 },
+  /** 1 = support structures drawn (green), 0 = hidden */
+  uSupports: { value: 1 },
 };
 
 /** Same reveal/section heights as clipping planes for the built-in (solid) materials. */

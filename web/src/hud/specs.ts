@@ -34,7 +34,7 @@ function clock(sec: number | null): [string, string] {
 }
 
 /** The sliced file that belongs to the shown model, if any. */
-function slicedFor(model: Model | null): GcodeFile | null {
+export function slicedFor(model: Model | null): GcodeFile | null {
   const g = store.gcode.value;
   if (g && (!model || g.model_id === model.id)) return g;
   const last = store.lastSlice.value;
