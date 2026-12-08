@@ -8,7 +8,7 @@ import { clamp, damp } from '../util';
 
 export const FEATURE_COLORS: [number, string, string][] = [
   [1, '#46d9ff', 'Outer wall'], [2, '#2f7dff', 'Inner wall'], [3, '#ff9d3c', 'Infill'], [4, '#c06bff', 'Solid infill'],
-  [5, '#ff5d8f', 'Top solid'], [6, '#7dff9a', 'Support'], [7, '#9fb4c8', 'Skirt / brim'], [8, '#3dffd8', 'Bridge'],
+  [5, '#ff5d8f', 'Top solid'], [6, '#2bff6e', 'Support'], [7, '#9fb4c8', 'Skirt / brim'], [8, '#3dffd8', 'Bridge'],
   [9, '#e8f4ff', 'Other'],
 ];
 
@@ -37,8 +37,8 @@ void main() {
   if (vY > uClipY) discard;
   if (vSupport > 0.5 && uSupports < 0.5) discard;   // supports hidden
   vec3 c;
-  if (uMode < 0.5) c = vSupport > 0.5 ? vCol * 0.95 : vCol * 0.68;   // supports stand out in green
-  else if (uMode < 1.5) c = (vSupport > 0.5 ? vCol * 0.09 : uGhost * 0.035) * uGain;  // still green when not yet printed
+  if (uMode < 0.5) c = vSupport > 0.5 ? vCol * (1.15 + 0.2 * sin(uTime * 3.0)) : vCol * 0.68;   // supports: bright pulsing green
+  else if (uMode < 1.5) c = (vSupport > 0.5 ? vCol * 0.16 : uGhost * 0.035) * uGain;  // still green when not yet printed
   else c = mix(vCol, vec3(1.0), 0.3) * (0.8 + 0.25 * sin(uTime * 8.0)) * uGain;
   float edge = smoothstep(uClipY - 0.05, uClipY, vY) * uScanEdge;
   c += vec3(0.75, 0.96, 1.0) * edge * 2.0;
@@ -91,6 +91,8 @@ export class ToolpathView {
     const pos = new Float32Array(n * 6);
     const typ = new Uint8Array(n * 2);
     let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    // bounds of the print itself, without the start G-code's purge line at the bed edge (type 9)
+    let pX0 = Infinity, pY0 = Infinity, pZ0 = Infinity, pX1 = -Infinity, pY1 = -Infinity, pZ1 = -Infinity;
     const derived: GcodeLayer[] = [];
     let lastZ = NaN;
     for (let i = 0; i < n; i++) {
@@ -102,6 +104,11 @@ export class ToolpathView {
       if (x0 < minX) minX = x0; if (x1 < minX) minX = x1; if (x0 > maxX) maxX = x0; if (x1 > maxX) maxX = x1;
       if (y0 < minY) minY = y0; if (y1 < minY) minY = y1; if (y0 > maxY) maxY = y0; if (y1 > maxY) maxY = y1;
       if (z0 < minZ) minZ = z0; if (z1 > maxZ) maxZ = z1;
+      if (t !== 9) {
+        pX0 = Math.min(pX0, x0, x1); pX1 = Math.max(pX1, x0, x1);
+        pY0 = Math.min(pY0, y0, y1); pY1 = Math.max(pY1, y0, y1);
+        pZ0 = Math.min(pZ0, z0, z1); pZ1 = Math.max(pZ1, z0, z1);
+      }
       if (!layers.length && Math.abs(z0 - lastZ) > 1e-4) {
         if (derived.length) derived[derived.length - 1].seg_count = i - derived[derived.length - 1].seg_start;
         derived.push({ z: z0, line_start: 0, line_end: 0, seg_start: i, seg_count: 0 });
@@ -110,7 +117,8 @@ export class ToolpathView {
     }
     if (derived.length) derived[derived.length - 1].seg_count = n - derived[derived.length - 1].seg_start;
     this.layers = layers.length ? layers : derived;
-    if (n) this.bounds.set(new THREE.Vector3(minX, minY, Math.min(minZ, 0)), new THREE.Vector3(maxX, maxY, maxZ));
+    if (pX1 >= pX0) this.bounds.set(new THREE.Vector3(pX0, pY0, Math.min(pZ0, 0)), new THREE.Vector3(pX1, pY1, pZ1));
+    else if (n) this.bounds.set(new THREE.Vector3(minX, minY, Math.min(minZ, 0)), new THREE.Vector3(maxX, maxY, maxZ));
     else this.bounds.set(new THREE.Vector3(0, 0, 0), new THREE.Vector3(1, 1, 1));
     this.bounds.getSize(this.size);
     this.bounds.getCenter(this.center);
