@@ -793,3 +793,76 @@ body.dragging-file .drop-hint { display: flex; }
 @media (prefers-reduced-motion: reduce) {
   .fx .sweep, .ring .spin, .callout-svg .ring { animation: none; }
 }
+
+/* ---------------------------------------------------------------- spec dock (print time · material · size) */
+.specs {
+  position: absolute; z-index: 7; display: none; flex-direction: column; gap: 10px; pointer-events: none;
+  --amt: rgba(var(--c-rgb), 0.9);
+}
+.specs.on { display: flex; }
+.specs.row { flex-direction: row; transform: translateX(-50%); gap: 12px; }
+.spec {
+  position: relative; display: flex; align-items: center; gap: 12px; min-width: 214px; padding: 9px 16px 9px 10px;
+  background: linear-gradient(100deg, rgba(var(--c-rgb), 0.12), rgba(var(--c-rgb), 0.02) 70%);
+  border: 1px solid var(--line); border-left: 2px solid var(--c);
+  clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 12px 100%, 0 calc(100% - 12px));
+  backdrop-filter: blur(3px); overflow: hidden;
+}
+.spec::after { /* a slow scan sweeping across each tile */
+  content: ''; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(var(--c-rgb), 0.16), transparent);
+  transform: translateX(-120%); animation: spec-sweep 5.5s linear infinite;
+}
+.spec.mat::after { animation-delay: 1.8s; }
+.spec.size::after { animation-delay: 3.6s; }
+@keyframes spec-sweep { 0%, 70% { transform: translateX(-120%); } 100% { transform: translateX(120%); } }
+.spec .gauge { width: 54px; height: 54px; flex: none; }
+.spec .gauge svg { width: 100%; height: 100%; overflow: visible; }
+.ring { transform: rotate(-90deg); }
+.ring .track { fill: none; stroke: rgba(var(--c-rgb), 0.14); stroke-width: 4; }
+.ring .arc { fill: none; stroke: var(--c); stroke-width: 4; stroke-linecap: round; filter: drop-shadow(0 0 4px rgba(var(--c-rgb), 0.9));
+  transition: stroke-dashoffset 1.4s cubic-bezier(.2,.8,.2,1); }
+.ring .ticks line { stroke: rgba(var(--c-rgb), 0.45); stroke-width: 1; }
+.ring.mat .arc { stroke: var(--amber); filter: drop-shadow(0 0 4px rgba(var(--amber-rgb), 0.9)); }
+.footprint .bed { fill: rgba(var(--c-rgb), 0.05); stroke: rgba(var(--c-rgb), 0.5); stroke-width: 1; stroke-dasharray: 3 2; }
+.footprint .axis { stroke: rgba(var(--c-rgb), 0.18); stroke-width: 0.6; }
+.footprint .part { fill: rgba(var(--green-rgb), 0.35); stroke: var(--green); stroke-width: 1.2; filter: drop-shadow(0 0 4px rgba(var(--green-rgb), 0.9));
+  transition: all 1s cubic-bezier(.2,.8,.2,1); }
+.spec.bad { border-left-color: var(--red); }
+.spec.bad .footprint .part { fill: rgba(var(--red-rgb), 0.35); stroke: var(--red); filter: drop-shadow(0 0 5px rgba(var(--red-rgb), 1)); animation: spec-blink 1s steps(2) infinite; }
+@keyframes spec-blink { 50% { opacity: 0.35; } }
+.spec .txt { display: flex; flex-direction: column; min-width: 0; line-height: 1.05; }
+.spec .lab { font-family: var(--f-mono); font-size: 10px; letter-spacing: 0.22em; color: var(--ink-faint); }
+.spec .val { display: flex; align-items: baseline; gap: 5px; margin: 3px 0 2px; }
+.spec .val b { font-family: var(--f-disp); font-weight: 700; font-size: 25px; letter-spacing: 0.04em; color: var(--ink);
+  text-shadow: 0 0 12px rgba(var(--c-rgb), 0.75); white-space: nowrap; }
+.spec.size .val b { font-size: 19px; }
+.spec .val small { font-family: var(--f-mono); font-size: 11px; color: var(--c); letter-spacing: 0.12em; }
+.spec.mat .val small { color: var(--amber); }
+.spec em { font-style: normal; font-family: var(--f-mono); font-size: 10px; letter-spacing: 0.14em; color: var(--ink-dim); white-space: nowrap; }
+.spec.bad em { color: var(--red); }
+.specs.reveal .spec { animation: spec-in 0.7s cubic-bezier(.2,.8,.2,1) both; }
+.specs.reveal .spec.mat { animation-delay: 0.12s; }
+.specs.reveal .spec.size { animation-delay: 0.24s; }
+@keyframes spec-in { from { opacity: 0; transform: translateX(-18px); clip-path: polygon(0 0, 0 0, 0 100%, 0 100%); } }
+.specs.row.reveal .spec { animation-name: spec-in-row; }
+@keyframes spec-in-row { from { opacity: 0; transform: translateY(-12px); } }
+/* phone: compact tiles */
+.layout-phone .specs .spec { min-width: 0; padding: 6px 9px 6px 6px; gap: 7px; }
+.layout-phone .specs .spec .gauge { width: 34px; height: 34px; }
+.layout-phone .specs .spec .val b { font-size: 15px; }
+.layout-phone .specs .spec.size .val b { font-size: 12px; }
+.layout-phone .specs .spec em, .layout-phone .specs .spec .val small { display: none; }
+.layout-phone .specs .lab { font-size: 8px; letter-spacing: 0.12em; }
+.layout-phone .specs.row { gap: 6px; }
+/* projector / kiosk: big and glowing, readable across a room */
+.projector .specs .spec, .kiosk .specs .spec { min-width: clamp(190px, 17vw, 320px); background: rgba(var(--c-rgb), 0.06); }
+.projector .specs .spec .val b, .kiosk .specs .spec .val b { font-size: clamp(22px, 2.4vw, 42px); }
+.projector .specs .spec .gauge, .kiosk .specs .spec .gauge { width: clamp(46px, 4.4vw, 78px); height: clamp(46px, 4.4vw, 78px); }
+.projector .spec { backdrop-filter: none; }
+.layout-phone .specs.row { left: 6px !important; right: 6px; transform: none; }
+.layout-phone .specs.row .spec { flex: 1 1 0; min-width: 0; clip-path: polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 8px 100%, 0 calc(100% - 8px)); }
+.layout-phone .specs .spec .gauge { width: 26px; height: 26px; }
+.layout-phone .specs .spec .txt { overflow: hidden; }
+.layout-phone .specs .spec .val b { font-size: 14px; }
+.layout-phone .specs .spec.size .val b { font-size: 11px; letter-spacing: 0; }

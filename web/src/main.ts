@@ -18,6 +18,7 @@ import { Shell } from './hud/shell';
 import { Viewer } from './viewer/viewer';
 import { Commander } from './commands';
 import { Input } from './viewer/input';
+import { buildSpecs } from './hud/specs';
 import { buildKioskStatus, buildReadout, buildTopbar, buildViewbar, Caption, Feed, Toasts } from './hud/hud';
 import { AttentionOverlay, unlockAudio } from './hud/attention';
 import { runBoot } from './hud/boot';
@@ -58,8 +59,15 @@ function syncViewer(state: ViewerState): void {
 }
 const input = new Input(viewer, shell.stage, commander);
 const readout = buildReadout(shell, viewer);
+const specs = buildSpecs();
+shell.app.append(specs);
 const placeFloating = () => {
   const f = viewer.freeRect;
+  // The spec dock: a column beside the hologram on wide screens, a row above it on phone/kiosk/projector.
+  const row = env.kiosk || env.projector || shell.layout === 'phone';
+  specs.classList.toggle('row', row);
+  specs.style.left = row ? `${Math.round(f.x + f.w / 2)}px` : `${Math.round(f.x + 14)}px`;
+  specs.style.top = `${Math.round(f.y + (row ? 4 : 56))}px`;
   shell.caption.style.left = `${Math.round(f.x + f.w / 2)}px`;
   shell.caption.style.bottom = env.projector ? '13vh' : `${Math.round(innerHeight - (f.y + f.h) + 14)}px`;
   shell.feed.style.left = `${Math.round(f.x + f.w / 2)}px`;
