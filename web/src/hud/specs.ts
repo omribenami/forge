@@ -12,6 +12,7 @@ const R = 26, C = 2 * Math.PI * R; // ring gauge geometry
 interface Specs {
   seconds: number | null; timeLabel: string; timeFrac: number;
   grams: number | null; meters: number | null; materialLabel: string;
+  material: string; temps: string;
   size: { x: number; y: number; z: number } | null; fits: boolean | null;
   bed: { x: number; y: number; z: number };
   layers: number | null;
@@ -62,7 +63,12 @@ function compute(model: Model | null, job: JobState | null, printer: PrinterStat
   let size: Specs['size'] = a?.bbox_mm ?? null;
   if (!size && g?.bbox) size = { x: g.bbox.max[0] - g.bbox.min[0], y: g.bbox.max[1] - g.bbox.min[1], z: g.bbox.max[2] - g.bbox.min[2] };
   const fits = a?.fits_bed ?? (size ? size.x <= bed.x && size.y <= bed.y && size.z <= bed.z : null);
+  const st = (g?.settings ?? {}) as Record<string, unknown>;
+  const material = String(st.filament_type || 'PLA').toUpperCase().slice(0, 8);   // PLA unless the slice says otherwise
+  const nozzle = Number(st.nozzle_temp), bedT = Number(st.bed_temp);
+  const temps = Number.isFinite(nozzle) && nozzle > 0 ? `${Math.round(nozzle)}°/${Math.round(bedT || 0)}°` : '';
   return {
+    material, temps,
     seconds, timeLabel, timeFrac, grams, meters, materialLabel: g ? 'MATERIAL' : 'MATERIAL · EST',
     size, fits, bed, layers: g?.layer_count ?? null,
   };
@@ -73,6 +79,7 @@ export function buildSpecs(): HTMLElement {
   const time = ring('time'), mat = ring('mat');
   const tVal = h('b'), tUnit = h('small'), tLab = h('span', { class: 'lab' }), tSub = h('em');
   const mVal = h('b'), mUnit = h('small', null, 'g'), mLab = h('span', { class: 'lab' }), mSub = h('em');
+  const mChip = h('i', { class: 'chip' }, 'PLA');
   const zVal = h('b'), zLab = h('span', { class: 'lab' }, 'SIZE'), zSub = h('em');
   const bedRect = s('rect', { class: 'bed', x: 2, y: 2, width: 60, height: 60, rx: 3 });
   const part = s('rect', { class: 'part', x: 32, y: 32, width: 0, height: 0, rx: 1.5 });
@@ -84,6 +91,7 @@ export function buildSpecs(): HTMLElement {
       h('div', { class: 'txt' }, lab, h('div', { class: 'val' }, val, unit), sub));
   const timeTile = tile(time.svg, tLab, tVal, tUnit, tSub, 'time');
   const matTile = tile(mat.svg, mLab, mVal, mUnit, mSub, 'mat');
+  matTile.querySelector('.val')!.append(mChip);
   const sizeTile = tile(bedSvg, zLab, zVal, h('small', null, 'mm'), zSub, 'size');
   const dock = h('div', { class: 'specs' }, timeTile, matTile, sizeTile);
 
@@ -97,9 +105,11 @@ export function buildSpecs(): HTMLElement {
     tSub.textContent = sp.layers ? `${sp.layers} LAYERS` : 'NOT SLICED YET';
     time.arc.setAttribute('stroke-dashoffset', String(C * (1 - sp.timeFrac)));
     mLab.textContent = sp.materialLabel;
+    mChip.textContent = sp.material;
+    mChip.dataset.m = sp.material;
     mVal.textContent = sp.grams !== null ? fmtNum(sp.grams, sp.grams < 100 ? 1 : 0) : '--';
-    mSub.textContent = sp.meters !== null
-      ? `${fmtNum(sp.meters, 1)} m · ${Math.max(1, Math.round(((sp.grams ?? 0) / SPOOL_G) * 100))}% SPOOL` : '';
+    mSub.textContent = [sp.meters !== null ? `${fmtNum(sp.meters, 1)} m` : '',
+      sp.grams !== null ? `${Math.max(1, Math.round((sp.grams / SPOOL_G) * 100))}% SPOOL` : '', sp.temps].filter(Boolean).join(' · ');
     mat.arc.setAttribute('stroke-dashoffset', String(C * (1 - Math.min(1, (sp.grams ?? 0) / SPOOL_G))));
     if (sp.size) {
       zVal.textContent = `${fmtNum(sp.size.x, 0)}×${fmtNum(sp.size.y, 0)}×${fmtNum(sp.size.z, 0)}`;

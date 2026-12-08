@@ -574,6 +574,32 @@ def op_profiles(api: Forge, args: dict, cfg: dict):
                          for p in api.get("/profiles") or [] if isinstance(p, dict)]}
 
 
+_JOINTED = re.compile(r"articulat|print[- ]?in[- ]?place|flexi|\bflex\b|\bchain\b|hinged?|no assembly|\bpip\b|מפרקי|מתקפל", re.I)
+
+
+def slice_advice(api: Forge, mid: str, g: dict) -> list[str]:
+    """Expert checks of a finished slice against the model (3d-printing skill, "Printing judgment")."""
+    try:
+        m = api.get(f"/models/{q(mid)}") or {}
+    except Fail:
+        return []
+    text = " ".join(str(m.get(k) or "") for k in ("title", "description", "original_name"))
+    st = g.get("settings") or {}
+    advice = []
+    if _JOINTED.search(text):
+        if st.get("supports"):
+            advice.append("this is an articulated / print-in-place model: supports will fill the joints and weld it "
+                          "solid; slice again with supports false unless the user insisted")
+        if st.get("brim"):
+            advice.append("articulated model with a brim: the brim can weld the bottom links; slice again with brim false")
+    if re.search(r"no supports? (required|needed)", text, re.I) and st.get("supports"):
+        advice.append("the designer says no supports are needed: slice again with supports false")
+    a = m.get("analysis") or {}
+    if a.get("fits_bed") is False:
+        advice.append("the model does not fit the bed: scale it down, rotate it, or cut it before printing")
+    return advice
+
+
 def op_slice(api: Forge, args: dict, cfg: dict):
     mid = need(args, "model_id")
     body: dict = {}
@@ -591,12 +617,14 @@ def op_slice(api: Forge, args: dict, cfg: dict):
     try:
         g = api.post(f"/models/{q(mid)}/slice", body, query={"wait": 1}, timeout=SLICE_WAIT_S)
         if isinstance(g, dict) and g.get("id") and g.get("id") not in before:
-            return {"sliced": gcode_brief(g), "next": "to print it: operation print with this gcode_id"}
+            return clean({"sliced": gcode_brief(g), "check_first": slice_advice(api, mid, g) or None,
+                          "next": "to print it: operation print with this gcode_id"})
     except TimeoutError:
         pass
     for g in api.get("/gcode") or []:
         if isinstance(g, dict) and g.get("id") not in before and g.get("model_id") in (mid, None):
-            return {"sliced": gcode_brief(g), "next": "to print it: operation print with this gcode_id"}
+            return clean({"sliced": gcode_brief(g), "check_first": slice_advice(api, mid, g) or None,
+                          "next": "to print it: operation print with this gcode_id"})
     return {"slicing": True, "model_id": mid,
             "note": "still slicing on the server; ask operation gcodes in a minute for the new G-code"}
 
