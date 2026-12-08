@@ -162,6 +162,7 @@ class MarlinBackend(PrinterBackend):
 
     ok_timeout = 10.0           # no ok and no busy for this long: provoke one with a plain M105
     silent_timeout = 300.0      # the same for commands that may block for minutes (nothing heard at all)
+    heat_silent_timeout = 30.0  # heat waits report temperatures every second: this much silence is a fault
     max_timeouts = 5            # provocations in a row without an ok: the printer is gone
     handshake_timeout = 8.0     # per port/baud attempt
     poll_interval = 2.0         # M105 polling when the firmware cannot auto-report temperatures
@@ -750,8 +751,9 @@ class MarlinBackend(PrinterBackend):
                 continue
             now = time.monotonic()
             if cmd.code in LONG_RUNNING:
-                if now - max(self._last_rx, self._last_provoke) > self.silent_timeout:
-                    self._provoke(now, f"nothing heard from the printer for {self.silent_timeout:g}s")
+                limit = self.heat_silent_timeout if cmd.code in HEAT_WAIT else self.silent_timeout
+                if now - max(self._last_rx, self._last_provoke) > limit:
+                    self._provoke(now, f"nothing heard from the printer for {limit:g}s")
             elif now - self._last_progress > self.ok_timeout:
                 self._provoke(now, f"no ok from the printer for {self.ok_timeout:g}s")
 

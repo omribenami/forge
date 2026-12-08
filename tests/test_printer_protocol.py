@@ -325,6 +325,24 @@ async def test_lost_ok_is_recovered_with_m105():
         await backend.disconnect()
 
 
+async def test_silent_heat_wait_is_a_lost_printer():
+    quiet = {"on": False}
+
+    def special(cmd: str, n: int | None) -> list[str] | None:
+        quiet["on"] = quiet["on"] or cmd == "M109 S215"    # the heat wait starts and the link goes quiet
+        return [] if quiet["on"] else None
+
+    backend, port = await connected(Firmware(special), heat_silent_timeout=0.3, max_timeouts=1)
+    try:
+        started = time.monotonic()
+        with pytest.raises(PrinterError):
+            await asyncio.wait_for(backend.send("M109 S215"), 5)
+        assert time.monotonic() - started < 3
+        assert backend.status.state == "error" and backend.comms_lost
+    finally:
+        await backend.disconnect()
+
+
 async def test_busy_keepalive_holds_off_the_timeout():
     fw_port: list[ScriptedSerial] = []
 
