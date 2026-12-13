@@ -6,6 +6,10 @@ Policy for a "failure" verdict (the camera judge misreads often enough that it n
 - confidence >= pause_threshold (the alert threshold, 95% by default): open a print_failure attention
   request with the photo and the reason, and let the user decide: stop (pause), cancel, or false alarm.
   The print keeps going meanwhile;
+- a problem the camera can see on the plate (spaghetti, pieces broken off, a blob, a layer shift; not an
+  absence such as an "empty" plate, which dark night frames fake) is asked about below that threshold too:
+  at once from SEEN_ASK_CONFIDENCE, else once two checks in a row report it (from SEEN_SUSPECT_CONFIDENCE).
+  The first such sighting brings the next look forward to RECHECK_S;
 - lower confidence: only a `notice` event;
 - an issue kind the user called a false alarm (or ignored) is not raised again for 10 minutes.
 "warning" verdicts become `notice` events. The watchdog never pauses or cancels a job by itself.
@@ -46,6 +50,10 @@ NOTICE_REPEAT_S = 900.0
 SNAPSHOT_KEEP_DAYS = 30
 HISTORY_KEEP = 300
 HISTORY_MAX_BYTES = 5 * 1024 * 1024
+SEEN_KINDS = frozenset({"spaghetti", "broken_off", "blob", "layer_shift"})
+SEEN_SUSPECT_CONFIDENCE = 0.4
+SEEN_ASK_CONFIDENCE = 0.75
+RECHECK_S = 20.0
 
 
 class VisionSettings(BaseModel):
@@ -309,7 +317,11 @@ class Watchdog:
         s = self.settings
         verdict, conf = check["verdict"], check["confidence"]
         kinds = {i["kind"] for i in check["issues"]} or {"other"}
-        if verdict == "failure" and conf >= s.pause_threshold:
+        seen = kinds & SEEN_KINDS if verdict in ("warning", "failure") and conf >= SEEN_SUSPECT_CONFIDENCE else set()
+        self._strikes = self._strikes + 1 if seen else 0
+        ask = (verdict == "failure" and conf >= s.pause_threshold) or bool(
+            seen and ((verdict == "failure" and conf >= SEEN_ASK_CONFIDENCE) or self._strikes >= 2))
+        if ask:
             active = {k for k in kinds if self._suppressed.get(k, 0.0) <= time.time()}
             if not active:
                 check["summary"] = (check["summary"] + " (not acted on: called a false alarm recently)").strip()
@@ -319,7 +331,7 @@ class Watchdog:
         if verdict in ("warning", "failure"):
             self._notice_once("warn:" + ",".join(sorted(kinds)), "warn",
                               f"Vision: {check['summary']} ({conf:.0%}; not asked below {s.pause_threshold:.0%})")
-        self._schedule(s.interval_s)
+        self._schedule(min(RECHECK_S, s.interval_s) if seen else s.interval_s)
         return "none"
 
     async def _ask(self, check: dict, frame: bytes, job: dict, kinds: set[str], expected: bytes | None,

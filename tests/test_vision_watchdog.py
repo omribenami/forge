@@ -70,11 +70,43 @@ async def test_confident_failure_asks_and_keeps_printing(tmp_path):
 
 async def test_below_the_threshold_only_notifies(tmp_path):
     # 2026-12-08: a night IR frame with the toolhead over the part read as "plate empty" at 0.8
-    r = build(tmp_path, OK, failure(0.8, "detached"), failure(0.94), OK)
+    r = build(tmp_path, OK, failure(0.8, "detached"), failure(0.94, "bed_empty"), OK)
     for _ in range(4):
         assert (await r.wd.check_now())["action_taken"] == "none"
     assert r.jobs.names() == [] and r.board.list() == []
     assert any("not asked below 95%" in n["text"] for n in r.rec.of("notice"))
+
+
+def broken(verdict: str, conf: float) -> dict:
+    return {**failure(conf, "broken_off", "loose white chunks beside the part"), "verdict": verdict}
+
+
+async def test_a_seen_problem_is_asked_about_on_two_looks_in_a_row(tmp_path):
+    # 2026-12-13: pieces broke off the part; the judge said warning 0.55, then 0.45
+    r = build(tmp_path, broken("warning", 0.55), broken("warning", 0.45))
+    first = await r.wd.check_now()
+    assert first["action_taken"] == "none" and r.board.list() == []
+    assert 0 < r.wd._next_due - time.monotonic() <= 20.5      # the next look comes sooner
+    second = await r.wd.check_now()
+    assert second["action_taken"] == "asked"
+    [att] = r.board.list("open")
+    assert att["title"] == "Possible print problem: pieces broke off the part" and att["snapshot_url"]
+    assert r.jobs.names() == [] and r.jobs.job["state"] == "printing"     # still never paused by the camera
+    await r.board.drain()
+
+
+async def test_a_clear_seen_problem_is_asked_about_at_once(tmp_path):
+    r = build(tmp_path, failure(0.8))
+    assert (await r.wd.check_now())["action_taken"] == "asked"
+    assert r.jobs.names() == []
+    await r.board.drain()
+
+
+async def test_a_sighting_not_repeated_is_dropped(tmp_path):
+    r = build(tmp_path, broken("warning", 0.55), OK, broken("warning", 0.5), failure(0.9, "bed_empty"))
+    for _ in range(4):
+        assert (await r.wd.check_now())["action_taken"] == "none"
+    assert r.board.list() == []
 
 
 async def test_stop_pauses_and_labels_the_sample(tmp_path):
