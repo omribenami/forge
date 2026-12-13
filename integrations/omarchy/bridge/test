@@ -237,6 +237,9 @@ def main() -> int:
     check(notices.get("attention:a_3", {}).get("urgent") is False, "a done question is not urgent")
     finished = notices.get("job:j_1:done", {})
     check("bracket finished after 1h23m" in finished.get("body", ""), "finished notice", finished)
+    check(notices.get("attention:a_3", {}).get("speaker") is True and finished.get("speaker") is True,
+          "a finished print is said on the house speaker")
+    check(not a1.get("speaker") and not a2.get("speaker"), "questions are not said on the speaker", a1)
     check(notices.get("answered:a_1", {}).get("channels") == ["chat"], "answered elsewhere: chat only",
           notices.get("answered:a_1"))
     check(all(a == f"Bearer {token}" for a in forge.auth) and forge.auth, "every request carries the token",

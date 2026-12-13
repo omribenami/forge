@@ -30,6 +30,8 @@ Config (JSON; default $XDG_CONFIG_HOME/forge-omarchy-bridge/config.json):
     chat              name of the phone chat ("3D printer")
     wake_on_failure   true: with no conversation open, Omarchy may start one to say a failure
     notify_finished   false: no notice when a print ends
+    speak_finished    false: do not have Omarchy say a finished or failed print out loud on the house
+                      speaker (it does by default, outside its quiet hours)
     flux_devices      Flux fallback: device ids or names ([] = every paired phone online)
     finished_grace_s  seconds to wait for a "done" question before saying a print finished (5)
 """
@@ -532,6 +534,8 @@ class Bridge:
                   "body": (message + answer).strip()[:1000], "urgent": a.get("kind") != "done",
                   "wake": bool(self.cfg.get("wake_on_failure")) and a.get("kind") == "print_failure",
                   "chat": self.chat, "image": image}
+        if a.get("kind") == "done" and self.cfg.get("speak_finished", True):
+            notice["speaker"] = True
         actions = buttons(a)
         if actions and self.buttons.send(a["id"], title, message[:600], image, actions):
             notice["channels"] = ["voice", "desktop", "chat"]   # the phone already has it, with buttons
@@ -576,6 +580,8 @@ class Bridge:
             else:
                 notice = {"title": "3D printer: print cancelled", "body": f"{name} was cancelled{took}.",
                           "channels": ["chat"]}
+            if state in ("done", "failed") and self.cfg.get("speak_finished", True):
+                notice["speaker"] = True
             self.send({"source": "forge", "key": key, "chat": self.chat, **notice})
         if self.pending and now - self.last_retry > RETRY_PENDING_S:
             self.last_retry = now
