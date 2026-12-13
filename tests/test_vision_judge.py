@@ -161,3 +161,26 @@ def test_local_checks_pass_a_normal_frame():
     img = io.BytesIO()
     Image.fromarray(arr).save(img, "JPEG")
     assert local_assessment(frame_stats(img.getvalue())) is None
+
+
+async def test_plate_crop_adds_a_close_up_after_current():
+    ai = StubAI()
+    await Judge(lambda: ai).assess(jpeg(5, (1920, 1080)), context={**CTX, "plate_crop": [0.25, 0.0, 0.6, 0.6]},
+                                   previous=jpeg(6))
+    call = ai.calls[0]
+    assert len(call["images"]) == 3
+    assert Image.open(io.BytesIO(call["images"][1])).size == (672, 648)
+    assert "2 CLOSE-UP of the plate" in call["user"] and "3 PREVIOUS" in call["user"]
+
+
+async def test_invalid_plate_crop_is_ignored():
+    for crop in ([0.5, 0.5, 0.2, 0.9], [0, 0, 1, 1], ["x"], [0.1, 0.1]):
+        ai = StubAI()
+        await Judge(lambda: ai).assess(jpeg(5), context={**CTX, "plate_crop": crop})
+        assert len(ai.calls[0]["images"]) == 1, crop
+
+
+def test_broken_off_pieces_are_a_severe_failure():
+    out = normalize(failure(0.9, "broken_off"), {"z": 17.0})
+    assert out["verdict"] == "failure" and out["confidence"] == 0.9
+    assert "broken_off" in SYSTEM_PROMPT and "CLOSE-UP" in SYSTEM_PROMPT

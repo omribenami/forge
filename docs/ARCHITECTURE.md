@@ -124,7 +124,7 @@ GcodeFile {
 VisionCheck {
   id, at, job_id | null, camera_id, snapshot_url,
   verdict: "ok"|"warning"|"failure"|"unknown", confidence: 0..1,
-  issues: [{kind:"spaghetti"|"detached"|"layer_shift"|"blob"|"warping"|"stringing"|"under_extrusion"|"no_extrusion"|"bed_empty"|"obstruction"|"other", text}],
+  issues: [{kind:"spaghetti"|"detached"|"broken_off"|"layer_shift"|"blob"|"warping"|"stringing"|"under_extrusion"|"no_extrusion"|"bed_empty"|"obstruction"|"other", text}],
   summary: str, action_taken: "none"|"paused"|"asked"
 }
 VisionStatus { enabled, camera_id, interval_s, pause_threshold, warn_threshold, last: VisionCheck | null }

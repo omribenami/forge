@@ -54,6 +54,7 @@ class CameraConfig(BaseModel):
     frigate_camera: str = ""
     rotate: int = 0                     # 0/90/180/270
     view: str = ""                      # "top" / "front" / "iso" angle hint for the vision judge; others ignored
+    plate_crop: list[float] = []        # [x0, y0, x1, y1] fractions of the frame around the plate: the judge also gets this close-up
     auth_file: str = ""                 # optional "user:password" file
 
 

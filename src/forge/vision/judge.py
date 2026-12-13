@@ -21,12 +21,13 @@ from PIL import Image
 log = logging.getLogger(__name__)
 
 VERDICTS = ("ok", "warning", "failure", "unknown")
-ISSUE_KINDS = ("spaghetti", "detached", "layer_shift", "blob", "warping", "stringing", "under_extrusion",
+ISSUE_KINDS = ("spaghetti", "detached", "broken_off", "layer_shift", "blob", "warping", "stringing", "under_extrusion",
                "no_extrusion", "bed_empty", "obstruction", "other")
-SEVERE = frozenset({"spaghetti", "detached", "layer_shift", "blob", "no_extrusion", "bed_empty"})
+SEVERE = frozenset({"spaghetti", "detached", "broken_off", "layer_shift", "blob", "no_extrusion", "bed_empty"})
 MILD = frozenset({"stringing", "warping", "under_extrusion"})
 KIND_LABELS = {
-    "spaghetti": "spaghetti", "detached": "part came loose", "layer_shift": "layer shift",
+    "spaghetti": "spaghetti", "detached": "part came loose", "broken_off": "pieces broke off the part",
+    "layer_shift": "layer shift",
     "blob": "blob on the nozzle", "warping": "warping", "stringing": "stringing",
     "under_extrusion": "under-extrusion", "no_extrusion": "nothing extruding", "bed_empty": "nothing on the plate",
     "obstruction": "view blocked", "other": "problem",
@@ -52,12 +53,13 @@ VIEW_TEXT = {
 SYSTEM_PROMPT = """You are the failure watchdog of an FDM 3D printer. A camera watches the build plate while a print runs, and you decide from its picture whether the print is going fine. Your verdict can pause the printer.
 
 What you get:
-- CURRENT: the camera frame taken just now. Only this image shows the real state.
+- CURRENT: the camera frame taken just now. Only this image (and its CLOSE-UP) shows the real state.
+- CLOSE-UP (when available): the plate area of CURRENT at full resolution, to see small details such as loose pieces or thin strands.
 - EXPECTED (when available): a computer rendering of what should be on the plate at this moment, made from the G-code. Blue = printed so far (lighter is higher), orange = the layer being printed now, light grey = not printed yet, thin grid lines = the plate around the part. It is drawn from a similar but not identical angle, without lens distortion, and its colours are not the filament's. Compare footprint shape, size and position on the plate and rough height, never pixel detail or colour.
 - PREVIOUS (when available): the frame of the previous check, to see change over time.
 
 How to look:
-- Only the build plate and what is on it matter. Ignore everything off the plate: the desk, tools, cables, spools, toys, loose filament scraps lying next to the printer, the printer frame, and their shadows.
+- Only the build plate and what is on it matter. Ignore everything off the plate: the desk, tools, cables, spools, toys, loose filament scraps lying next to the printer, the printer frame, and their shadows. Anything lying ON the plate does matter.
 - The toolhead (nozzle, heater block, fan duct) moves around and can hide part of the print. On bed-slinger printers the whole plate moves front/back between frames. Moving parts, motion blur, glare, reflections and the plate's textured or speckled surface are normal.
 - Wide-angle and fisheye lenses bend straight edges and stretch things near the frame border.
 - From a camera high above the plate heights are hard to see: there, judge by the outline and footprint from above. Spaghetti then shows as tangled strands spreading over the plate or around the part; a detached part as one shifted, rotated or tipped over compared with EXPECTED, or stuck to the nozzle.
@@ -65,12 +67,13 @@ How to look:
 Report "failure" only when you clearly see one of these:
 - spaghetti: loose, tangled strands or a nest of filament on the plate or around/above the part
 - detached: the part has come off the plate: shifted, rotated, tipped over or knocked away compared with EXPECTED, or carried along on the nozzle
+- broken_off: solid printed pieces lying loose on the plate apart from the part (chunks, angled bits, fragments of walls, pegs or supports, usually the filament's colour), or a feature of EXPECTED snapped off the part. Pieces that were not there in PREVIOUS are a strong sign: the nozzle is knocking parts of the print over. Do not explain such pieces away as scraps, purge or debris. Solid chunks next to the part are a failure, not a warning; new ones since PREVIOUS that you can see clearly are unmistakable (confidence above 0.9). A tiny fleck that looks the same in every frame is not
 - layer_shift: the upper part is offset sideways from the lower part (a clear step in the walls)
 - blob: a large lump of plastic engulfing the nozzle or heater block
 - no_extrusion: the job advanced several layers but the part has not grown (compare PREVIOUS and EXPECTED)
 - bed_empty: nothing on the plate although EXPECTED shows several millimetres already printed
 
-These are normal and never failures: thin strings or wisps between features (stringing), a skirt, brim, purge or prime line near the plate edge, a raft, supports (thin walls, zig-zags, tree-like branches), infill visible through the open top of the part, first layers that are barely visible, small zits or blobs on the surface, a part that still looks small early in the print.
+These are normal and never failures: thin strings or wisps between features (stringing), a skirt, brim, purge or prime line near the plate edge (thin lines, there since the start), a raft, supports (thin walls, zig-zags, tree-like branches), infill visible through the open top of the part, first layers that are barely visible, small zits or blobs on the surface, a part that still looks small early in the print.
 
 Use "warning" for things worth watching that need no pause: clear stringing, mild warping or a lifting corner, slight under-extrusion, a small blob, an unclear early sign.
 Use "unknown" when the picture cannot be judged: too dark, overexposed, blurred, the plate out of view, or the part hidden by a hand, a door or the toolhead. Do not guess.
@@ -243,6 +246,29 @@ def _fit_jpeg(data: bytes, max_side: int, quality: int = 85) -> bytes:
     return out.getvalue()
 
 
+def _crop_box(crop: Any, width: int, height: int) -> tuple[int, int, int, int] | None:
+    """Pixel box of a [x0, y0, x1, y1] fraction crop, None when it is missing, invalid or the whole frame."""
+    try:
+        x0, y0, x1, y1 = (float(v) for v in crop)
+    except (TypeError, ValueError):
+        return None
+    if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0) or (x1 - x0) * (y1 - y0) > 0.8:
+        return None
+    return round(x0 * width), round(y0 * height), round(x1 * width), round(y1 * height)
+
+
+def _close_up(data: bytes, crop: Any, max_side: int) -> bytes | None:
+    with Image.open(io.BytesIO(data)) as im:
+        box = _crop_box(crop, *im.size)
+        if box is None:
+            return None
+        img = im.convert("RGB").crop(box)
+    img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=90)
+    return out.getvalue()
+
+
 def _duration(seconds: Any) -> str | None:
     if not isinstance(seconds, (int, float)) or seconds < 0:
         return None
@@ -320,7 +346,7 @@ class Judge:
         user = build_user_prompt(context, labels)
         try:
             raw = await ai.complete(SYSTEM_PROMPT, user, images=images, json_schema=RESPONSE_SCHEMA,
-                                    max_tokens=900, temperature=0.0)
+                                    max_tokens=2000, temperature=0.0)
         except Exception as exc:  # noqa: BLE001
             log.warning("vision model call failed: %s", exc)
             return result("unknown", 0.0, [], f"The vision model could not be reached ({type(exc).__name__}).", "error")
@@ -329,6 +355,10 @@ class Judge:
     @staticmethod
     def _images(frame: bytes, expected: bytes | None, previous: bytes | None, ctx: dict) -> tuple[list[bytes], list[str]]:
         images, labels = [_fit_jpeg(frame, CURRENT_MAX_SIDE)], ["CURRENT (just now)"]
+        close = _close_up(frame, ctx.get("plate_crop"), CURRENT_MAX_SIDE) if ctx.get("plate_crop") else None
+        if close:
+            images.append(close)
+            labels.append("CLOSE-UP of the plate in CURRENT")
         if expected:
             images.append(expected)
             labels.append(f"EXPECTED (layer {ctx.get('layer', '?')} of {ctx.get('layer_count') or '?'})")

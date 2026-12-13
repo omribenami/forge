@@ -280,7 +280,7 @@ class Watchdog:
     async def _context(self, job: dict | None, cam: Camera) -> tuple[dict, bytes | None]:
         bed = self.config.printer.bed
         ctx: dict[str, Any] = {"printer": self.config.printer.name, "camera_name": cam.name, "view": cam.view,
-                               "bed_mm": [bed.x, bed.y, bed.z]}
+                               "bed_mm": [bed.x, bed.y, bed.z], "plate_crop": getattr(cam.cfg, "plate_crop", None)}
         prev = self._prev_check
         if prev is not None:
             ctx.update(prev_age_s=time.time() - prev["at"], prev_verdict=prev["verdict"], prev_summary=prev["summary"])
