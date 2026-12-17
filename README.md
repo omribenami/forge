@@ -12,7 +12,13 @@ API, the events and the viewer commands are the contract in [docs/ARCHITECTURE.m
 
 ## Run it with Docker
 
-On the machine the printer is plugged into (Docker with the compose plugin):
+On the machine the printer is plugged into (Docker with Compose 2.20 or later), one command builds
+the image, writes `~/forge` (compose file, config, data) and starts it:
+
+    deploy/install.sh                                   # Marlin over USB, OctoPrint, Moonraker...
+    deploy/install.sh --klipper biqu-b1-skr-v1.4        # with Klipper + Moonraker bundled
+
+Run it again to update; your `forge.yaml` and Klipper calibration are kept. By hand instead:
 
     docker build -f deploy/Dockerfile -t forge:latest .
     mkdir -p ~/forge/config/secrets ~/forge/data && cp deploy/compose.yaml ~/forge/
@@ -45,6 +51,17 @@ capped (`FORGE_MEM_LIMIT`, `FORGE_CPUS`) so slicing does not starve other servic
       prusa-slicer --help | head -1; openscad --version; forma --version; ffmpeg -version | head -1
       printf "cube([20,20,10]);" > /tmp/c.scad && openscad -o /tmp/c.stl /tmp/c.scad
       prusa-slicer --export-gcode --load /app/profiles/biqu-b1.ini -o /tmp/c.gcode /tmp/c.stl'
+
+### Klipper
+
+`--klipper <printer>` runs [Klipper](https://www.klipper3d.org/) and Moonraker in Docker next to
+Forge (compose profile `klipper`; `--mainsail` adds the Mainsail UI): input shaping, pressure
+advance, an adaptive bed mesh on every print and the whole Klipper macro ecosystem, on the same
+board. `deploy/klipper/firmware.sh <board>` builds the board's firmware in Docker,
+`deploy/klipper/check.sh` checks a printer config offline, and [docs/KLIPPER.md](docs/KLIPPER.md)
+walks through flashing, the first start and calibration. Printer configs:
+[deploy/klipper/printers](deploy/klipper/printers); board presets:
+[deploy/klipper/boards](deploy/klipper/boards).
 
 ## Configure
 

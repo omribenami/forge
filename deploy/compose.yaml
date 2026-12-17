@@ -8,6 +8,13 @@
 #   config/secrets/*         secret files the config names (*_file), mode 600
 #   data/                    models, G-code, snapshots, timelapses, job history
 #
+# Klipper: `COMPOSE_PROFILES=klipper` in .env also runs Klipper and Moonraker (its API server) next to
+# Forge, with printer.backend: moonraker and printer.moonraker_url: http://moonraker:7125 in
+# forge.yaml; ./klipper holds printer.cfg, forge.cfg and moonraker.conf (deploy/klipper/, and
+# docs/KLIPPER.md for flashing the board). `COMPOSE_PROFILES=klipper,mainsail` adds the Mainsail web UI
+# (MAINSAIL_PORT, default 8485; it needs MOONRAKER_BIND=0.0.0.0 so browsers reach Moonraker).
+# Needs Docker Compose 2.20 or later (optional depends_on).
+#
 # USB hotplug: a `devices:` entry is resolved once, when the container starts, so a printer that is
 # switched off and on (or re-plugged, or renumbered ttyACM0 -> ttyACM1) would be lost until a
 # restart. Instead the host's /dev is bind-mounted (new nodes and the udev-made
@@ -37,6 +44,10 @@ services:
       - "host.docker.internal:host-gateway"   # services on the same host (e.g. Frigate on :5000)
     environment:
       FORGE_CONFIG: /config/forge.yaml
+    depends_on:
+      moonraker:                    # only with the klipper profile
+        condition: service_started
+        required: false
     # The host also runs other services: keep slicing from starving them.
     mem_limit: ${FORGE_MEM_LIMIT:-3g}
     cpus: ${FORGE_CPUS:-3}
@@ -45,3 +56,84 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  # ------------------------------------------------------------------ Klipper (profile "klipper")
+  klipper-init:                     # config and volumes owned by Klipper and Moonraker (uid 1000), so
+    image: ${KLIPPER_IMAGE:-mkuf/klipper:v0.14.0}   # SAVE_CONFIG can write printer.cfg
+    profiles: [klipper]
+    user: "0:0"
+    entrypoint: ["chown", "-R", "1000:1000", "/opt/printer_data"]
+    volumes:
+      - ./klipper:/opt/printer_data/config
+      - klipper-run:/opt/printer_data/run
+      - klipper-gcodes:/opt/printer_data/gcodes
+      - klipper-logs:/opt/printer_data/logs
+      - moonraker-db:/opt/printer_data/database
+
+  klipper:
+    image: ${KLIPPER_IMAGE:-mkuf/klipper:v0.14.0}
+    container_name: forge-klipper
+    profiles: [klipper]
+    restart: unless-stopped
+    depends_on:
+      klipper-init:
+        condition: service_completed_successfully
+    command: >-
+      -I /opt/printer_data/run/klipper.tty
+      -a /opt/printer_data/run/klipper.sock
+      -l /opt/printer_data/logs/klippy.log
+      /opt/printer_data/config/printer.cfg
+    volumes:
+      - ./klipper:/opt/printer_data/config
+      - klipper-run:/opt/printer_data/run
+      - klipper-gcodes:/opt/printer_data/gcodes
+      - klipper-logs:/opt/printer_data/logs
+      - /dev:/dev                   # the board's USB serial, hot-pluggable (see the note at the top)
+    device_cgroup_rules:
+      - "c 166:* rmw"               # /dev/ttyACM*: Klipper boards over USB
+      - "c 188:* rmw"               # /dev/ttyUSB*: boards behind a USB-serial chip
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  moonraker:
+    image: ${MOONRAKER_IMAGE:-mkuf/moonraker:v0.11.0}
+    container_name: forge-moonraker
+    profiles: [klipper]
+    restart: unless-stopped
+    depends_on:
+      klipper-init:
+        condition: service_completed_successfully
+      klipper:
+        condition: service_started
+    ports:
+      # Forge reaches Moonraker on the compose network; the host port is for Mainsail, slicers and
+      # debugging (localhost only unless MOONRAKER_BIND=0.0.0.0).
+      - "${MOONRAKER_BIND:-127.0.0.1}:${MOONRAKER_PORT:-7125}:7125"
+    volumes:
+      - ./klipper:/opt/printer_data/config
+      - klipper-run:/opt/printer_data/run
+      - klipper-gcodes:/opt/printer_data/gcodes
+      - klipper-logs:/opt/printer_data/logs
+      - moonraker-db:/opt/printer_data/database
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  mainsail:                         # optional Klipper web UI (profile "mainsail")
+    image: ${MAINSAIL_IMAGE:-ghcr.io/mainsail-crew/mainsail:v2.19.0}
+    container_name: forge-mainsail
+    profiles: [mainsail]
+    restart: unless-stopped
+    ports:
+      - "${MAINSAIL_PORT:-8485}:80"
+
+volumes:
+  klipper-run:                      # Klipper's API socket, shared with Moonraker
+  klipper-gcodes:                   # files Forge uploads to Moonraker
+  klipper-logs:
+  moonraker-db:
