@@ -521,3 +521,13 @@ async def test_manager_leaves_a_firmware_halt_alone(monkeypatch):
         assert backend.status.state == "error" and not backend.comms_lost
     finally:
         await mgr.stop()
+
+
+@pytest.mark.parametrize(("flavor", "ok"), [("marlin2", True), ("marlin", True), (None, True), ("klipper", False)])
+def test_marlin_refuses_klipper_gcode(flavor, ok):
+    backend = marlin.MarlinBackend(Config())
+    if ok:
+        backend.check_gcode_flavor(flavor)
+    else:
+        with pytest.raises(PrinterError, match="sliced for Klipper"):
+            backend.check_gcode_flavor(flavor)

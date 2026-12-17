@@ -179,6 +179,9 @@ class FakeMoonraker:
         self.scripts: list[str] = []
         self.calls: list[tuple[str, str, Any]] = []
         self.upload: bytes = b""
+        self.sensors: dict[str, dict] = {}     # e.g. {"filament_switch_sensor runout": {...}}
+        self.store: list[dict] = [{"message": "Klipper state: Ready", "type": "response", "time": 100.0}]
+        self.replies: dict[str, list[str]] = {"QUERY_ENDSTOPS": ["x:open y:open z:TRIGGERED"]}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path, method = request.url.path, request.method
@@ -187,9 +190,14 @@ class FakeMoonraker:
         if path == "/server/info":
             return reply({"result": {"klippy_connected": True, "klippy_state": self.klippy,
                                      "moonraker_version": "v0.9.3"}})
+        if path == "/printer/objects/list":
+            return reply({"result": {"objects": ["webhooks", "extruder", "heater_bed", "print_stats",
+                                                 "virtual_sdcard", "toolhead", "fan", "gcode_move",
+                                                 "gcode_macro PRINT_START", *self.sensors]}})
         if path == "/printer/objects/query":
             assert {"extruder", "heater_bed", "print_stats", "virtual_sdcard"} <= set(body["objects"])
-            return reply({"result": {"eventtime": 1.0, "status": {
+            assert set(self.sensors) <= set(body["objects"])
+            return reply({"result": {"eventtime": 1.0, "status": {**self.sensors,
                 "extruder": {"temperature": 214.6, "target": 215.0},
                 "heater_bed": {"temperature": 64.9, "target": 65.0},
                 "print_stats": {"state": self.print_state, "filename": self.filename, "print_duration": 42.0,
@@ -201,8 +209,14 @@ class FakeMoonraker:
                 "fan": {"speed": 0.5},
                 "webhooks": {"state": self.klippy, "state_message": "Printer is ready" if self.klippy == "ready"
                              else "MCU 'mcu' shutdown: Thermal runaway"}}}})
+        if path == "/server/gcode_store":
+            return reply({"result": {"gcode_store": self.store[-int(request.url.params.get("count", 100)):]}})
         if path == "/printer/gcode/script":
             self.scripts.append(body["script"])
+            t = self.store[-1]["time"] + 1.0
+            self.store.append({"message": body["script"], "type": "command", "time": t})
+            for i, line in enumerate(self.replies.get(body["script"], [])):
+                self.store.append({"message": line, "type": "response", "time": t + 0.1 * (i + 1)})
             if body["script"].startswith("G1 X999"):
                 return reply({"error": {"code": 400, "message": "Move out of range: 999.000 0.000 0.000 [0.000]"}}, 400)
             return reply({"result": "ok"})
@@ -251,6 +265,7 @@ async def test_moonraker_connect_poll_and_commands(tmp_path):
         await backend.poll()
         assert st.state == "printing" and st.remote_job.layer == 1 and st.remote_job.progress == 0.5
         await backend.pause_print()
+        await until(lambda: host.print_state == "paused")
         await backend.poll()
         assert st.state == "paused"
         await backend.emergency_stop()
@@ -297,7 +312,8 @@ async def test_remote_job_follows_the_host(tmp_path, monkeypatch):
         assert 0 < current["line"] < current["line_count"]
         assert svc.printer.state()["state"] == "printing"
         paused = await svc.jobs.pause("look at it")
-        assert paused["state"] == "pausing" and host.print_state == "paused"
+        assert paused["state"] == "pausing"         # Klipper pauses in its own time
+        await until(lambda: host.print_state == "paused")
         await until(lambda: svc.jobs.current()["state"] == "paused")
         await svc.jobs.resume()
         await until(lambda: svc.jobs.current()["state"] == "printing")
@@ -308,3 +324,165 @@ async def test_remote_job_follows_the_host(tmp_path, monkeypatch):
     finally:
         await svc.jobs.stop()
         await svc.printer.stop()
+
+
+# ------------------------------------------------------------------- Klipper runout and flavors
+async def test_moonraker_finds_and_polls_filament_sensors(tmp_path):
+    host = FakeMoonraker()
+    host.sensors = {"filament_switch_sensor runout": {"filament_detected": True, "enabled": True}}
+    backend = MoonrakerBackend(moonraker_config(tmp_path), transport=httpx.MockTransport(host))
+    try:
+        await backend.connect()
+        assert backend.sensors == ["filament_switch_sensor runout"]
+        assert backend.status.capabilities["runout_sensor"] is True
+        host.print_state = "printing"
+        await backend.poll()
+        assert backend.status.remote_job.filament_runout is False
+        host.sensors["filament_switch_sensor runout"]["filament_detected"] = False
+        await backend.poll()                    # no filament but still printing: not a runout pause yet
+        assert backend.status.remote_job.filament_runout is False
+        host.print_state = "paused"
+        await backend.poll()
+        assert backend.status.remote_job.filament_runout is True
+        host.sensors["filament_switch_sensor runout"]["enabled"] = False
+        await backend.poll()                    # a disabled sensor never counts
+        assert backend.status.remote_job.filament_runout is False
+    finally:
+        await backend.disconnect()
+
+
+async def test_moonraker_without_sensors(tmp_path):
+    backend = MoonrakerBackend(moonraker_config(tmp_path), transport=httpx.MockTransport(FakeMoonraker()))
+    try:
+        await backend.connect()
+        assert backend.sensors == [] and backend.status.capabilities["runout_sensor"] is False
+    finally:
+        await backend.disconnect()
+
+
+async def test_klipper_runout_pause_asks_for_filament(tmp_path, monkeypatch):
+    """Klipper pauses itself on runout: Forge marks the job "Out of filament" and asks the user."""
+    monkeypatch.setattr(jobs_module, "REMOTE_POLL_S", 0.02)
+    host = FakeMoonraker()
+    host.sensors = {"filament_switch_sensor runout": {"filament_detected": True, "enabled": True}}
+    cfg = moonraker_config(tmp_path)
+    bus = EventBus()
+    asked: list[dict] = []
+
+    class Board:
+        async def open(self, **kwargs):
+            asked.append(kwargs)
+
+    svc = SimpleNamespace(config=cfg, bus=bus, gcode=None, attention=Board())
+    backend = MoonrakerBackend(cfg, transport=httpx.MockTransport(host))
+    backend.poll_interval = 0.02
+    svc.printer = PrinterManager(cfg, bus, svc, backend=backend)
+    svc.jobs = JobManager(cfg, bus, svc)
+    await svc.jobs.start()
+    await svc.printer.connect()
+    try:
+        await svc.jobs.start_job(str(gcode_file(tmp_path)))
+        await until(lambda: svc.jobs.current() and svc.jobs.current()["state"] == "printing")
+        host.sensors["filament_switch_sensor runout"]["filament_detected"] = False
+        host.print_state = "paused"
+        await until(lambda: svc.jobs.current()["state"] == "paused")
+        assert svc.jobs.current()["paused_reason"] == "Out of filament"
+        await until(lambda: len(asked) == 1)
+        assert asked[0]["kind"] == "filament" and "ran out of filament" in asked[0]["message"]
+        await svc.jobs.resume()
+        await until(lambda: svc.jobs.current()["state"] == "printing")
+        assert len(asked) == 1                  # asked once per pause
+    finally:
+        await svc.jobs.stop()
+        await svc.printer.stop()
+
+
+@pytest.mark.parametrize(("flavor", "ok"), [("klipper", True), (None, True), ("marlin2", False), ("reprapfirmware", False)])
+def test_moonraker_accepts_only_klipper_gcode(tmp_path, flavor, ok):
+    backend = MoonrakerBackend(moonraker_config(tmp_path))
+    if ok:
+        backend.check_gcode_flavor(flavor)
+    else:
+        with pytest.raises(PrinterError, match="Klipper profile"):
+            backend.check_gcode_flavor(flavor)
+
+
+async def test_moonraker_refuses_a_marlin_file(tmp_path):
+    host = FakeMoonraker()
+    cfg = moonraker_config(tmp_path)
+    bus = EventBus()
+    svc = SimpleNamespace(config=cfg, bus=bus, gcode=None, attention=None)
+    backend = MoonrakerBackend(cfg, transport=httpx.MockTransport(host))
+    svc.printer = PrinterManager(cfg, bus, svc, backend=backend)
+    svc.jobs = JobManager(cfg, bus, svc)
+    await svc.jobs.start()
+    await svc.printer.connect()
+    path = gcode_file(tmp_path)
+    path.write_text(path.read_text() + "; prusaslicer_config = begin\n; gcode_flavor = marlin2\n; prusaslicer_config = end\n")
+    try:
+        with pytest.raises(PrinterError, match="sliced for marlin2"):
+            await svc.jobs.start_job(str(path))
+        assert not any(call[1] == "/server/files/upload" for call in host.calls)
+    finally:
+        await svc.jobs.stop()
+        await svc.printer.stop()
+
+
+async def test_moonraker_returns_klipper_replies(tmp_path):
+    host = FakeMoonraker()
+    backend = MoonrakerBackend(moonraker_config(tmp_path), transport=httpx.MockTransport(host))
+    logged: list[tuple[str, str]] = []
+    backend.on_log = lambda direction, line: logged.append((direction, line))
+    try:
+        await backend.connect()
+        assert await backend.send("QUERY_ENDSTOPS") == ["x:open y:open z:TRIGGERED"]
+        assert await backend.send("G28") == []                  # no reply: nothing older leaks in
+        assert ("rx", "x:open y:open z:TRIGGERED") in logged and ("tx", "QUERY_ENDSTOPS") in logged
+    finally:
+        await backend.disconnect()
+
+
+async def test_moonraker_pause_does_not_wait_for_klipper(tmp_path):
+    """Klipper runs PAUSE after the command in progress (a heat-up): Forge does not block on it."""
+    host = FakeMoonraker()
+    release = asyncio.Event()
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/printer/print/pause":
+            await release.wait()
+        return host(request)
+
+    backend = MoonrakerBackend(moonraker_config(tmp_path), transport=httpx.MockTransport(slow))
+    errors: list[tuple[str, bool]] = []
+    backend.on_error = lambda text, fatal: errors.append((text, fatal))
+    try:
+        await backend.connect()
+        host.print_state = "printing"
+        await asyncio.wait_for(backend.pause_print(), 1.0)      # returns at once
+        await backend.poll()
+        assert backend.status.state == "printing" and host.print_state == "printing"
+        release.set()
+        await until(lambda: host.print_state == "paused")
+        assert errors == []
+    finally:
+        await backend.disconnect()
+
+
+async def test_moonraker_refused_action_is_reported(tmp_path):
+    host = FakeMoonraker()
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/printer/print/resume":
+            return reply({"error": {"code": 400, "message": "Print is not paused"}}, 400)
+        return host(request)
+
+    backend = MoonrakerBackend(moonraker_config(tmp_path), transport=httpx.MockTransport(refuse))
+    errors: list[tuple[str, bool]] = []
+    backend.on_error = lambda text, fatal: errors.append((text, fatal))
+    try:
+        await backend.connect()
+        await backend.resume_print()
+        await until(lambda: bool(errors))
+        assert errors == [("Klipper could not resume the print: Moonraker: Print is not paused", False)]
+    finally:
+        await backend.disconnect()

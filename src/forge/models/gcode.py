@@ -403,6 +403,36 @@ def _bool_setting(v: str | None) -> bool | None:
     return None
 
 
+def gcode_flavor_from(*values: str | None) -> str | None:
+    """The firmware a file was sliced for: PrusaSlicer/Orca `; gcode_flavor = klipper`, Cura
+    `;FLAVOR:Marlin`. Lower case; None when the file does not say."""
+    for value in values:
+        if value:
+            flavor = value.split(";")[0].strip().strip('"').lower()
+            if flavor:
+                return flavor
+    return None
+
+
+_FLAVOR_RE = re.compile(rb"^;\s*(?:gcode_flavor\s*=|FLAVOR:)\s*([A-Za-z0-9_]+)", re.MULTILINE)
+
+
+def read_gcode_flavor(path: Path, window: int = 1 << 18) -> str | None:
+    """The flavor from a G-code file's own header or settings footer (for files stored before the
+    flavor was recorded). Reads only the first and last `window` bytes."""
+    with open(path, "rb") as f:
+        head = f.read(window)
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - window))
+        tail = f.read(window) if size > window else b""
+    for chunk in (tail, head):
+        m = _FLAVOR_RE.search(chunk)
+        if m:
+            return gcode_flavor_from(m.group(1).decode("ascii", "replace"))
+    return None
+
+
 def summarize(res: ParseResult) -> dict[str, Any]:
     """GcodeFile fields derived from the parse (est time, filament, slicer settings)."""
     kv, hd = res["kv"], res["header"]
@@ -472,6 +502,9 @@ def summarize(res: ParseResult) -> dict[str, Any]:
         num = _first_number(get(*names))
         if num is not None:
             settings[key] = num
+    flavor = gcode_flavor_from(get("gcode_flavor"), get("FLAVOR"))
+    if flavor:
+        settings["gcode_flavor"] = flavor
     ft = get("filament_type")
     if ft:
         settings["filament_type"] = ft.split(";")[0].split(",")[0].strip('"')

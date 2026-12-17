@@ -192,3 +192,32 @@ def test_store_move_and_async(store, tmp_path):
     meta = asyncio.run(store.add_file_async(src, "sliced.gcode", move=True))
     assert not src.exists()
     assert store.path(meta["id"]).exists()
+
+
+
+def test_gcode_flavor_is_recorded(tmp_path):
+    prusa = G.summarize(G.parse_gcode(FIX / "prusa_small.gcode", tmp_path / "a.bin"))["settings"]
+    cura = G.summarize(G.parse_gcode(FIX / "cura_small.gcode", tmp_path / "b.bin"))["settings"]
+    assert "gcode_flavor" not in prusa                  # this fixture carries no settings footer
+    assert cura["gcode_flavor"] == "marlin"             # ;FLAVOR:Marlin
+
+
+def test_prusaslicer_footer_flavor_is_recorded(tmp_path):
+    src = tmp_path / "k.gcode"
+    src.write_text((FIX / "prusa_small.gcode").read_text()
+                   + "; prusaslicer_config = begin\n; gcode_flavor = klipper\n; prusaslicer_config = end\n")
+    assert G.summarize(G.parse_gcode(src, tmp_path / "k.bin"))["settings"]["gcode_flavor"] == "klipper"
+
+
+FOOTER = "; prusaslicer_config = begin\n; gcode_flavor = klipper\n; prusaslicer_config = end\n"
+
+
+@pytest.mark.parametrize(("head", "tail", "flavor"), [
+    ("G28\n", FOOTER, "klipper"),                        # PrusaSlicer: settings at the end
+    (";FLAVOR:Marlin\n;TIME:60\nG28\n", "", "marlin"),    # Cura: in the header
+    ("G28\n", "", None),
+])
+def test_read_gcode_flavor(tmp_path, head, tail, flavor):
+    path = tmp_path / "f.gcode"
+    path.write_text(head + "G1 X2 E0.1\n" * 50000 + tail)  # head and tail windows only, not the middle
+    assert G.read_gcode_flavor(path, window=4096) == flavor

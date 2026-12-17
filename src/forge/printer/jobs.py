@@ -29,6 +29,7 @@ from typing import Any, AsyncIterator
 
 from ..config import BedSize, Config
 from ..events import EventBus
+from ..models.gcode import read_gcode_flavor
 from ..store import new_id, read_json, write_json
 from .base import PrinterBackend, PrinterError, RemoteJob, Temp
 from .gcode import MotionState, clean, code, fmt, params
@@ -256,6 +257,7 @@ class JobManager:
         self._layer_starts: list[int] = []
         self._pause_requested = False
         self._pause_attention: str | None = None
+        self._remote_question: str | None = None   # an Attention kind to open after the host paused
         self._cancel_requested = False
         self._abort_reason: str | None = None
         self._resume_event: asyncio.Event | None = None
@@ -317,6 +319,9 @@ class JobManager:
                 if not -15 <= temp["actual"] <= 450:
                     raise PrinterError(f"The {name} reads {temp['actual']}°C; check its thermistor", 409)
             path, meta, layers = await self._resolve(gcode_id)
+            flavor = (meta.get("settings") or {}).get("gcode_flavor") \
+                or await asyncio.to_thread(read_gcode_flavor, path)
+            backend.check_gcode_flavor(flavor)
             if backend.host_streaming:
                 await backend.send("M27", quiet=True)       # an SD print may have been started on the LCD
                 if backend.status.sd_printing:
@@ -328,7 +333,7 @@ class JobManager:
             self._layers = layers
             self._layer_starts = [int(layer.get("line_start") or 0) for layer in layers]
             self._pause_requested = self._cancel_requested = False
-            self._pause_attention = self._abort_reason = None
+            self._pause_attention = self._abort_reason = self._remote_question = None
             self._resume_event = asyncio.Event()
             self._job = job
             self._record(job)
@@ -548,6 +553,9 @@ class JobManager:
             if remote is None:
                 continue
             self._mirror(job, remote, offsets)
+            question, self._remote_question = self._remote_question, None
+            if question:
+                await self._ask(job, question)
             if remote.state in TERMINAL:
                 self._finish(job, remote.state, remote.message or None)
                 return
@@ -575,7 +583,11 @@ class JobManager:
                     or (job.state == "pausing" and state == "printing"):
                 state = job.state               # the host has not caught up with our request yet
             if state == "paused" and not job.paused_reason:
-                job.paused_reason = "Paused on the printer"
+                if remote.filament_runout:
+                    job.paused_reason = "Out of filament"
+                    self._remote_question = "filament"
+                else:
+                    job.paused_reason = "Paused on the printer"
             if state != job.state:
                 job.state = state
                 if state == "printing":
