@@ -52,6 +52,7 @@ class RemoteJob:
     layer: int | None = None            # 0-based, when the host knows it
     layer_count: int | None = None
     message: str = ""
+    filament_runout: bool = False       # a runout sensor reports no filament (the host paused for it)
 
 
 @dataclass
@@ -116,6 +117,10 @@ class PrinterBackend(abc.ABC):
 
     def babystep_command(self, z_mm: float) -> str:
         return f"M290 Z{fmt(z_mm)}"
+
+    def check_gcode_flavor(self, flavor: str | None) -> None:
+        """Refuse a file sliced for other firmware (`flavor` from the slicer's settings, lower case;
+        None when the file does not say). Raises PrinterError; the default accepts everything."""
 
     # host-managed printing (host_streaming = False)
     async def start_print(self, path: Path, name: str) -> None:

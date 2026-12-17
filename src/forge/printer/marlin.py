@@ -252,6 +252,11 @@ class MarlinBackend(PrinterBackend):
             raise PrinterError(self.status.message or "The printer stopped; reconnect it", 409)
         return await self._enqueue(text, quiet=quiet)
 
+    def check_gcode_flavor(self, flavor: str | None) -> None:
+        if flavor == "klipper":
+            raise PrinterError("This G-code was sliced for Klipper (PRINT_START macros Marlin does not "
+                               "have): slice it again with a Marlin profile", 409)
+
     async def emergency_stop(self) -> None:
         if self._transport is None:
             raise PrinterError("The printer is not connected", 409)

@@ -16,13 +16,17 @@
 #   --build MODE           auto (default) | local | remote | none (the image is already there)
 #   --tag TAG              image tag (default forge:<version>-<commit>); always also forge:latest
 #   --build-arg KEY=VALUE  passed to docker build; repeat for more (e.g. BUILD_HUD=0)
+#   --klipper PRINTER      also run Klipper + Moonraker (COMPOSE_PROFILES=klipper): copies
+#                          deploy/klipper/config/* and printers/PRINTER.cfg into <remote-dir>/klipper;
+#                          printer.cfg and moonraker.conf only when not there yet (docs/KLIPPER.md)
+#   --mainsail             with --klipper: also run the Mainsail web UI
 #   --no-start             install and build only
 #   --force                restart even while a print is running (the print would be lost)
 #   --dry-run              show what would be done
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-config="" build=auto tag="" start=1 force=0 dry=0
+config="" build=auto tag="" start=1 force=0 dry=0 klipper="" mainsail=0
 secrets=() build_args=()
 
 die() { echo "install-remote: $*" >&2; exit 1; }
@@ -35,6 +39,8 @@ while (($#)); do
     --build) build=${2:?--build needs a mode}; shift 2 ;;
     --tag) tag=${2:?--tag needs a value}; shift 2 ;;
     --build-arg) build_args+=(--build-arg "${2:?--build-arg needs KEY=VALUE}"); shift 2 ;;
+    --klipper) klipper=${2:?--klipper needs a printer (deploy/klipper/printers)}; shift 2 ;;
+    --mainsail) mainsail=1; shift ;;
     --no-start) start=0; shift ;;
     --force) force=1; shift ;;
     --dry-run) dry=1; shift ;;
@@ -47,6 +53,9 @@ host=${1:-}
 [[ -n $host ]] || die "usage: $0 [options] <ssh-host> [remote-dir]"
 [[ $build =~ ^(auto|local|remote|none)$ ]] || die "--build must be auto, local, remote or none"
 [[ -z $config || -f $config ]] || die "no such config file: $config"
+((mainsail == 0)) || [[ -n $klipper ]] || die "--mainsail needs --klipper"
+[[ -z $klipper || -f $repo/deploy/klipper/printers/$klipper.cfg ]] \
+  || die "no printer config deploy/klipper/printers/$klipper.cfg"
 for s in "${secrets[@]}"; do
   [[ -f ${s%%:*} ]] || die "no such secret file: ${s%%:*}"
   name=${s#*:}; [[ $s == *:* ]] || name=$(basename "$s")
@@ -114,7 +123,27 @@ run remote "mkdir -p $(q "$dir")/data $(q "$dir")/config/secrets && chmod 700 $(
 if ((dry)); then echo "    [dry run] copy deploy/compose.yaml and write .env (FORGE_IMAGE=$tag)"
 else
   remote "cat > $(q "$dir")/compose.yaml" < "$repo/deploy/compose.yaml"
-  printf 'FORGE_IMAGE=%s\n' "$tag" | remote "cat > $(q "$dir")/.env"
+fi
+# .env: set the keys this script owns, keep every other line (ports, limits, profiles)
+env_set() {
+  if ((dry)); then echo "    [dry run] .env: $1=$2"; return; fi
+  remote "f=$(q "$dir")/.env; touch \"\$f\"; grep -v '^$1=' \"\$f\" > \"\$f.new\" || true; \
+    printf '%s=%s\n' $(q "$1") $(q "$2") >> \"\$f.new\"; mv \"\$f.new\" \"\$f\""
+}
+env_set FORGE_IMAGE "$tag"
+if [[ -n $klipper ]]; then
+  env_set COMPOSE_PROFILES "$( ((mainsail)) && echo klipper,mainsail || echo klipper)"
+  ((mainsail)) && env_set MOONRAKER_BIND 0.0.0.0
+  say "klipper: forge.cfg, moonraker.conf and printer.cfg ($klipper) -> klipper/"
+  if ((dry)); then echo "    [dry run] copy deploy/klipper files"
+  else
+    kd=$(q "$dir")/klipper
+    remote "mkdir -p $kd"
+    remote "cat > $kd/forge.cfg" < "$repo/deploy/klipper/config/forge.cfg"
+    remote "test -f $kd/moonraker.conf || cat > $kd/moonraker.conf" < "$repo/deploy/klipper/config/moonraker.conf"
+    if remote "test -f $kd/printer.cfg"; then say "klipper/printer.cfg kept (it holds your calibration)"
+    else remote "cat > $kd/printer.cfg" < "$repo/deploy/klipper/printers/$klipper.cfg"; fi
+  fi
 fi
 if [[ -n $config ]]; then
   say "config: $config -> config/forge.yaml"

@@ -48,7 +48,8 @@ class RemoteHostBackend(PrinterBackend):
         """Refresh self.status from the host."""
         raise NotImplementedError
 
-    async def _command(self, text: str) -> None:
+    async def _command(self, text: str) -> list[str] | None:
+        """Run one command on the host; returns the printer's replies when the host relays them."""
         raise NotImplementedError
 
     # ------------------------------------------------------------------ PrinterBackend
@@ -82,8 +83,11 @@ class RemoteHostBackend(PrinterBackend):
             raise PrinterError("The printer is not connected", 409)
         if not quiet:
             self.on_log("tx", text)
-        await self._command(text)
-        return []
+        replies = list(await self._command(text) or [])
+        if not quiet:
+            for reply in replies:
+                self.on_log("rx", reply)
+        return replies
 
     # ------------------------------------------------------------------ helpers
     async def request(self, method: str, path: str, *, allow: tuple[int, ...] = (), **kwargs: Any) -> httpx.Response:

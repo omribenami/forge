@@ -24,13 +24,13 @@ printer:
   bed: {x: 235, y: 235, z: 270}     # build volume, mm
   octoprint_url: ""                 # backend octoprint
   octoprint_api_key_file: ""
-  moonraker_url: ""                 # backend moonraker (Klipper)
+  moonraker_url: ""                 # backend moonraker (Klipper); the bundled stack: http://moonraker:7125
   simulator_speed: 50               # backend simulator: time multiplier
 
 slicer:
   binary: prusa-slicer
   profiles_dir: /app/profiles       # the image ships profiles/ here; outside Docker: profiles
-  default_profile: biqu-b1          # profiles/<id>.ini
+  default_profile: biqu-b1          # profiles/<id>.ini; on Klipper a *-klipper profile (biqu-b1-klipper)
 
 ai:                                 # any OpenAI-compatible chat completions API
   base_url: https://ai-gateway.vercel.sh/v1
