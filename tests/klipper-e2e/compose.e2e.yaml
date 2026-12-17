@@ -1,0 +1,17 @@
+# Overlay for the end-to-end test (tests/klipper-e2e/run.sh): a simulated board instead of a USB one.
+services:
+  simulavr:
+    image: ${SIMULAVR_IMAGE:-forge-test/simulavr:v0.14.0}
+    profiles: [klipper]
+    depends_on:
+      klipper-init:
+        condition: service_completed_successfully
+    # The simulated board's serial port is a pty: on the host's /dev/pts, like Klipper's /dev (test only)
+    privileged: true
+    volumes:
+      - /dev:/dev
+      - klipper-run:/opt/printer_data/run
+  klipper:
+    depends_on:
+      simulavr:
+        condition: service_started
