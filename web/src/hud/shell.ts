@@ -22,7 +22,7 @@ export class Shell {
   readonly topbar = h('header', { class: 'topbar' });
   readonly leftTabs = h('nav', { class: 'col-tabs' });
   readonly leftBody = h('div', { class: 'col-body' });
-  readonly left = h('aside', { class: 'col left' }, this.leftTabs, this.leftBody);
+  readonly left = h('aside', { class: 'col left' }, this.leftBody);
   readonly leftHandle = h('button', { class: 'left-handle', type: 'button', title: 'Parts & model' });
   readonly right = h('aside', { class: 'col right' });
   readonly sheetTabs = h('nav', { class: 'sheet-tabs' });
@@ -44,7 +44,7 @@ export class Shell {
 
   layout: Layout;
   panels = new Map<PanelKey, HTMLElement>();
-  leftTab: LeftTab = 'parts';
+  leftTab: LeftTab = 'model';
   sheetTab: SheetTab = 'parts';
   leftOpen: boolean;
   libraryOpen = false;
@@ -57,10 +57,10 @@ export class Shell {
   constructor(root: HTMLElement) {
     this.app = root;
     this.layout = computeLayout();
-    this.leftOpen = this.layout === 'pc' || (this.layout === 'tablet' && innerWidth >= 1400);
+    this.leftOpen = this.layout === 'pc' || (this.layout === 'tablet' && innerWidth >= 1280);
     root.classList.add('forge', 'no-anim');
     requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('no-anim')));
-    root.append(this.stage, this.fx, this.overlay, this.vpframe, this.readout, this.loading, this.topbar, this.left, this.leftHandle,
+    root.append(this.stage, this.fx, this.overlay, this.vpframe, this.readout, this.loading, this.topbar, this.leftTabs, this.left, this.leftHandle,
       this.right, this.sheet, this.vbDock, this.caption, this.feed, this.toasts, this.kioskStatus, this.libOverlay,
       this.attention, this.drop, this.boot);
     if (env.kiosk) root.classList.add('kiosk');
@@ -91,10 +91,11 @@ export class Shell {
 
   private buildTabs(): void {
     const t = (key: LeftTab, label: string) => h('button', { class: 'tab', type: 'button', dataset: { tab: key }, onclick: () => this.setLeftTab(key) }, label);
+    this.leftTabs.setAttribute('aria-label', 'Workshop tools');
     this.leftTabs.append(
-      t('parts', 'PARTS'), t('model', 'MODEL'), t('project', 'PROJECT'), t('playground', 'PLAY'),
-      h('button', { class: 'tab lib', type: 'button', title: 'Library', onclick: () => this.openLibrary(true) }, 'LIB ↗'),
-      h('button', { class: 'tab collapse', type: 'button', title: 'Hide panel', onclick: () => this.toggleLeft(false) }, '◂'),
+      h('button', { class: 'tab lib', type: 'button', onclick: () => this.openLibrary(true) }, '+ LIBRARY'),
+      t('model', 'MODEL & SLICE'), t('parts', 'PARTS'), t('playground', 'PLAYGROUND'), t('project', 'PROJECTS'),
+      h('button', { class: 'tab collapse', type: 'button', onclick: () => this.toggleLeft() }),
     );
     for (const [key, label] of SHEET_TABS) {
       this.sheetTabs.append(h('button', { class: 'tab', type: 'button', dataset: { tab: key }, onclick: () => this.setSheetTab(key) }, label));
@@ -191,7 +192,8 @@ export class Shell {
         }
       }
     }
-    for (const b of this.leftTabs.querySelectorAll<HTMLElement>('[data-tab]')) b.classList.toggle('on', b.dataset.tab === this.leftTab);
+    for (const b of this.leftTabs.querySelectorAll<HTMLElement>('[data-tab]')) b.classList.toggle('on', this.leftOpen && b.dataset.tab === this.leftTab);
+    this.leftTabs.querySelector('.collapse')!.textContent = this.leftOpen ? '◂ HIDE PANEL' : '▸ SHOW PANEL';
     for (const b of this.sheetTabs.querySelectorAll<HTMLElement>('[data-tab]')) b.classList.toggle('on', b.dataset.tab === this.sheetTab);
     for (const fn of this.layoutFns) fn(l);
     for (const fn of this.visFns) fn();
@@ -230,7 +232,7 @@ export class Shell {
     // projector: generous keystone/overscan margins; the band under the hologram is kept for captions
     if (env.projector) return { x: W * 0.08, y: H * 0.07, w: W * 0.84, h: H * 0.6 };
     if (env.kiosk) return { x: W * 0.04, y: H * 0.06, w: W * 0.92, h: H * 0.74 };
-    const top = this.topbar.getBoundingClientRect().bottom + 8;
+    const top = (this.layout === 'phone' ? this.topbar : this.leftTabs).getBoundingClientRect().bottom + 8;
     const vb = this.viewbar.getBoundingClientRect();
     if (this.layout === 'phone') {
       const bottom = (vb.height ? vb.top : this.stage.getBoundingClientRect().bottom) - 6;

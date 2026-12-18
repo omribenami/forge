@@ -2,6 +2,7 @@
 // version history and slicing (options → slice.progress ring → result with view/print).
 import { api, authUrl, errText } from '../net/api';
 import { store } from '../store';
+import type { Shell } from '../hud/shell';
 import { projectorUrl, type Commander } from '../commands';
 import type { GcodeFile, JobState, Model, Profile } from '../types';
 import { ago, armConfirm, clear, fmtDuration, fmtNum, h } from '../util';
@@ -9,7 +10,7 @@ import { btn, panel, Ring, type PanelRefs } from '../hud/widgets';
 
 type Notify = (l: 'info' | 'warn' | 'error', t: string) => void;
 
-export function buildModel(cmd: Commander, notify: Notify, reload: (id: string) => void): PanelRefs {
+export function buildModel(shell: Shell, cmd: Commander, notify: Notify, reload: (id: string) => void): PanelRefs {
   const p = panel('model', '02', 'MODEL', 'model');
   const empty = h('div', { class: 'empty' }, 'No model loaded.');
   const ident = h('div', { class: 'm-ident' });
@@ -48,10 +49,36 @@ export function buildModel(cmd: Commander, notify: Notify, reload: (id: string) 
       notify('info', 'View sent to connected projectors');
     } catch (e) { notify('error', errText(e)); }
   };
-  const projection = h('div', null, stage, h('div', { class: 'trow end' },
+  const indicator = h('span', { class: 'projector-count' });
+  const connection = h('p', { class: 'projector-note' });
+  const open = btn('PROJECTOR', () => {
+    shell.reveal('model');
+    projectionSection.open = true;
+    const scroller = shell.layout === 'phone' ? shell.sheetBody : shell.leftBody;
+    scroller.scrollTop = 0;
+    stage.focus({ preventScroll: true });
+  }, 'projector-launch');
+  open.append(indicator);
+  const placeButton = () => {
+    const host = shell.layout === 'phone' ? shell.topbar : shell.leftTabs;
+    if (open.parentElement !== host) host.append(open);
+  };
+  shell.onLayout(placeButton);
+  const send = btn('SEND TO PROJECTOR', () => void project(false), 'small primary');
+  store.displays.on(displays => {
+    const count = displays.filter(d => d.kind === 'projector').length;
+    indicator.textContent = String(count);
+    open.classList.toggle('connected', count > 0);
+    send.disabled = count === 0;
+    connection.textContent = count ? count + ' connected · sends to all projectors' : 'No projector connected. Open projector mode on the second screen or use Omarchy to wake it.';
+  });
+  const projection = h('div', { class: 'projector-options' }, connection,
+    h('a', { href: '/?display=projector&boot=0', target: '_blank', rel: 'noopener' }, 'OPEN PROJECTOR MODE ↗'),
+    stage, h('div', { class: 'trow end' },
     btn('OPEN IN TAB', () => void project(true), 'small ghost'),
-    btn('SEND TO PROJECTOR', () => void project(false), 'small')));
-  p.body.append(section('PROJECTOR', projection, false), empty, ident, section('ANALYSIS', analysis), section('TRANSFORM', tools), section('SLICE', slice), section('VERSIONS', versions, false));
+    send));
+  const projectionSection = section('PROJECTOR', projection);
+  p.body.append(projectionSection, empty, ident, section('ANALYSIS', analysis), section('TRANSFORM', tools), section('SLICE', slice), section('VERSIONS', versions, false));
 
   // ------------------------------------------------------------ transform tools
   let busy = false;

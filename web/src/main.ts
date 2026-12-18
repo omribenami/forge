@@ -181,7 +181,7 @@ buildViewbar(shell, viewer, commander, env.projector || env.kind === 'phone' ? {
 if (env.kiosk) buildKioskStatus(shell);
 else {
   shell.register('parts', buildParts(viewer, commander, notify).el);
-  shell.register('model', buildModel(commander, notify, (id) => void viewer.loadModel(id, { scan: true })).el);
+  shell.register('model', buildModel(shell, commander, notify, (id) => void viewer.loadModel(id, { scan: true })).el);
   shell.register('library', buildLibrary(shell, commander, notify).el);
   shell.register('printer', buildPrinter(notify).el);
   shell.register('job', buildJob(commander, notify).el);

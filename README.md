@@ -59,9 +59,9 @@ over USB, OctoPrint, or **Klipper**, which it can install and set up for you (se
 
 ### Manual controls
 
-Open **Model → Projector** to preview Playground, the plate, the selected toolpath, or a running print in a new tab. To drive a second screen, open `/?display=projector` there once, then choose **Send to projector**. This changes the view on every connected projector. Print starts remain separate.
+Choose **Projector** in the top toolbar to preview Playground, the plate, the selected toolpath, or a running print in a new tab. To drive a second screen, open `/?display=projector` there once, then choose **Send to projector**. This changes the view on every connected projector. Print starts remain separate.
 
-In **Library**, select files from a search result to start a project, upload a ZIP, or paste a model URL. **Project** also builds checklists from library models. Use **Edit parts** to correct quantities and progress. In **Play → Open workspace**, pick a surface on each part and use **Align faces** to move the selected reference. Check the twist around the joint before relying on the fit.
+In **Library**, select files from a search result to start a project, upload a ZIP, or paste a model URL. **Project** also builds checklists from library models. Use **Edit parts** to correct quantities and progress. In **Playground → Open workspace**, pick a surface on each part and use **Align faces** to move the selected reference. Check the twist around the joint before relying on the fit.
 
 ## How it fits together
 
