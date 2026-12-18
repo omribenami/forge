@@ -20,13 +20,15 @@
 #                          deploy/klipper/config/* and printers/PRINTER.cfg into <remote-dir>/klipper;
 #                          printer.cfg and moonraker.conf only when not there yet (docs/KLIPPER.md)
 #   --mainsail             with --klipper: also run the Mainsail web UI
+#   --spoolman             with --klipper: also run Spoolman and have Moonraker track filament use
 #   --no-start             install and build only
 #   --force                restart even while a print is running (the print would be lost)
 #   --dry-run              show what would be done
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-config="" build=auto tag="" start=1 force=0 dry=0 klipper="" mainsail=0
+restart=()
+config="" build=auto tag="" start=1 force=0 dry=0 klipper="" mainsail=0 spoolman=0
 secrets=() build_args=()
 
 die() { echo "install-remote: $*" >&2; exit 1; }
@@ -41,6 +43,7 @@ while (($#)); do
     --build-arg) build_args+=(--build-arg "${2:?--build-arg needs KEY=VALUE}"); shift 2 ;;
     --klipper) klipper=${2:?--klipper needs a printer (deploy/klipper/printers)}; shift 2 ;;
     --mainsail) mainsail=1; shift ;;
+    --spoolman) spoolman=1; shift ;;
     --no-start) start=0; shift ;;
     --force) force=1; shift ;;
     --dry-run) dry=1; shift ;;
@@ -54,6 +57,7 @@ host=${1:-}
 [[ $build =~ ^(auto|local|remote|none)$ ]] || die "--build must be auto, local, remote or none"
 [[ -z $config || -f $config ]] || die "no such config file: $config"
 ((mainsail == 0)) || [[ -n $klipper ]] || die "--mainsail needs --klipper"
+((spoolman == 0)) || [[ -n $klipper ]] || die "--spoolman needs --klipper"
 [[ -z $klipper || -f $repo/deploy/klipper/printers/$klipper.cfg ]] \
   || die "no printer config deploy/klipper/printers/$klipper.cfg"
 for s in "${secrets[@]}"; do
@@ -132,15 +136,24 @@ env_set() {
 }
 env_set FORGE_IMAGE "$tag"
 if [[ -n $klipper ]]; then
-  env_set COMPOSE_PROFILES "$( ((mainsail)) && echo klipper,mainsail || echo klipper)"
-  ((mainsail)) && env_set MOONRAKER_BIND 0.0.0.0
+  env_set COMPOSE_PROFILES "klipper$( ((mainsail)) && echo ,mainsail)$( ((spoolman)) && echo ,spoolman)"
   say "klipper: forge.cfg, moonraker.conf and printer.cfg ($klipper) -> klipper/"
   if ((dry)); then echo "    [dry run] copy deploy/klipper files"
   else
     kd=$(q "$dir")/klipper
     remote "mkdir -p $kd"
+    # a running Klipper/Moonraker reads its config only when it starts: restart what changes
+    remote "cat $kd/forge.cfg 2>/dev/null" | cmp -s - "$repo/deploy/klipper/config/forge.cfg" \
+      || restart+=(klipper)
     remote "cat > $kd/forge.cfg" < "$repo/deploy/klipper/config/forge.cfg"
+    remote "cat $kd/mainsail-moonraker.conf 2>/dev/null" \
+      | cmp -s - "$repo/deploy/klipper/config/mainsail-moonraker.conf" || restart+=(mainsail)
+    remote "cat > $kd/mainsail-moonraker.conf" < "$repo/deploy/klipper/config/mainsail-moonraker.conf"
     remote "test -f $kd/moonraker.conf || cat > $kd/moonraker.conf" < "$repo/deploy/klipper/config/moonraker.conf"
+    if ((spoolman)) && ! remote "grep -q '^\\[spoolman\\]' $kd/moonraker.conf"; then
+      remote "cat >> $kd/moonraker.conf" < "$repo/deploy/klipper/config/moonraker-spoolman.conf"
+      restart+=(moonraker)
+    fi
     if remote "test -f $kd/printer.cfg"; then say "klipper/printer.cfg kept (it holds your calibration)"
     else remote "cat > $kd/printer.cfg" < "$repo/deploy/klipper/printers/$klipper.cfg"; fi
   fi
@@ -162,6 +175,11 @@ done
 ((start)) || { say "installed (not started): cd $dir && docker compose up -d"; exit 0; }
 say "starting"
 run remote "cd $(q "$dir") && docker compose up -d --remove-orphans"
+for svc in "${restart[@]}"; do
+  remote "docker inspect -f '{{.State.Running}}' forge-$svc 2>/dev/null | grep -q true" || continue
+  say "restarting $svc (its config changed)"
+  run remote "cd $(q "$dir") && docker compose restart $svc"
+done
 ((dry)) && exit 0
 for _ in $(seq 60); do
   status=$(remote 'docker inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" forge' 2>/dev/null || echo missing)

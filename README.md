@@ -123,6 +123,7 @@ git clone https://github.com/omribenami/forge.git && cd forge
 deploy/install.sh                                     # Marlin over USB, OctoPrint or Moonraker
 deploy/install.sh --klipper biqu-b1-skr-v1.4          # …or with Klipper + Moonraker bundled
 deploy/install.sh --klipper biqu-b1-skr-v1.4 --mainsail   # …plus the Mainsail web UI on :8485
+deploy/install.sh --klipper biqu-b1-skr-v1.4 --mainsail --spoolman   # …plus Spoolman (filament inventory) on :7912
 ```
 
 Then open **`http://<that-machine>:8484/`**.
@@ -212,7 +213,8 @@ computer Forge already runs on. On the same hardware you get:
 - **Pressure advance**: sharp corners, no blobs where a line starts or stops
 - **An adaptive bed mesh on every print**: probes only the area the print covers
 - **Exclude object**: cancel one failed part on a full plate and keep printing the rest
-- **Macros and plugins**: the whole Klipper ecosystem, plus [Mainsail](https://docs.mainsail.xyz/) if you want it
+- **Macros and plugins**: the whole Klipper ecosystem, plus [Mainsail](https://docs.mainsail.xyz/) and
+  [Spoolman](https://github.com/Donkie/Spoolman) (spool inventory, filament use per print) if you want them
 
 Forge bundles all of it. `--klipper <printer>` adds two containers (Klipper and Moonraker, from
 pinned [prind](https://github.com/mkuf/prind) images) next to Forge, and Forge talks to them:

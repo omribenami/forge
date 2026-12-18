@@ -15,6 +15,8 @@
 #   --klipper PRINTER    also run Klipper + Moonraker, with deploy/klipper/printers/PRINTER.cfg as
 #                        the first printer.cfg (--list-printers); Forge's backend becomes moonraker
 #   --mainsail           with --klipper: also run the Mainsail web UI (port 8485)
+#   --spoolman           with --klipper: also run Spoolman (filament spool inventory, port 7912)
+#                        and have Moonraker track filament use into it
 #   --image IMAGE        use a prebuilt Forge image instead of building one
 #   --build-arg K=V      passed to docker build; repeat for more
 #   --port PORT          Forge's port on the host (default 8484)
@@ -26,8 +28,9 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-dir=$HOME/forge klipper="" mainsail=0 image="" port="" start=1 force=0
+dir=$HOME/forge klipper="" mainsail=0 spoolman=0 image="" port="" start=1 force=0
 build_args=()
+restart=()          # running services whose config files this run changed
 
 die() { echo "install: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
@@ -43,6 +46,7 @@ while (($#)); do
     --dir) dir=${2:?--dir needs a directory}; shift 2 ;;
     --klipper) klipper=${2:?--klipper needs a printer (--list-printers)}; shift 2 ;;
     --mainsail) mainsail=1; shift ;;
+    --spoolman) spoolman=1; shift ;;
     --image) image=${2:?--image needs an image}; shift 2 ;;
     --build-arg) build_args+=(--build-arg "${2:?--build-arg needs KEY=VALUE}"); shift 2 ;;
     --port) port=${2:?--port needs a number}; shift 2 ;;
@@ -54,6 +58,7 @@ while (($#)); do
   esac
 done
 ((mainsail == 0)) || [[ -n $klipper ]] || die "--mainsail needs --klipper"
+((spoolman == 0)) || [[ -n $klipper ]] || die "--spoolman needs --klipper"
 printer_cfg=""
 if [[ -n $klipper ]]; then
   printer_cfg=$repo/deploy/klipper/printers/$klipper.cfg
@@ -109,7 +114,8 @@ cp "$repo/deploy/compose.yaml" "$dir/compose.yaml"
 
 profiles=""
 [[ -n $klipper ]] && profiles=klipper
-((mainsail)) && profiles=klipper,mainsail
+((mainsail)) && profiles+=,mainsail
+((spoolman)) && profiles+=,spoolman
 # .env: keep the user's other settings, replace the ones the installer owns
 env_file=$dir/.env
 touch "$env_file"
@@ -124,7 +130,6 @@ if [[ -n $profiles ]]; then set_env COMPOSE_PROFILES "$profiles"
 elif grep -q '^COMPOSE_PROFILES=' "$env_file"; then
   say "keeping COMPOSE_PROFILES=$(sed -n 's/^COMPOSE_PROFILES=//p' "$env_file") from .env"
 fi
-((mainsail)) && { grep -q '^MOONRAKER_BIND=' "$env_file" || set_env MOONRAKER_BIND 0.0.0.0; }
 
 config=$dir/config/forge.yaml
 if [[ ! -f $config ]]; then
@@ -144,8 +149,17 @@ fi
 if [[ -n $klipper ]]; then
   kdir=$dir/klipper
   mkdir -p "$kdir"
+  cmp -s "$repo/deploy/klipper/config/forge.cfg" "$kdir/forge.cfg" || restart+=(klipper)
   cp "$repo/deploy/klipper/config/forge.cfg" "$kdir/forge.cfg"
+  cmp -s "$repo/deploy/klipper/config/mainsail-moonraker.conf" "$kdir/mainsail-moonraker.conf" \
+    || restart+=(mainsail)
+  cp "$repo/deploy/klipper/config/mainsail-moonraker.conf" "$kdir/mainsail-moonraker.conf"
   [[ -f $kdir/moonraker.conf ]] || cp "$repo/deploy/klipper/config/moonraker.conf" "$kdir/moonraker.conf"
+  if ((spoolman)) && ! grep -q '^\[spoolman\]' "$kdir/moonraker.conf"; then
+    say "klipper/moonraker.conf: + [spoolman]"
+    cat "$repo/deploy/klipper/config/moonraker-spoolman.conf" >> "$kdir/moonraker.conf"
+    restart+=(moonraker)
+  fi
   if [[ -f $kdir/printer.cfg ]]; then
     say "klipper/printer.cfg is kept as it is (it holds your calibration)"
   else
@@ -172,6 +186,12 @@ fi
 ((start)) || { say "installed (not started): cd $dir && docker compose up -d"; exit 0; }
 say "starting"
 (cd "$dir" && docker compose up -d --remove-orphans)
+# config files are bind-mounted: a running Klipper/Moonraker only reads them when it starts
+for svc in "${restart[@]}"; do
+  [[ $(docker inspect -f '{{.State.Running}}' "forge-$svc" 2>/dev/null) == true ]] || continue
+  say "restarting $svc (its config changed)"
+  (cd "$dir" && docker compose restart "$svc")
+done
 status=missing
 for _ in $(seq 60); do
   status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' forge 2>/dev/null || echo missing)
@@ -188,4 +208,5 @@ say "Forge is up: http://$(hostname):${port:-8484}/"
 if [[ -n $klipper ]]; then
   say "Klipper: docker logs forge-klipper   (until the board is flashed it reports no MCU)"
   ((mainsail)) && say "Mainsail: http://$(hostname):$(sed -n 's/^MAINSAIL_PORT=//p' "$env_file" | grep . || echo 8485)/"
+  ((spoolman)) && say "Spoolman: http://$(hostname):$(sed -n 's/^SPOOLMAN_PORT=//p' "$env_file" | grep . || echo 7912)/"
 fi
