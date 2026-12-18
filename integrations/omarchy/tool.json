@@ -214,7 +214,7 @@
       },
       "profile": {
         "type": "string",
-        "description": "For slice: a profile id from profiles (default the printer's)."
+        "description": "For slice use a printer profile id from profiles or omit. For supports use settings.supports=true, never profile=support."
       },
       "settings": {
         "type": "object",

@@ -1826,6 +1826,10 @@ def op_projection(api, args, cfg):
         return {"review": review_summary(state), "note": "Final stage. Return to Playground for a new review."}
     step = {"playground": "plate", "plate": "sliced", "sliced": "live"}[stage]
     pending = state.get("approval") or {}
+    if args.get("approval_id") and "step" not in args:
+        if args["approval_id"] != pending.get("id"):
+            raise Fail("Unknown projection approval. Request this step again")
+        args = {**args, "step": pending["step"]}
     if (args.get("confirmed") is True and pending and not args.get("approval_id")
             and args.get("step", pending.get("step")) == pending.get("step")):
         # A plain yes to the question just asked (phone 2026-12-13 01:01: she
@@ -1863,8 +1867,9 @@ def op_projection(api, args, cfg):
         job = api.get("/jobs/current") or {}
         if (not job.get("id") or job.get("gcode_id") != state["gcode_id"]
                 or job.get("state") not in ("starting", "printing", "paused", "pausing", "resuming")):
-            return {"review": review_summary(state), "note": "No matching active job. Stay on the slice. "
-                    "Only if printing is requested, use print with this exact gcode_id and its separate bed-clear confirmation."}
+            return {"review": review_summary(state), "changed": False,
+                    "note": "No matching active job. No new slice or projector change. "
+                            "To re-slice with supports use projection step sliced and settings {supports: true}."}
         question = f"Show live progress of the running print of {title} on the projector?"
         options = {"job_id": job["id"]}
     if step == "sliced" and options:
@@ -1908,6 +1913,12 @@ def op_show(api: Forge, args: dict, cfg: dict):
         # A named model must not silently turn into an empty HUD.
         mid = _match_model_title(api.get("/models") or [], str(args["query"]))
     explicit = any(args.get(k) not in (None, "") for k in ("model_id", "gcode_id", "query", "result", "source", "id"))
+    if not explicit and targets == ["phone"]:
+        review = review_state()
+        if review.get("stage") == "sliced" and review.get("gcode_id"):
+            check_version(api, review)
+            mid, gid = review["model_id"], review["gcode_id"]
+            explicit = True
     if not explicit and targets == ["projector"]:
         if review := review_state():
             check_version(api, review)
@@ -1937,10 +1948,10 @@ def op_show(api: Forge, args: dict, cfg: dict):
             raise Fail("Choose a library model to begin projector review")
         return begin_review(api, cfg, mid)
     live = _shows_running_print(api, args, mid, gid)
-    if mid or gid:   # displays that already show Forge switch at once
+    if (mid or gid) and targets != ["phone"]:   # a phone preview is private
         api.post("/viewer/command", {"cmd": "load_gcode" if gid else "load_model",
                                      "args": {"gcode_id": gid} if gid else {"model_id": mid}, "target": "all"})
-    if live:
+    if live and targets != ["phone"]:
         api.post("/viewer/command", {"cmd": "live", "args": {}, "target": "all"})
     shown, pending, failed, link = {}, {}, {}, ""
     pg = bool(args.get("playground"))
@@ -2106,6 +2117,14 @@ def main() -> int:
             else:
                 # No display was requested. Resolve the model without replacing a shared assembly.
                 operation = args["operation"] = "model"
+    if operation in ("slice", "projection") and not args.get("approval_id"):
+        if str(args.get("profile", "")).strip().casefold() in ("support", "supports"):
+            settings = args.get("settings") or {}
+            if not isinstance(settings, dict) or settings.get("supports", True) is not True or args.get("supports", True) is not True:
+                print("forge: use settings.supports true or false and a printer profile from profiles")
+                return 1
+            args.pop("profile")
+            args["settings"] = {**settings, "supports": True}
     handler = OPERATIONS.get(operation)
     if handler is None:
         print(f"forge: unknown operation {operation!r}; one of: {', '.join(OPERATIONS)}")
