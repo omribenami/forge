@@ -79,6 +79,10 @@ Use `export_stl` with `model_id` to save a local copy. When the user requests Fl
 
 ### Install
 
+Run these commands from `integrations/omarchy/` in the Forge checkout on the machine running
+[Omarchy AI](https://github.com/omribenami/Omarchy-AI#readme). For local mesh checks, make
+Blender available to the tool.
+
     dir=~/.config/omarchy-ai/tools/_drafts/forge
     mkdir -p "$dir" && cp tool.json run test fit_blender.py "$dir"/ && cp config.example.json "$dir/config.json"
     $EDITOR "$dir/config.json"                        # forge_url, Home Assistant, displays
@@ -91,6 +95,56 @@ Use `export_stl` with `model_id` to save a local copy. When the user requests Fl
 `./test` runs the tool against a fake Forge, a fake Home Assistant, a fake fluxd and fake desktop
 launchers; it reaches nothing real. `FORGE_TOOL_DRY_RUN=1` makes `show`/`hide` only report what they
 would do.
+
+### Optional Codex modeling
+
+The installed tool works on its own. To delegate modeling to Codex, sign in to the Codex CLI
+on the Omarchy AI host and create either or both brief files below. Omarchy AI reads them
+from `~/.config/omarchy-ai/` by default. If a brief is absent, the corresponding calls
+go directly to Forge. Running `./run` yourself also bypasses the handoff.
+
+**Access:** Omarchy AI runs Codex missions with `--yolo`, which bypasses the Codex sandbox
+and approval prompts. Enable this only on a trusted host. Keep credentials out of the briefs.
+
+To use Astra 6.3 when available to your account, set the following in Omarchy AI’s
+`config.yaml`. These settings apply to all Codex missions. Omit them to use the CLI defaults.
+
+```yaml
+codex_model: gpt-6.3-astra
+codex_reasoning_effort: medium
+```
+
+**`forge-design-brief.md`** handles `design`, `generate` and `edit_design`. For example,
+
+```text
+Design or revise {name} using the request below. The latest correction takes priority.
+{request}
+
+Inspect the source and mating parts in millimeters. Keep approved interfaces unchanged.
+Save a new revision with editable source, STL and an assembled preview. Check wall
+thickness, bed fit and the insertion path. Use ~/.config/omarchy-ai/tools/forge/run
+with JSON on stdin to import and analyze the revision. Return its model ID, file paths,
+measurements and unresolved risks. Do not start a print.
+```
+
+**`forge-fit-brief.md`** handles Playground assembly and fit requests. For example,
+
+```text
+Request: {request}
+Proposed Playground call: {call}
+
+Use ~/.config/omarchy-ai/tools/forge/run with JSON on stdin. Verify the model IDs,
+versions and roles before positioning the real meshes. Measure clearance, contact,
+retention and interference along the insertion path. If asked to show the assembly,
+verify the requested screen displays that revision. Report missing evidence.
+Leave the printable models unchanged and do not start a print.
+```
+
+These examples assume the default tool location. Adapt the paths and add your printer’s
+build volume, nozzle size and materials. Keep the filled brief within 4,000 characters.
+Omarchy AI trims conversation history first. Use double braces for literal JSON in templates.
+See the [handoff implementation](https://github.com/omribenami/Omarchy-AI/blob/main/src/omarchy_ai/execution/forge_missions.py)
+for the exact operations and placeholders.
 
 ## The bridge
 

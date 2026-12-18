@@ -288,10 +288,17 @@ Endpoints, events and viewer commands: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.
 
 ## Assistants
 
-[integrations/omarchy](integrations/omarchy/README.md) has a tool and a skill for the Omarchy voice
-assistant. It can design, find, show on any display, turn/explode/zoom by voice, slice, print after
-you confirm, and answer the printer's questions. It also has a bridge service that brings Forge's
-questions, with the camera photo, to your phone and into an open conversation.
+[Omarchy AI](https://github.com/omribenami/Omarchy-AI#what-it-does) can control Forge by voice
+or text. [Install the tool and skill](integrations/omarchy/README.md#install) to search the library,
+show a model on a projector, preview a slice or send an STL to your phone through Flux.
+The optional [bridge](integrations/omarchy/README.md#the-bridge) sends printer questions and
+camera photos to your phone so you can reply from the conversation.
+
+For a custom part, try *“Show the controller seated in the mount. Keep the mounting holes
+and move the retaining tabs inward.”* With [Codex modeling enabled](integrations/omarchy/README.md#optional-codex-modeling),
+Omarchy AI can delegate the revision and check the assembly against the controller mesh.
+A virtual fit check cannot establish how much weight the printed part will hold.
+Starting a print requires a separate confirmation in Omarchy AI.
 
 ---
 
