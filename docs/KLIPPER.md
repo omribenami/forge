@@ -125,6 +125,15 @@ and parks the head (the `PAUSE` macro). Forge sees the pause with the sensor emp
 to a touchscreen (BIGTREETECH TFTs) must move to the board's E0DET/filament header: the screen's
 touch mode does not run with Klipper.
 
+## Spoolman (filament inventory)
+
+`install.sh --klipper <printer> --spoolman` also runs [Spoolman](https://github.com/Donkie/Spoolman)
+(compose profile `spoolman`, `http://<host>:7912/`, `SPOOLMAN_PORT`) and adds a `[spoolman]`
+section to `klipper/moonraker.conf`, so Moonraker deducts the filament each print uses from the
+active spool. Add your spools in Spoolman's web page, then pick the loaded one in Mainsail (its
+Spoolman panel) or with `SET_ACTIVE_SPOOL ID=<n>` (`CLEAR_ACTIVE_SPOOL` stops tracking). Spoolman's
+data stays in the `spoolman-data` volume across updates.
+
 ## Displays
 
 BIGTREETECH TFTs work in their 12864 emulation mode ("Marlin mode", picked from the screen's mode
@@ -134,18 +143,20 @@ emulated ST7920 over the EXP1/EXP2 ribbon cables. Forge's HUD, Mainsail (`--main
 ## Layout
 
     ~/forge/
-      compose.yaml          COMPOSE_PROFILES=klipper[,mainsail] in .env adds the services below
+      compose.yaml          COMPOSE_PROFILES=klipper[,mainsail][,spoolman] in .env adds the services below
       klipper/printer.cfg   yours: pins, limits, calibration (SAVE_CONFIG writes here)
       klipper/forge.cfg     Forge's macros (refreshed by the installer; override in printer.cfg)
-      klipper/moonraker.conf
+      klipper/moonraker.conf  yours (kept on updates; --spoolman appends [spoolman])
+      klipper/mainsail-moonraker.conf  Mainsail's pass-through to Moonraker (refreshed)
 
 | Service | Image | Reach |
 |---|---|---|
 | `klipper` | `mkuf/klipper:v0.14.0` ([prind](https://github.com/mkuf/prind)) | the board over USB (`/dev/serial/by-id`, hot-pluggable) |
 | `moonraker` | `mkuf/moonraker:v0.11.0` | Forge at `http://moonraker:7125`; the host at `127.0.0.1:7125` (`MOONRAKER_BIND`, `MOONRAKER_PORT`) |
-| `mainsail` | `ghcr.io/mainsail-crew/mainsail:v2.19.0` | `http://<host>:8485` (`MAINSAIL_PORT`); needs `MOONRAKER_BIND=0.0.0.0` |
+| `mainsail` | `ghcr.io/mainsail-crew/mainsail:v2.19.0` | `http://<host>:8485` (`MAINSAIL_PORT`); passes Moonraker's API through on the same port |
+| `spoolman` | `ghcr.io/donkie/spoolman:0.27.1` | `http://<host>:7912` (`SPOOLMAN_PORT`); Moonraker at `http://spoolman:8000` |
 
-Images are pinned; `KLIPPER_IMAGE`, `MOONRAKER_IMAGE`, `MAINSAIL_IMAGE` in `.env` override them
+Images are pinned; `KLIPPER_IMAGE`, `MOONRAKER_IMAGE`, `MAINSAIL_IMAGE`, `SPOOLMAN_IMAGE` in `.env` override them
 (rebuild the firmware for another Klipper version).
 
 ## Tests

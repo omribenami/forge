@@ -12,7 +12,9 @@
 # Forge, with printer.backend: moonraker and printer.moonraker_url: http://moonraker:7125 in
 # forge.yaml; ./klipper holds printer.cfg, forge.cfg and moonraker.conf (deploy/klipper/, and
 # docs/KLIPPER.md for flashing the board). `COMPOSE_PROFILES=klipper,mainsail` adds the Mainsail web UI
-# (MAINSAIL_PORT, default 8485; it needs MOONRAKER_BIND=0.0.0.0 so browsers reach Moonraker).
+# (MAINSAIL_PORT, default 8485); it reaches Moonraker through its own port, so Moonraker's stays local.
+# Profile "spoolman" adds Spoolman (filament spool inventory; SPOOLMAN_PORT, default 7912), which
+# Moonraker tracks usage into when moonraker.conf has a [spoolman] section (install.sh --spoolman).
 # Needs Docker Compose 2.20 or later (optional depends_on).
 #
 # USB hotplug: a `devices:` entry is resolved once, when the container starts, so a printer that is
@@ -129,10 +131,27 @@ services:
     container_name: forge-mainsail
     profiles: [mainsail]
     restart: unless-stopped
+    volumes:
+      - ./klipper/mainsail-moonraker.conf:/etc/nginx/extra-conf.d/moonraker.conf:ro   # API -> moonraker
+    depends_on:
+      moonraker: {condition: service_started}
     ports:
       - "${MAINSAIL_PORT:-8485}:80"
 
+  spoolman:                         # optional filament spool inventory (profile "spoolman")
+    image: ${SPOOLMAN_IMAGE:-ghcr.io/donkie/spoolman:0.27.1}
+    container_name: forge-spoolman
+    profiles: [spoolman]
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-UTC}
+    volumes:
+      - spoolman-data:/home/app/.local/share/spoolman
+    ports:
+      - "${SPOOLMAN_PORT:-7912}:8000"
+
 volumes:
+  spoolman-data:
   klipper-run:                      # Klipper's API socket, shared with Moonraker
   klipper-gcodes:                   # files Forge uploads to Moonraker
   klipper-logs:
