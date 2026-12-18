@@ -11,7 +11,11 @@ services:
     volumes:
       - /dev:/dev
       - klipper-run:/opt/printer_data/run
+  # Own container names: the test runs next to a real install (forge-klipper, forge-moonraker).
   klipper:
+    container_name: forge-e2e-klipper
     depends_on:
       simulavr:
         condition: service_started
+  moonraker:
+    container_name: forge-e2e-moonraker

@@ -32,8 +32,8 @@ trap cleanup EXIT
 docker image inspect "${SIMULAVR_IMAGE:-forge-test/simulavr:v0.14.0}" >/dev/null 2>&1 \
   || die "no simulavr image (see the top of $0)"
 [[ -x $repo/.venv/bin/forge ]] || die "no .venv: uv sync --extra dev"
-for name in forge-klipper forge-moonraker; do
-  ! docker inspect "$name" >/dev/null 2>&1 || die "a container '$name' exists already (a real install?)"
+for name in forge-e2e-klipper forge-e2e-moonraker; do
+  ! docker inspect "$name" >/dev/null 2>&1 || die "a container '$name' exists already (an earlier run that was not cleaned up: docker rm -f $name)"
 done
 
 say "stack in $work"
@@ -53,7 +53,7 @@ for _ in $(seq 90); do
   sleep 2
 done
 if [[ $state != ready ]]; then
-  docker exec forge-klipper tail -40 /opt/printer_data/logs/klippy.log 2>/dev/null || true
+  docker exec forge-e2e-klipper tail -40 /opt/printer_data/logs/klippy.log 2>/dev/null || true
   die "Klipper is '$state'"
 fi
 
@@ -102,7 +102,7 @@ diagnose() {
   echo "--- last job:"; curl -s "$api/jobs?limit=1"; echo
   echo "--- Forge log (warnings):"; grep -v -E "httpx|GET /api|POST /api" "$work/forge.log" | tail -15
   echo "--- Klipper log (errors, shutdowns, commands):"
-  docker exec forge-klipper grep -v -E "^Stats|^Resetting prediction" /opt/printer_data/logs/klippy.log | tail -25 || true
+  docker exec forge-e2e-klipper grep -v -E "^Stats|^Resetting prediction" /opt/printer_data/logs/klippy.log | tail -25 || true
 }
 post() {     # post <path> [json]: fail loudly with the server's answer
   local code
