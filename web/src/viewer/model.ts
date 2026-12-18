@@ -2,7 +2,8 @@
 // per-part hologram/xray/solid/edge materials, staggered explode, dim/isolate/highlight fades, dimensions.
 import * as THREE from 'three';
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import type { Model, Part, ViewerMode } from '../types';
+import type { Model, Part, ViewerMode, PlaygroundTransform } from '../types';
+import { env } from '../env';
 import { HOLO_TINTS } from './shared';
 import { depthMaterial, hologramMaterial, lineMaterial, solidMaterial, xrayMaterial } from './materials';
 import { clamp, damp, easeInOutCubic } from '../util';
@@ -56,6 +57,7 @@ function isUnder(o: THREE.Object3D, ancestor: THREE.Object3D): boolean {
 
 export class ModelView {
   readonly root = new THREE.Group();
+  readonly assembly = new THREE.Group();
   readonly parts: PartView[] = [];
   readonly byId = new Map<string, PartView>();
   /** content-space (printer mm, Z up) bounds at explode 0 */
@@ -167,6 +169,8 @@ export class ModelView {
     this.computeExplode();
     if (this.triangles < EDGE_TRI_LIMIT) this.buildEdges();
     this.normalise();
+    this.root.add(this.assembly);
+    this.assembly.add(scene);
   }
 
   /** Explode travel: parts sharing a direction stack outward in order of how far they reach. */
@@ -232,6 +236,14 @@ export class ModelView {
     this.root.rotation.set(-Math.PI / 2, 0, 0);
     this.root.scale.setScalar(s);
     this.root.position.set(-this.center.x * s, 0.14 - this.bounds.min.z * s, this.center.y * s);
+    this.root.updateMatrixWorld(true);
+  }
+
+  setAssemblyTransform(t?: PlaygroundTransform): void {
+    this.assembly.position.fromArray(t?.position ?? [0, 0, 0]);
+    this.assembly.rotation.set(...(t?.rotation ?? [0, 0, 0]).map(THREE.MathUtils.degToRad) as [number, number, number]);
+    this.assembly.scale.setScalar(t?.scale ?? 1);
+    this.assembly.visible = t?.visible !== false;
     this.root.updateMatrixWorld(true);
   }
 
@@ -328,7 +340,7 @@ export class ModelView {
       for (const d of p.depth) d.visible = occlude;
       if (p.edges.length) {
         const wf = this.mode === 'wireframe';
-        for (const [mat, base] of [[p.line, wf ? 0.85 : 0.4], [p.lineHidden, wf ? 0.22 : 0.09]] as const) {
+        for (const [mat, base] of [[p.line, wf ? 0.85 : 0.4], [p.lineHidden, wf ? 0.22 : env.projector && env.playground ? 0.015 : 0.09]] as const) {
           const u = mat.uniforms;
           u.uDim.value = p.dim;
           u.uHighlight.value = p.hi;
@@ -349,15 +361,16 @@ export class ModelView {
   }
 
   anchorWorld(p: PartView, out = new THREE.Vector3()): THREE.Vector3 {
-    return out.copy(p.center).add(this.offset(p, false)).applyMatrix4(this.root.matrixWorld);
+    return out.copy(p.center).add(this.offset(p, false)).applyMatrix4(this.assembly.matrixWorld);
   }
 
   partWorldBox(p: PartView, atTarget: boolean): THREE.Box3 {
-    return p.box.clone().translate(this.offset(p, atTarget)).applyMatrix4(this.root.matrixWorld);
+    return p.box.clone().translate(this.offset(p, atTarget)).applyMatrix4(this.assembly.matrixWorld);
   }
 
   worldBounds(atTarget: boolean, onlyVisible = true): THREE.Box3 {
     const b = new THREE.Box3();
+    if (!this.assembly.visible) return b;
     for (const p of this.parts) {
       if (onlyVisible && p.visT < 0.5) continue;
       b.union(this.partWorldBox(p, atTarget));
@@ -421,7 +434,7 @@ export class ModelView {
       ls.raycast = () => {};
       this.dims = new THREE.Group();
       this.dims.add(ls);
-      this.root.add(this.dims);
+      this.assembly.add(this.dims);
     }
     this.dims.visible = true;
     const val = values || { x: this.size.x, y: this.size.y, z: this.size.z };
@@ -433,7 +446,7 @@ export class ModelView {
   }
 
   dimWorld(pos: THREE.Vector3, out = new THREE.Vector3()): THREE.Vector3 {
-    return out.copy(pos).applyMatrix4(this.root.matrixWorld);
+    return out.copy(pos).applyMatrix4(this.assembly.matrixWorld);
   }
 
   dispose(): void {

@@ -2,12 +2,12 @@
 // sliced cyan, printing pulsing, done green ✓, failed red), copies "2/3", per-item time/grams, totals and an
 // overall progress ring. Tap an item to load its model. The project of the shown model is the active one,
 // else the most recent. Also the one-line kiosk/projector summary under the spec dock.
-import { api, authUrl } from '../net/api';
+import { api, authUrl, errText } from '../net/api';
 import { store } from '../store';
 import type { Commander } from '../commands';
 import type { Project, ProjectItem } from '../types';
-import { add, clear, h } from '../util';
-import { panel, Ring, type PanelRefs } from '../hud/widgets';
+import { add, armConfirm, clear, h } from '../util';
+import { btn, panel, Ring, type PanelRefs } from '../hud/widgets';
 
 const ICON: Record<string, string> = { pending: '○', sliced: '◆', printing: '▶', done: '✓', failed: '✕', skipped: '–' };
 const WORD: Record<string, string> = {
@@ -65,7 +65,7 @@ export function projectUpdated(p: Project | { id: string; deleted: true }): void
   store.projects.set('deleted' in p && p.deleted ? rest : [p as Project, ...rest]);
 }
 
-export function buildProject(cmd: Commander): PanelRefs {
+export function buildProject(cmd: Commander, notify: (level: 'info' | 'error', text: string) => void): PanelRefs {
   const p = panel('project', '07', 'PROJECT', 'project');
   const pick = h('select', { class: 'inp pj-pick', title: 'Projects' });
   p.actions.append(pick);
@@ -74,9 +74,71 @@ export function buildProject(cmd: Commander): PanelRefs {
   const src = h('div', { class: 'pj-src' });
   const stats = h('div', { class: 'jstats pj-stats' });
   const list = h('ol', { class: 'pj-list' });
-  const empty = h('div', { class: 'empty' }, 'No print project yet. When a model comes as several files, ask Omarchy to start a project: she plans the parts and ticks them off as they print.');
+  const empty = h('div', { class: 'empty' }, 'Choose library models to track parts and quantities as they print.');
   const top = h('div', { class: 'pj-top' }, ring.el, h('div', { class: 'pj-side' }, title, src, stats));
-  p.body.append(empty, top, list);
+  const name = h('input', { class: 'inp wide', placeholder: 'Project title' });
+  const choices = h('div', { style: { maxHeight: '14em', overflow: 'auto' } });
+  const selected = new Set<string>();
+  store.models.on(models => {
+    for (const id of selected) if (!models.some(m => m.id === id)) selected.delete(id);
+    choices.replaceChildren(...models.map(m => h('label', { class: 'trow' },
+      h('input', { type: 'checkbox', checked: selected.has(m.id), onchange: (e: Event) => {
+        if ((e.target as HTMLInputElement).checked) selected.add(m.id);
+        else selected.delete(m.id);
+      } }), m.title)));
+  });
+  const create = btn('CREATE PROJECT', async () => {
+    if (!selected.size) return notify('error', 'Select at least one library model');
+    create.disabled = true;
+    try {
+      const pr = await api.post<Project>('/api/projects', { title: name.value.trim(), model_ids: [...selected] });
+      pinned = pr.id;
+      pinnedFor = shownModelId();
+      selected.clear();
+      choices.querySelectorAll('input').forEach(input => { input.checked = false; });
+      name.value = '';
+      form.open = false;
+      projectUpdated(pr);
+    } catch (e) { notify('error', errText(e)); }
+    finally { create.disabled = false; }
+  }, 'small primary');
+  const form = h('details', { class: 'sect' }, h('summary', null, 'NEW PROJECT'), name, choices, create);
+  const edit = h('details', { class: 'sect' }, h('summary', null, 'EDIT PARTS'));
+  const editor = h('div');
+  edit.append(editor);
+  let editing: Project | null = null;
+  edit.ontoggle = () => {
+    if (!edit.open || !editing) return;
+    const pr = editing;
+    clear(editor);
+    const path = '/api/projects/' + encodeURIComponent(pr.id);
+    for (const it of pr.items) {
+      const qty = h('input', { class: 'inp', type: 'number', min: 1, value: it.quantity, style: { width: '5em' } });
+      const done = h('input', { class: 'inp', type: 'number', min: 0, value: it.done_count, style: { width: '5em' } });
+      const note = h('input', { class: 'inp wide', value: it.note || '', placeholder: 'Part note' });
+      const state = h('select', { class: 'inp' }, ...Object.keys(WORD).map(key =>
+        h('option', { value: key, selected: key === it.status }, key)));
+      editor.append(h('b', null, itemName(it)), h('div', { class: 'trow' }, 'Copies', qty, 'Done', done), note,
+        h('div', { class: 'trow' }, state, btn('SAVE', async () => {
+          const changes = { quantity: qty.valueAsNumber, done_count: done.valueAsNumber, status: state.value, note: note.value };
+          const patch = Object.fromEntries(Object.entries(changes).filter(([k, v]) => v !== it[k as keyof ProjectItem]));
+          if (!Object.keys(patch).length) return;
+          try {
+            projectUpdated(await api.patch<Project>(path + '/items/' + it.n, patch));
+            edit.open = false;
+          } catch (e) { notify('error', errText(e)); }
+        }, 'small')));
+    }
+    const remove = btn('DELETE PROJECT', () => {}, 'small danger');
+    armConfirm(remove, 'KEEP MODELS & DELETE?', async () => {
+      try {
+        await api.del(path);
+        projectUpdated({ id: pr.id, deleted: true });
+      } catch (e) { notify('error', errText(e)); }
+    });
+    editor.append(remove);
+  };
+  p.body.append(form, empty, top, edit, list);
 
   let pinned: string | null = null;
   let pinnedFor: string | null = null;     // the shown model when the pick was made: a new model unpins
@@ -88,6 +150,9 @@ export function buildProject(cmd: Commander): PanelRefs {
     if (pinned && pinnedFor !== shownModelId()) pinned = null;
     const all = [...store.projects.value].sort((a, b) => recency(b) - recency(a));
     const pr = activeProject(pinned);
+    if (editing?.id !== pr?.id) edit.open = false;
+    editing = pr ?? null;
+    edit.hidden = !pr;
     empty.hidden = !!pr;
     top.hidden = list.hidden = !pr;
     pick.hidden = all.length < 2;

@@ -61,10 +61,11 @@ def test_hello_snapshot(client):
         hello = recv(ws)
         assert hello["type"] == "hello" and isinstance(hello["ts"], float)
         data = hello["data"]
-        assert set(data) == {"printer", "job", "viewer", "vision", "attention"}
+        assert set(data) == {"printer", "job", "viewer", "playground", "vision", "attention"}
         assert data["printer"]["backend"] == "simulator" and data["printer"]["state"] == "idle"
         assert data["job"] is None and data["attention"] == []
         assert data["viewer"]["mode"] == "hologram" and data["viewer"]["displays"] == []
+        assert data["playground"] == {"model_id": None, "name": None, "refs": []}
         assert {"enabled", "camera_id", "interval_s", "pause_threshold", "warn_threshold", "last"} <= set(data["vision"])
 
 
@@ -99,6 +100,25 @@ def test_displays_register_and_viewer_commands_reach_everyone(client):
     while client.get("/api/viewer/displays").json():
         assert time.monotonic() < deadline, "display not unregistered"
         time.sleep(0.02)
+
+
+def test_playground_set_over_ws(client):
+    with client.websocket_connect("/api/ws") as pc, client.websocket_connect("/api/ws") as tablet:
+        recv(pc), recv(tablet)
+        pc.send_json({"type": "playground.set",
+                      "data": {"refs": [{"shape": "controller", "position": [0, 0, 5]}]}})
+        for ws in (pc, tablet):
+            scene = frame_of(ws, "playground.state")
+            assert scene["refs"][0]["shape"] == "controller"
+            assert scene["refs"][0]["position"] == [0.0, 0.0, 5.0]
+        assert client.get("/api/playground").json()["scene"]["refs"][0]["shape"] == "controller"
+
+        pc.send_json({"type": "playground.set", "data": {"refs": [{"shape": "torus"}]}})
+        error = frame_of(pc, "error")
+        assert error["for"] == "playground.set" and "torus" in error["message"]
+
+        client.delete("/api/playground")
+        assert frame_of(tablet, "playground.state")["refs"] == []
 
 
 def test_terminal_log(client):

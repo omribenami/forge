@@ -1,5 +1,6 @@
 // Hologram-family shader materials. All share time/clip/scan uniforms (see shared.ts) by reference.
 import * as THREE from 'three';
+import { env } from '../env';
 import { revealPlane, sectionPlane, shared } from './shared';
 
 const HASH = /* glsl */ `
@@ -50,7 +51,7 @@ void main() {
   float grid = 1.0 - clamp(min(min(gq.x, gq.y), gq.z), 0.0, 1.0);
   float flick = 0.92 + 0.08 * h11(floor(uTime * 30.0));
   float facing = gl_FrontFacing ? 1.0 : 0.4;
-  float base = uFill * (0.035 + sl * 0.07 + grid * 0.07 + sweep * 0.26) + fres * 0.7;
+  float base = uFill * (${env.projector && env.playground ? '0.12 + 0.16 * max(0.0, dot(N, normalize(vec3(-0.5, 0.8, 0.4))))' : env.playground ? '0.10 + ndv * 0.035' : '0.035 + sl * 0.07 + grid * 0.07 + sweep * 0.26'}) + fres * 0.7;
   vec3 col = uColor * base * facing;
   // bright section cap line when cutting through the model
   float cut = step(uSectionY, uClipY) * smoothstep(clipY - 0.012, clipY, vW.y);

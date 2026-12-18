@@ -10,7 +10,7 @@ import type { Shell } from '../hud/shell';
 
 type Notify = (l: 'info' | 'warn' | 'error', t: string) => void;
 const SUGGEST = ['planetary gearbox', 'cable clip', 'headphone hook', 'calibration cube', 'fan duct'];
-const ACCEPT = '.stl,.3mf,.obj,.step,.stp';
+const ACCEPT = '.stl,.3mf,.obj,.step,.stp,.zip,.gcode';
 
 export function buildLibrary(shell: Shell, cmd: Commander, notify: Notify): PanelRefs {
   const p = panel('library', '03', 'LIBRARY', 'library');
@@ -67,9 +67,24 @@ export function buildLibrary(shell: Shell, cmd: Commander, notify: Notify): Pane
       const d = await api.get<SearchDetail>(`/api/models/search/${encodeURIComponent(hit.source)}/${encodeURIComponent(hit.id)}`);
       clear(detail);
       const files = h('ul', { class: 'files' });
+      const selected = new Set<number>();
+      const project = btn('START PROJECT', async () => {
+        if (!selected.size) return notify('warn', 'Select the files for this project');
+        project.disabled = true;
+        try {
+          await api.post('/api/projects', { source: hit.source, id: hit.id, files: [...selected] });
+          notify('info', 'Project created. Track imports in Project.');
+          shell.openLibrary(false);
+          if (shell.layout === 'phone') shell.setSheetTab('project');
+          else shell.setLeftTab('project');
+        } catch (e) { notify('error', errText(e)); }
+        finally { project.disabled = false; }
+      }, 'small');
       for (const f of d.files || []) {
         const b = btn('IMPORT', () => void importHit(hit, f.index, b), 'small primary');
-        files.append(h('li', null, h('span', null, f.name), h('small', null, fmtBytes(f.size)), b));
+        files.append(h('li', null, h('input', { type: 'checkbox', 'aria-label': 'Include ' + f.name,
+          onchange: (e: Event) => (e.target as HTMLInputElement).checked ? selected.add(f.index) : selected.delete(f.index) }),
+          h('span', null, f.name), h('small', null, fmtBytes(f.size)), b));
       }
       add(detail,
         h('div', { class: 'hd-top' },
@@ -77,7 +92,7 @@ export function buildLibrary(shell: Shell, cmd: Commander, notify: Notify): Pane
           h('div', null, h('b', null, d.title || hit.title), h('span', null, [hit.source.toUpperCase(), d.author || hit.author, d.license || hit.license].filter(Boolean).join(' · ')),
             d.url || hit.url ? h('a', { href: d.url || hit.url, target: '_blank', rel: 'noopener' }, '↗ OPEN SOURCE PAGE') : null)),
         d.description ? h('p', null, d.description) : null,
-        h('div', { class: 'hd-files' }, h('span', null, 'FILES'), files),
+        h('div', { class: 'hd-files' }, h('span', null, 'FILES'), files, project),
         h('div', { class: 'trow end' }, btn('IMPORT DEFAULT', () => void importHit(hit, undefined, null), 'ghost'), btn('CLOSE', () => { detail.hidden = true; }, 'ghost')),
       );
     } catch (e) {
@@ -111,13 +126,23 @@ export function buildLibrary(shell: Shell, cmd: Commander, notify: Notify): Pane
 
   // ------------------------------------------------------------ generate
   const prompt = h('textarea', { class: 'inp', rows: 3, placeholder: 'Describe a part… e.g. "a wall hook for a 30 mm broom handle, 4 mm screw holes"' });
+  const engine = h('select', { class: 'inp', 'aria-label': 'Design input' },
+    h('option', { value: 'auto' }, 'AI · automatic'),
+    h('option', { value: 'forma' }, 'AI · Forma'),
+    h('option', { value: 'openscad' }, 'AI · OpenSCAD'),
+    h('option', { value: 'forma-script' }, 'Forma script'),
+    h('option', { value: 'openscad-script' }, 'OpenSCAD script'));
+  engine.onchange = () => { prompt.placeholder = engine.value.endsWith('-script') ? 'Paste CAD source…' : 'Describe a part…'; };
   const genBtn = btn('◇ GENERATE', async () => {
     const text = prompt.value.trim();
     if (!text) return;
     genBtn.classList.add('busy');
     gen.classList.add('busy');
     try {
-      const m = await api.post<Model>('/api/models/generate', { prompt: text });
+      const m = await api.post<Model>('/api/models/generate', {
+        engine: engine.value === 'auto' ? undefined : engine.value.split('-')[0],
+        [engine.value.endsWith('-script') ? 'script' : 'prompt']: text,
+      });
       prompt.value = '';
       afterNewModel(m, `Generated "${m.title}"`);
     } catch (e) {
@@ -127,13 +152,26 @@ export function buildLibrary(shell: Shell, cmd: Commander, notify: Notify): Pane
       gen.classList.remove('busy');
     }
   }, 'primary');
-  const gen = h('div', { class: 'gen' }, prompt, h('div', { class: 'trow end' }, h('span', { class: 'gen-note' }, 'AI WRITES OPENSCAD · FORGE RENDERS IT'), genBtn));
+  const gen = h('div', { class: 'gen' }, prompt, h('div', { class: 'trow end' }, engine, genBtn));
 
   // ------------------------------------------------------------ upload
   const file = h('input', { type: 'file', accept: ACCEPT, hidden: true });
-  const drop = h('div', { class: 'dropzone' }, h('b', null, 'DROP STL / 3MF HERE'), h('span', null, 'or'), btn('BROWSE', () => file.click(), 'small'));
+  const drop = h('div', { class: 'dropzone' }, h('b', null, 'DROP MODEL / ZIP / G-CODE'), h('span', null, 'or'), btn('BROWSE', () => file.click(), 'small'));
   file.addEventListener('change', () => { if (file.files?.[0]) void upload(file.files[0]); file.value = ''; });
-  async function upload(f: File): Promise<void> {
+  const sourceUrl = h('input', { class: 'inp wide', type: 'url', placeholder: 'Model page or file URL' });
+  const importUrl = btn('IMPORT URL', async () => {
+    if (!sourceUrl.value.trim() || !sourceUrl.reportValidity()) return;
+    importUrl.disabled = true;
+    try {
+      const m = await api.post<Model>('/api/models/import', { url: sourceUrl.value.trim() });
+      afterNewModel(m, 'Imported ' + m.title);
+      sourceUrl.value = '';
+    } catch (e) { notify('error', errText(e)); }
+    finally { importUrl.disabled = false; }
+  }, 'small');
+  const archive = h('div');
+  async function upload(f: File, index?: number): Promise<void> {
+    clear(archive);
     if (/\.gcode$/i.test(f.name)) {
       try {
         const g = await api.upload<GcodeFile>('/api/gcode/upload', f);
@@ -146,7 +184,22 @@ export function buildLibrary(shell: Shell, cmd: Commander, notify: Notify): Pane
     drop.classList.add('busy');
     notify('info', `Uploading ${f.name} (${fmtBytes(f.size)})…`);
     try {
-      const m = await api.upload<Model>('/api/models/upload', f);
+      const path = '/api/models/upload' + (index === undefined ? '' : '?file_index=' + index);
+      const m = await api.upload<Model & { original_name?: string; other_files?: string[] }>(path, f);
+      if (m.original_name && m.other_files?.length) {
+        const names = [m.original_name, ...m.other_files].sort((a, b) =>
+          a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0);
+        const select = h('select', { class: 'inp wide', 'aria-label': 'Archive member' },
+          ...names.map((name, i) => h('option', { value: String(i), disabled: name === m.original_name }, name)));
+        archive.append(h('p', null, 'Imported ' + m.original_name), select,
+          btn('IMPORT ANOTHER PART', () => { if (select.value) void upload(f, Number(select.value)); }, 'small'));
+      }
+      if (m.other_files?.length) {
+        notify('info', 'Imported ' + m.original_name + '. Choose more parts under Upload.');
+        void refreshModels();
+        cmd.act('load_model', { model_id: m.id });
+        return;
+      }
       afterNewModel(m, `Uploaded "${m.title}"`);
     } catch (e) {
       notify('error', `Upload failed: ${errText(e)}`);
@@ -204,7 +257,7 @@ export function buildLibrary(shell: Shell, cmd: Commander, notify: Notify): Pane
   store.gcodes.on((list) => {
     clear(gl);
     if (!list.length) gl.append(h('li', { class: 'muted' }, 'No G-code yet.'));
-    for (const g of list.slice(0, 12)) {
+    for (const g of list) {
       const print = btn('PRINT', () => {}, 'mini primary');
       armConfirm(print, 'SURE?', async () => {
         try {
@@ -214,9 +267,19 @@ export function buildLibrary(shell: Shell, cmd: Commander, notify: Notify): Pane
         } catch (e) { notify('error', `Cannot start: ${errText(e)}`); }
       });
       print.addEventListener('click', (e) => e.stopPropagation());
+      const del = btn('✕', () => {}, 'mini danger', 'Delete G-code');
+      del.onclick = e => e.stopPropagation();
+      armConfirm(del, 'DEL?', async () => {
+        try {
+          await api.del('/api/gcode/' + encodeURIComponent(g.id));
+          await refreshGcodes();
+        } catch (e) { notify('error', errText(e)); }
+      });
       const li = h('li', null, h('i', { class: 'ph g' }, 'G'),
         h('div', null, h('b', null, g.name), h('small', null, `${g.layer_count ?? '--'} LAYERS · ${fmtDuration(g.est_seconds)} · ${g.filament_g ? `${Math.round(g.filament_g)} g` : '--'}`)),
-        print);
+        h('a', { class: 'mini', href: authUrl(`/api/gcode/${encodeURIComponent(g.id)}/file`),
+          download: g.name, title: 'Download G-code', onclick: (e: Event) => e.stopPropagation() }, '↓'),
+        print, del);
       li.addEventListener('click', () => {
         cmd.act('load_gcode', { gcode_id: g.id });
         if (shell.layout !== 'phone') shell.openLibrary(false);
@@ -232,7 +295,7 @@ export function buildLibrary(shell: Shell, cmd: Commander, notify: Notify): Pane
         suggest, status, detail, results),
       h('div', { class: 'lib-side' },
         h('div', { class: 'sub-h' }, 'GENERATE FROM TEXT'), gen,
-        h('div', { class: 'sub-h' }, 'UPLOAD'), drop, file,
+        h('div', { class: 'sub-h' }, 'UPLOAD'), drop, file, archive, sourceUrl, importUrl,
         h('div', { class: 'sub-h' }, 'MY MODELS'), mine,
         h('div', { class: 'sub-h' }, 'G-CODE'), gl)),
   );

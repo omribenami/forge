@@ -13,6 +13,7 @@ import { store } from '../store';
 import type { GcodeFile, GcodeLayer, Model, ViewerMode, ViewerState } from '../types';
 import { CameraRig } from './rig';
 import { ModelView, type PartView } from './model';
+import { RefsView } from './refs';
 import { ToolpathView } from './toolpath';
 import { Callouts, type CalloutItem, type Rect } from './callouts';
 import { Quality, type QualityLevel } from './quality';
@@ -41,6 +42,8 @@ export class Viewer {
   private standby: THREE.Group;
   model: ModelView | null = null;
   toolpath: ToolpathView | null = null;
+  /** Playground reference objects, mounted under the model's normalising root. */
+  readonly refs = new RefsView();
   mode: ViewerMode = 'hologram';
   explode = 0;
   annotate = false;
@@ -79,7 +82,7 @@ export class Viewer {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.05;
     this.renderer.localClippingEnabled = true;
-    this.renderer.setClearColor(env.projector ? 0x000000 : 0x02060b, 1);
+    this.renderer.setClearColor((env.projector || env.playground) ? 0x000000 : 0x02060b, 1);
     canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.lost = true; });
     canvas.addEventListener('webglcontextrestored', () => location.reload());
 
@@ -88,10 +91,15 @@ export class Viewer {
     if (env.projector) {
       this.rig.base = 2.2;
       this.rig.idleSpeed = 5;
-      this.rig.defaultPitch = 16;
-      this.rig.pitch = this.rig.tPitch = 16;
+      this.rig.defaultPitch = env.onPlate ? 42 : env.playground ? 32 : 16;
+      this.rig.pitch = this.rig.tPitch = this.rig.defaultPitch;
     }
     this.stage = new Stage({ projector: env.projector, particles: 600 });
+    if (env.onPlate) {
+      this.stage.base.visible = true;
+      this.stage.table.position.y = 0.135;
+    }
+    if (env.playground) this.stage.group.visible = false;   // the playground area shows no build plate
     this.scene.add(this.stage.group);
 
     this.scene.add(new THREE.HemisphereLight('#bfe8ff', '#0a1622', 0.35));
@@ -112,6 +120,8 @@ export class Viewer {
     this.resize();
     this.frameContent();
     this.rig.dist = this.rig.tDist;
+    store.printer.on(() => this.updateRange());
+    store.playground.on(() => this.syncRefs());
     requestAnimationFrame(this.loop);
   }
 
@@ -129,8 +139,8 @@ export class Viewer {
       this.composer = null;
       this.bloom = null;
     }
-    shared.uGain.value = l.bloom ? 1 : env.projector ? 1.45 : 1.25;
-    this.stage.setHalo(l.bloom ? 0.05 : env.projector ? 0.22 : 0.14);
+    shared.uGain.value = 0.65;
+    this.stage.setHalo(0);
     this.resize();
     this.emit();
   }
@@ -155,9 +165,9 @@ export class Viewer {
     const solid = this.mode === 'solid' && !!this.model?.root.visible;
     const path = this.pathVisible();
     const xray = this.mode === 'xray' && !path;
-    b.strength = solid ? 0.18 : path ? 0.55 : xray ? 0.7 : env.projector ? 1.1 : 0.85;
+    b.strength = solid ? 0.08 : path ? 0.18 : xray ? 0.22 : 0.25;
     b.radius = solid ? 0.3 : path ? 0.3 : 0.42;
-    b.threshold = solid ? 1.2 : path ? 0.62 : xray ? 0.4 : 0.3;
+    b.threshold = solid ? 1.2 : 0.85;
   }
 
   private ensureEnv(): void {
@@ -225,16 +235,30 @@ export class Viewer {
     return (this.mode === 'toolpath' || this.mode === 'live') && !!this.toolpath;
   }
 
+  /** Playground reference objects follow the loaded model (they inherit its normalisation). */
+  syncRefs(): void {
+    const scene = env.onPlate ? null : store.playground.value;
+    this.model?.setAssemblyTransform(!scene?.model_id || scene.model_id === this.model?.info.id
+      ? scene?.model_transform : undefined);
+    this.refs.sync(scene, this.model);
+  }
+
   /** World bounds of what is on the table (at the explode target when `atTarget`). */
   contentBounds(atTarget: boolean): THREE.Box3 {
     if (this.pathVisible()) return this.toolpath!.worldBounds();
-    if (this.model) return this.model.worldBounds(atTarget);
+    if (this.model) {
+      const bounds = this.model.worldBounds(atTarget);
+      this.refs.root.updateWorldMatrix(true, true);
+      for (const ref of this.refs.root.children) if (ref.visible) bounds.union(new THREE.Box3().setFromObject(ref));
+      if (!bounds.isEmpty()) return bounds;
+    }
     return new THREE.Box3().setFromCenterAndSize(new THREE.Vector3(0, 0.95, 0), new THREE.Vector3(1.4, 1.4, 1.4));
   }
 
   frameContent(opts: { keepAngles?: boolean } = {}): void {
     const b = this.contentBounds(true);
     if (b.isEmpty()) return;
+    if (env.onPlate) b.union(new THREE.Box3().setFromObject(this.stage.disc));
     const sph = b.getBoundingSphere(new THREE.Sphere());
     if (this.focusId && this.model && !this.pathVisible()) {
       const p = this.model.byId.get(this.focusId);
@@ -246,7 +270,69 @@ export class Viewer {
       }
     }
     this.rig.frameTo(sph.center, this.fitDistance(sph.radius), { fit: true });
+    if (env.onPlate) {
+      this.rig.target.copy(sph.center);
+      this.rig.dist = this.rig.fitDist;
+      this.camera.far = Math.max(300, this.rig.fitDist * 6);
+    }
+    this.fitCenter.copy(sph.center);
+    this.nextFit = 0;
     void opts;
+  }
+
+  private fitCenter = new THREE.Vector3();
+  private nextFit = 0;
+
+  // The enclosing sphere wastes most of a low-resolution screen on shallow parts.
+  // Measure the visible silhouette at the nominal fit distance so pan and zoom still work.
+  private fitProjection(now: number): void {
+    if ((!this.model && !this.toolpath) || this.focusId || (this.pathVisible() && !env.onPlate)) {
+      this.camera.zoom = 1;
+      this.applyViewOffset();
+      return;
+    }
+    if (now < this.nextFit) return;
+    this.nextFit = now + 100;
+    const c = this.canvasRect, f = this.freeRect;
+    const eye = this.camera.clone();
+    eye.clearViewOffset();
+    eye.zoom = 1;
+    eye.updateProjectionMatrix();
+    eye.position.set(0, 0, this.rig.fitDist).applyQuaternion(eye.quaternion).add(this.fitCenter);
+    eye.updateMatrixWorld();
+    const vp = eye.projectionMatrix.clone().multiply(eye.matrixWorldInverse);
+    const matrix = new THREE.Matrix4(), point = new THREE.Vector3();
+    const bounds = new THREE.Box2(), projected = new THREE.Vector2();
+    if (env.onPlate) {
+      const box = this.contentBounds(false).union(new THREE.Box3().setFromObject(this.stage.disc));
+      for (let i=0; i<8; i++) {
+        point.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y,
+          i & 4 ? box.max.z : box.min.z).applyMatrix4(vp);
+        bounds.expandByPoint(projected.set(point.x, point.y));
+      }
+    }
+    const roots = !env.onPlate && this.model ? [this.model.assembly, this.refs.root] : [];
+    for (const root of roots) {
+      root.updateWorldMatrix(true, true);
+      root.traverseVisible(mesh => {
+        if (!(mesh instanceof THREE.Mesh) || mesh.material.colorWrite === false) return;
+        const positions = mesh.geometry.getAttribute('position');
+        matrix.multiplyMatrices(vp, mesh.matrixWorld);
+        const step = Math.max(1, Math.ceil(positions.count / 6000));
+        for (let i = 0; i < positions.count; i += step) {
+          point.fromBufferAttribute(positions, i).applyMatrix4(matrix);
+          if (point.z < 1) bounds.expandByPoint(projected.set(point.x, point.y));
+        }
+      });
+    }
+    if (bounds.isEmpty()) return;
+    const size = bounds.getSize(new THREE.Vector2());
+    const center = bounds.getCenter(new THREE.Vector2());
+    const zoom = Math.min(8, 1.94 * f.w / (c.w * size.x), 1.94 * f.h / (c.h * size.y));
+    this.camera.zoom = zoom;
+    this.camera.setViewOffset(c.w, c.h,
+      c.w * (1 + center.x * zoom) / 2 - (f.x + f.w / 2 - c.x),
+      c.h * (1 - center.y * zoom) / 2 - (f.y + f.h / 2 - c.y), c.w, c.h);
   }
 
   private frameSoon(): void {
@@ -255,6 +341,13 @@ export class Viewer {
   }
 
   private updateRange(): void {
+    const bed = store.printer.value?.bed;
+    const content = this.pathVisible() ? this.toolpath : this.model;
+    if (bed && content) {
+      const previous = this.stage.table.scale.clone();
+      this.stage.setBed(bed.x, bed.y, content.scale);
+      if (env.onPlate && !previous.equals(this.stage.table.scale)) this.frameContent();
+    }
     const b = this.contentBounds(false);
     if (b.isEmpty()) return;
     shared.uMinY.value = b.min.y;
@@ -300,6 +393,7 @@ export class Viewer {
       const gltf = await new GLTFLoader().parseAsync(buf, '');
       if (seq !== this.loadSeq) return false;
       const sameModel = this.model?.info.id === info.id;
+      this.refs.unmount();   // the old root is disposed with the model; refs remount on the new one
       this.model?.dispose();
       const mv = new ModelView(gltf.scene, info);
       this.model = mv;
@@ -321,6 +415,7 @@ export class Viewer {
       } else this.focusId = null;
       this.applySection();
       this.updateRange();
+      this.syncRefs();
       this.frameContent();
       if (opts.scan !== false) this.scan();
       this.emit();
@@ -449,6 +544,10 @@ export class Viewer {
     const tp = this.toolpath;
     if (this.mode !== 'live' || !tp) return;
     const job = store.job.value;
+    if (env.review === 'live' && (job?.id !== env.params.get('job') || job?.gcode_id !== tp.meta.id)) {
+      tp.stopLive();
+      return;
+    }
     if (job && job.gcode_id && job.gcode_id !== tp.meta.id && this.pendingGcode !== job.gcode_id
         && !['done', 'cancelled', 'failed'].includes(job.state)) {
       void this.loadGcode(job.gcode_id, { mode: 'live' });
@@ -671,6 +770,12 @@ export class Viewer {
     this.emit();
   }
 
+  afterDraw: (() => void) | null = null;
+  drawScene(dt: number): void {
+    if (this.composer) this.composer.render(dt);
+    else this.renderer.render(this.scene, this.camera);
+  }
+
   pickAt(clientX: number, clientY: number): string | null {
     if (!this.model || !this.model.root.visible) return null;
     const c = this.canvasRect;
@@ -757,7 +862,7 @@ export class Viewer {
     this.lastRender = now;
     shared.uTime.value = (now / 1000) % 7200;
 
-    if (!env.reducedMotion) {
+    if (!env.reducedMotion && !env.review && !(env.projector && env.playground)) {
       if (now > this.glitchAt) {
         this.glitchUntil = now + 70 + Math.random() * 120;
         this.glitchAt = now + 4500 + Math.random() * 7000;
@@ -770,6 +875,7 @@ export class Viewer {
     }
     this.rig.update(dt, now);
     this.model?.update(dt, now);
+    if (env.projector && (env.playground || env.onPlate)) this.fitProjection(now);
     this.toolpath?.update(dt, now);
     if (this.standby.visible) {
       this.standby.rotation.y += dt * 0.35;
@@ -779,8 +885,12 @@ export class Viewer {
     this.updateScan(now);
     this.onFrame?.(dt, now);
 
-    if (this.composer) this.composer.render(dt);
-    else this.renderer.render(this.scene, this.camera);
+    this.drawScene(dt);
+    const capture = this.afterDraw;
+    this.afterDraw = null;
+    if (capture) {
+      try { capture(); } catch (error) { console.warn('Playground capture failed', error); }
+    }
 
     this.callouts.update(this.calloutItems(), this.camera, this.canvasRect, this.freeRect);
     this.quality.sample(dt, now);

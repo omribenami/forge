@@ -1,13 +1,13 @@
 {
   "name": "forge",
-  "description": "3D printing through Forge, the user's fabrication server: design parts (design, edit_design; Forma CAD), find models online (search, details, import), track multi-file prints (project_start, project, projects, project_update), change, explain and slice models, start, pause, resume or cancel prints, tune temperatures, fan and speed, watch the print by camera (snapshot, check), answer the printer's questions (attention, answer) and drive the 3D viewer (viewer) on the PC, wall tablet, projector or phone (show, hide); during a phone call results and models appear on the call screen. Follow the 3d-printing skill. Safety: print or heat only after the user said yes (confirmed true); cancel only when asked. When a model is on a screen, explode/rotate/zoom/label/hide supports are always a viewer call; say the view changed only after it answered ok. Slice as a 3D-printing expert (designer notes first; articulated: no supports, no brim) and act on check_first.",
+  "description": "Forge 3D printing. HY300Pro: show starts Playground. Use projection for each stage (plate, sliced, live); see step. Print requires separate explicit permission. Other capabilities: design parts (design, edit_design; Forma CAD), find models online (search, details, import), track multi-file prints (project_start, project, projects, project_update), change, explain and slice models, start, pause, resume or cancel prints, tune temperatures, fan and speed, watch the print by camera (snapshot, check), answer the printer's questions (attention, answer) and present/drive the 3D viewer on PC, wall tablet, HY300/HY300 Pro projector or phone (show, viewer). Compose a model with reference objects to preview the fit (playground). Follow the 3d-printing skill. Safety: print or heat only after yes (confirmed true); cancel only when asked. Never guess model_id/gcode_id: use exact ids from live context or query with show. Verify display before claiming success.",
   "parameters": {
     "type": "object",
     "properties": {
       "operation": {
         "type": "string",
         "enum": [
-          "status",
+          "status", "move",
           "attention",
           "answer",
           "search",
@@ -19,6 +19,7 @@
           "edit_design",
           "models",
           "model",
+          "export_stl",
           "analyze",
           "transform",
           "undo",
@@ -34,6 +35,8 @@
           "snapshot",
           "check",
           "viewer",
+          "projection",
+          "playground",
           "show",
           "hide",
           "project_start",
@@ -41,11 +44,11 @@
           "project",
           "project_update"
         ],
-        "description": "status: printer, job, open questions, camera watch, what the viewer shows. attention: the printer's open questions. answer: reply to one (action). search: models online (query); in a phone call their pictures appear numbered on the phone screen at once. details: one search result's files (source, id). import: add a model to the library (source+id, or url, or a local path). design: design a new part with Forma from a description (description, name). design_script: build a Forma-Pipe script written by you or a coding task (script or path). edit_design: change a designed part (model_id, instruction). generate: make a model with OpenSCAD instead (prompt). models: the library. model: one model with its parts. analyze: size, fit, time, filament, problems. transform: change a model (ops); undo: back one version. explain: name and explain each part. profiles: slicer profiles. slice: make G-code (model_id, profile, settings). gcodes: sliced files. print: start one (gcode_id; confirmed). pause/resume/cancel the current print. set: hotend, bed, fan_percent, speed_percent, flow_percent. snapshot: a camera photo. check: the vision model judges the print now. viewer: a command to the 3D viewer (cmd, args, target); cmd supports with args {on: false} hides the support structures (shown green in the sliced view), {on: true} shows them. show: open the 3D viewer on a display (target; model_id, gcode_id, or result N of the last search, or source+id: imported first). While the user talks on the phone, use target phone: it opens inside the call screen and the talk goes on. hide: take it off a display. project_start: plan a model that comes as several files (parts, versions, sizes) as a print project (result N or source+id; files; copies) or from library models (model_ids); Forge imports each file and ticks items off as prints finish. projects: every project with its progress. project: one project's checklist, next item and time/filament left (project_id, or query = words of its title; default the last one). project_update: correct one item by hand (n or item; status, quantity, done_count, note), e.g. the user already printed the tail."
+        "description": "projection: HY300Pro stages. Show the model first in Playground. Call projection without approval_id to ask before advancing to plate, then sliced, then matching running job live. Never start a print with projection. status: printer, job, open questions, camera watch, what the viewer shows. attention: the printer's open questions. answer: reply to one (action). search: models online (query); in a phone call their pictures appear numbered on the phone screen at once. details: one search result's files (source, id). import: add a model to the library (source+id, or url, or a local path). design: design a new part with Forma from a description (description, name). design_script: build a Forma-Pipe script written by you or a coding task (script or path). edit_design: change a designed part (model_id, instruction). generate: make a model with OpenSCAD instead (prompt). models: the library. model: one model with its parts. export_stl: save the library model locally by model_id for sharing. Use send_to_phone for requested Flux transfers. analyze: size, fit, time, filament, problems. transform: change a model (ops); undo: back one version. explain: name and explain each part. profiles: slicer profiles. slice: make G-code (model_id, profile, settings). gcodes: sliced files. print: start one (gcode_id; confirmed). pause/resume/cancel the current print. set: hotend, bed, fan_percent, speed_percent, flow_percent. snapshot: a camera photo. check: the vision model judges the print now. viewer: control an already-open 3D viewer (cmd, args, target); cmd supports with args {on: false} hides the support structures (shown green in the sliced view), {on: true} shows them. playground: view=multi sees current assembly. Read focus for selection and surface points. mate_points + ref_id joins them. inspect_mesh + model_id measures source planes. Check current pose with check_fit=true + ref_id. Move with ref_id + direction + distance_mm. target alone only opens a display. Otherwise compose the loaded model with reference objects (a wall, a magnet, a controller, another model) and preview the fit on every display; no scene = read the current scene and the shape catalog, scene = set it, clear = empty it, target = open that display in the playground area (the scene alone, no HUD chrome). show: open and present a model or live print preview on a display (target; model_id, gcode_id, query for an imported library model's title, result N of the last search, or source+id; leave out model_id/gcode_id while printing to show the live print preview). On the phone, use target phone (opens inside the call screen or sends a Flux link). On the HY300 / HY300 Pro projector, use target projector (never home_assistant or start_casting). hide: take it off a display. project_start: plan a model that comes as several files (parts, versions, sizes) as a print project (result N or source+id; files; copies) or from library models (model_ids); Forge imports each file and ticks items off as prints finish. projects: every project with its progress. project: one project's checklist, next item and time/filament left (project_id, or query = words of its title; default the last one). project_update: correct one item by hand (n or item; status, quantity, done_count, note), e.g. the user already printed the tail."
       },
       "query": {
         "type": "string",
-        "description": "For search: what to look for, in English (e.g. 'wall hook for 20 mm pipe'). For project/project_update: words of the project's title (e.g. 'shark')."
+        "description": "For search: what to look for, in English (e.g. 'wall hook for 20 mm pipe'). For show: words of an imported library model's title when model_id is not known. For project/project_update: words of the project's title (e.g. 'shark')."
       },
       "source": {
         "type": "string",
@@ -71,7 +74,7 @@
       },
       "path": {
         "type": "string",
-        "description": "For import: a local .stl/.3mf/.obj/.step/.scad file to upload. For design_script: a local Forma-Pipe script file instead of script."
+        "description": "For import: a local .zip/.stl/.3mf/.obj/.step/.scad file to upload. For design_script: a local Forma-Pipe script file instead of script."
       },
       "prompt": {
         "type": "string",
@@ -95,7 +98,7 @@
       },
       "model_id": {
         "type": "string",
-        "description": "The model (m_...) for model/analyze/transform/undo/edit_design/explain/slice, for show, or for print (its newest G-code)."
+        "description": "Exact model id (m_...) for model/export_stl/analyze/transform/undo/edit_design/explain/slice, show, or print (its newest G-code). Never invent one; for show by title, use query."
       },
       "ops": {
         "type": "array",
@@ -239,19 +242,25 @@
       },
       "gcode_id": {
         "type": "string",
-        "description": "For print and show: the sliced file (g_...)."
+        "description": "For print and show: exact sliced G-code id (g_...), never a .gcode filename. For projector use projection for stage changes."
       },
+      "playground": {
+        "type": "boolean",
+        "description": "For viewer load_model/load_gcode: keep a display in the floating assembly projection. Automatically preserved for a projector with an active playground scene."
+      },
+      "step": {"type":"string","enum":["status","playground","plate","sliced","live"],"description":"HY300Pro projection stage, in order playground, plate, sliced, live (live only for a running print). Omit to ask for the next step. From sliced, sliced again with new settings re-slices (e.g. supports, infill_percent). status reads the review. playground goes back to inspection."},
+      "approval_id": {"type":"string","description":"For projection only. After the user agrees to ask_user (or their latest words asked for exactly that step), call projection with confirmed=true; approval_id may be left out (the pending one is used). Single use. Never invent or reuse."},
       "confirmed": {
         "type": "boolean",
-        "description": "For print, heating with set, and cancel: true only after the user clearly said yes to exactly this. Without it the tool only returns the question to ask."
+        "description": "For projection, print, heating with set, and cancel: true only after the user clearly said yes to exactly this. Without it the tool only returns the question to ask."
       },
       "hotend": {
         "type": "number",
-        "description": "For set: nozzle target in °C (0 = off)."
+        "description": "For set: nozzle target in \u00b0C (0 = off)."
       },
       "bed": {
         "type": "number",
-        "description": "For set: bed target in °C (0 = off)."
+        "description": "For set: bed target in \u00b0C (0 = off)."
       },
       "fan_percent": {
         "type": "number",
@@ -382,6 +391,100 @@
           }
         }
       },
+      "view": {"type":"string","enum":["current","multi"],"description":"Playground visual inspection through Omarchy vision. Multi includes front/right/top without moving the live camera."},
+      "visual_question": {"type":"string","description":"What to look for in the Playground viewport, with view, mate_points, or to verify a relative move."},
+      "view_display": {"type":"string","enum":["pc","phone","tablet","projector"],"description":"Playground viewport to inspect, defaults to recently active selection."},
+      "mate_points": {"type":"boolean","description":"Only on explicit alignment request. Move ref_id to join picked A and B with opposing normals, then visually inspect. Read focus first."},
+      "check_fit": {"type": "boolean", "description": "Playground: true with ref_id uses Blender to measure static intersection with the primary model. Read only. Null volume means unknown, zero does not prove clearance."},
+      "inspect_mesh": {"type": "boolean", "description": "Playground: true with model_id measures STL bounds and plane landmarks before fitting."},
+      "ref_id": {"type": "string", "description": "Playground move: scene ref id, unique library model_id or base for primary. Read scene first."},
+      "direction": {"type": "string", "enum": ["left","right","front","back","up","down", "forward", "backward"], "description": "Playground fixed axes: left -X, right +X, front -Y, back +Y, up +Z, down -Z. Move syncs automatically, omit target."},
+      "delta_mm": {"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"Playground relative translation of ref_id in one edit. [right,back,up] mm. Forward is negative Y. Up 1 and forward 1 = [0,-1,1]. Never use library transform for placement."},
+      "distance_mm": {"type": "number", "description": "Positive relative move in mm with direction and ref_id."},
+      "scene": {
+        "type": "object",
+        "description": "For playground set: the scene to compose around the loaded model. {model_id, name, refs}. Use shape model with model_id for real parts. The controller shape is a generic proxy only. Each ref is a reference object: shape surface|box|cylinder|sphere|controller|model (see the catalog from a playground read); position [x,y,z] and rotation [x,y,z] (degrees) in the model's own space, printer millimetres, Z up, primary source origin, context models centred on their own bounds; scale; size [x,y,z] for surface/box; radius (and height for cylinder) for cylinder/sphere; model_id for shape model; plus optional label, color '#rrggbb', visible. Omitted fields take catalog defaults. Example: {\"refs\":[{\"shape\":\"controller\"},{\"shape\":\"cylinder\",\"radius\":6,\"height\":2,\"position\":[0,0,12],\"label\":\"magnet\"}]}. To move, rotate, resize or hide the PRIMARY model independently, set model_transform: {position:[x,y,z], rotation:[x,y,z], scale:1, visible:true}. Position is an offset in printer mm; rotation is XYZ Euler degrees about the source origin. Read the scene first and preserve other refs and transform values when editing. Ref positions are absolute in the primary source coordinate frame; context models are centred on their own bounds. Camera orbit uses operation viewer, cmd rotate/auto_rotate; it does not edit model rotation.",
+        "properties": {
+          "model_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "refs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "shape": {
+                  "type": "string",
+                  "enum": [
+                    "surface",
+                    "box",
+                    "cylinder",
+                    "sphere",
+                    "controller",
+                    "model"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "color": {
+                  "type": "string"
+                },
+                "visible": {
+                  "type": "boolean"
+                },
+                "position": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "rotation": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "scale": {
+                  "type": "number"
+                },
+                "size": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "radius": {
+                  "type": "number"
+                },
+                "height": {
+                  "type": "number"
+                },
+                "model_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "shape"
+              ]
+            }
+          }
+        }
+      },
+      "clear": {
+        "type": "boolean",
+        "description": "For playground: true empties the scene (removes every reference object)."
+      },
+      "playground": {
+        "type": "boolean",
+        "description": "For show and playground: true opens the display in the playground area \u2014 the composed scene alone, fullscreen, no HUD chrome."
+      },
       "target": {
         "type": "string",
         "enum": [
@@ -391,7 +494,7 @@
           "phone",
           "all"
         ],
-        "description": "For show/hide: which display (all = pc, tablet and phone; the projector only by name). For viewer: one display kind, default all."
+        "description": "For show/hide: which display (pc, tablet = wall tablet, projector = HY300 / HY300 Pro projector, phone, all = pc, tablet and phone; the projector only by name). For viewer: one display kind, default all."
       },
       "kiosk": {
         "type": "boolean",
@@ -432,7 +535,7 @@
         "items": {
           "type": "string"
         },
-        "description": "For project_start: library models (m_...) to group as a project instead of a search result."
+        "description": "For playground or show: two or more exact library ids, primary first. Reuses matching poses or replaces the scene with a side-by-side preview. Verify each model is the intended object first. For project_start: library models (m_...) to group as a project instead of a search result."
       },
       "project_id": {
         "type": "string",

@@ -368,6 +368,34 @@ function command(c) {
   return viewer;
 }
 
+// ------------------------------------------------------------------ playground
+const playgroundCatalog = [
+  { shape: 'surface', label: 'flat surface (wall, desk, plate)', size: [200, 200, 2] },
+  { shape: 'box', label: 'box', size: [40, 40, 40] },
+  { shape: 'cylinder', label: 'cylinder (magnet, boss, hole gauge)', radius: 10, height: 5 },
+  { shape: 'sphere', label: 'sphere (magnet, knob)', radius: 10 },
+  { shape: 'controller', label: 'game controller (fit proxy)' },
+  { shape: 'model', label: 'library model used as context' },
+];
+const playground = { model_id: null, name: null, refs: [] };
+function setPlayground(body) {
+  const data = body && typeof body === 'object' ? body : {};
+  if ('model_id' in data) playground.model_id = data.model_id || null;
+  if ('model_transform' in data) playground.model_transform = data.model_transform;
+  if ('name' in data) playground.name = data.name || null;
+  if ('refs' in data) playground.refs = (data.refs || []).map((r, i) => ({ ...r, id: r.id || 'r' + (i + 1) }));
+  publish('playground.state', playground);
+  return playground;
+}
+function clearPlayground() {
+  delete playground.model_transform;
+  playground.model_id = null;
+  playground.name = null;
+  playground.refs = [];
+  publish('playground.state', playground);
+  return playground;
+}
+
 // ------------------------------------------------------------------ websocket
 const clients = new Set();
 function publish(type, data) {
@@ -375,7 +403,8 @@ function publish(type, data) {
   for (const ws of clients) if (ws.readyState === 1) ws.send(frame);
 }
 function snapshot() {
-  return { printer: { ...printer, job }, job, viewer, vision, attention: attention.filter((a) => a.status === 'open') };
+  return { printer: { ...printer, job }, job, viewer, vision, attention: attention.filter((a) => a.status === 'open'),
+           playground: { ...playground, refs: playground.refs.map((r) => ({ ...r })) } };
 }
 
 // ------------------------------------------------------------------ http
@@ -679,6 +708,21 @@ route('GET', '/api/viewer/state', (req, res) => json(res, viewer));
 route('POST', '/api/viewer/command', (req, res, body) => json(res, command(body)));
 route('GET', '/api/viewer/displays', (req, res) => json(res, viewer.displays));
 
+let focus = null;
+let captureResponse;
+route('POST', '/api/playground/focus', (req,res,body) => { focus = body; json(res,{}); });
+route('POST', '/api/playground/capture', (req,res,body) => {
+  captureResponse = res;
+  publish('playground.capture', { ...body, key:'test' });
+});
+route('POST', '/api/playground/capture/test', (req,res,body) => {
+  json(captureResponse, {scene:playground, ...body});
+  json(res,{accepted:true});
+});
+route('GET', '/api/playground', (req, res) => json(res, { focus, scene: { ...playground, refs: playground.refs.map((r) => ({ ...r })) }, catalog: playgroundCatalog }));
+route('PUT', '/api/playground', (req, res, body) => json(res, setPlayground(body)));
+route('DELETE', '/api/playground', (req, res) => json(res, clearPlayground()));
+
 // mock-only triggers
 route('GET', '/mock/thumb/(\\d+)\\.jpg', (req, res, body, q, m) => send(res, 200, thumbJpeg(Number(m[1])), 'image/jpeg'));
 route('POST', '/mock/attention', (req, res, body) => {
@@ -766,6 +810,7 @@ server.on('upgrade', (req, socket, head) => {
       try { msg = JSON.parse(raw.toString()); } catch { return; }
       if (msg.type === 'hello') { display.kind = String(msg.display || 'unknown'); publish('viewer.state', viewer); }
       if (msg.type === 'viewer.command' && msg.data) command(msg.data);
+      if (msg.type === 'playground.set') setPlayground(msg.data);
     });
     ws.on('close', () => {
       clients.delete(ws);

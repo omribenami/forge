@@ -73,6 +73,13 @@ export class AttentionOverlay {
     });
   }
 
+  /** A requested model takes precedence over existing notices on this display only. */
+  dismissExisting(list: Attention[]): void {
+    for (const a of list) this.dismissed.add(a.id);
+    this.open = this.open.filter((a) => !this.dismissed.has(a.id));
+    this.render();
+  }
+
   /** attention.new from the server. */
   push(a: Attention): void {
     const list = store.attention.value.filter((x) => x.id !== a.id);

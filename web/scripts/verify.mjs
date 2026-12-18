@@ -82,6 +82,28 @@ function done(name, errors) {
 
 const want = (k) => !ONLY || ONLY.includes(k);
 
+// A model link must not be hidden behind historical completion notifications.
+if (want('projector')) {
+  await post('/mock/attention', { kind: 'done', title: 'Old completed print' });
+  await post('/mock/attention', { kind: 'print_failure', title: 'Old failure' });
+  const { ctx, page, errors } = await open('projector presentation', { width: 1280, height: 720 },
+    '?display=projector&kiosk=1&boot=0&model=m_gearbx01');
+  check('projector: explicit model hides old completion locally',
+    await page.locator('.attention-layer.show').count() === 0);
+  const notices = await (await fetch(BASE + '/api/attention')).json();
+  check('projector: old completion remains open on server',
+    notices.some((a) => a.title === 'Old completed print' && a.status === 'open'));
+  await post('/mock/attention', { kind: 'print_failure', title: 'New failure' });
+  await page.waitForSelector('.attention-layer.show');
+  check('projector: new failures still interrupt presentation', true);
+  await shot(page, 'projector-new-failure.png');
+  done('projector presentation', errors);
+  await ctx.close();
+  for (const a of await (await fetch(BASE + '/api/attention')).json()) {
+    if (a.status === 'open') await post('/api/attention/' + a.id + '/answer', { action: 'ignore' });
+  }
+}
+
 // ---------------------------------------------------------------- PC
 if (want('pc')) {
   const { ctx, page, errors } = await open('pc', { width: 1920, height: 1080 }, '?display=pc&quality=high&boot=0');
@@ -281,7 +303,7 @@ if (want('gestures')) {
   await ctx.grantPermissions(['camera']);
   await page.click('.tog.hands');
   let state = null;
-  for (let i = 0; i < 40 && !state; i++) {
+  for (let i = 0; i < 90 && !state; i++) {   // headless MediaPipe init can take 10s+ under load
     await sleep(500);
     state = await page.evaluate(() => {
       const b = document.querySelector('.hand-pip .hand-lbl b');

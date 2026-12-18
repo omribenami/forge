@@ -78,9 +78,26 @@ export function buildPrinter(notify: Notify): PanelRefs {
     h('div', { class: 'jog-wrap' }, pad, h('div', { class: 'steps' }, h('span', null, 'STEP mm'), ...stepBtns,
       btn('HOME XY', () => void call('/api/printer/home', { axes: 'XY' }, 'Home'), 'small ghost'))),
     fanS.el, speedS.el, flowS.el,
+    h('div', { class: 'trow' }, h('span', { class: 'tl' }, 'Z OFFSET'),
+      ...[-0.05, -0.01, 0.01, 0.05].map(z => btn((z > 0 ? '+' : '') + z + ' mm',
+        () => void call('/api/printer/babystep', { z_mm: z }, 'Z offset'), 'small ghost'))),
     h('div', { class: 'trow end' }, connectBtn, estop),
   );
 
+  const lines = h('textarea', { class: 'inp wide', rows: 3, placeholder: 'One G-code command per line' });
+  const reply = h('pre', { style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } });
+  const send = btn('SEND G-CODE', () => {}, 'small danger');
+  armConfirm(send, 'CONFIRM SEND', async () => {
+    const commands = lines.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (!commands.length) return;
+    send.disabled = true;
+    try {
+      const result = await api.post<{ results: unknown }>('/api/printer/gcode', { lines: commands });
+      reply.textContent = JSON.stringify(result.results, null, 2);
+    } catch (e) { reply.textContent = errText(e); }
+    finally { send.disabled = false; }
+  });
+  manual.append(h('details', { class: 'sect' }, h('summary', null, 'G-CODE CONSOLE'), lines, send, reply));
   p.body.append(stateEl, msg, hot.el, bed.el, h('div', { class: 'meters' }, fan.el, speed.el, flow.el), pos, manual);
 
   store.printer.on((pr) => {

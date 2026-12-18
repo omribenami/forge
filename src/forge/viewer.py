@@ -29,7 +29,7 @@ DEFAULT_CAMERA = {"yaw": 45.0, "pitch": 35.264, "distance": 1.0}
 MIN_DISTANCE, MAX_DISTANCE = 0.1, 10.0
 COMMANDS = frozenset({"load_model", "load_gcode", "live", "rotate", "set_view", "zoom", "explode", "focus_part",
                       "isolate_part", "show_all", "highlight_part", "layer", "mode", "auto_rotate", "annotate",
-                      "supports", "reset", "scan", "say"})
+                      "supports", "reset", "scan", "say", "project"})
 
 
 class ViewerCommandError(ValueError):
@@ -133,6 +133,8 @@ class ViewerHub:
             raise ViewerCommandError("target must be 'all', a display id or a display kind")
         if target != "all" and not any(target in (d["id"], d["kind"]) for d in self._displays.values()):
             raise ViewerCommandError(f"no display {target!r} is connected", 404)
+        if cmd == "project" and target != "projector":
+            raise ViewerCommandError("project requires target projector")
         args = await self._normalize(cmd, args)
         changed = target == "all" and self._apply(cmd, args)
         self.bus.publish("viewer.command", {"cmd": cmd, "args": args, "target": target})
@@ -141,6 +143,18 @@ class ViewerHub:
         return self.snapshot()
 
     async def _normalize(self, cmd: str, args: dict) -> dict[str, Any]:
+        if cmd == "project":
+            stage = _text(args, "stage")
+            if stage in ("playground", "plate"):
+                return {"stage": stage, **await self._normalize("load_model", args)}
+            if stage == "sliced":
+                return {"stage": stage, **await self._normalize("load_gcode", args)}
+            if stage == "live":
+                job = self.services.jobs.current()
+                if job and job.get("gcode_id") and job["state"] not in ("done", "failed", "cancelled"):
+                    return {"stage": stage, "job_id": job["id"], "gcode_id": job["gcode_id"]}
+                raise ViewerCommandError("No active print")
+            raise ViewerCommandError("Unknown projector view")
         if cmd == "load_model":
             return {"model_id": await self._existing("library", _text(args, "model_id"), "model")}
         if cmd == "load_gcode":

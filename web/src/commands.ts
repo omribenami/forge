@@ -7,6 +7,15 @@ import type { ViewerCommand, ViewerMode, ViewerState } from './types';
 import { ALL_MODES, type Viewer } from './viewer/viewer';
 import { slicedFor } from './hud/specs';
 
+export function projectorUrl(stage: string, model?: string, gcode?: string, job?: string): string {
+  const query = new URLSearchParams({ display: 'projector', boot: '0', review: stage });
+  if (stage === 'playground') query.set('playground', '1');
+  if (model) query.set('model', model);
+  if (gcode) query.set('gcode', gcode);
+  if (job) query.set('job', job);
+  return '/?' + query.toString();
+}
+
 export interface CommandHooks {
   say(text: string): void;
   feed(c: ViewerCommand, remote: boolean): void;
@@ -59,6 +68,17 @@ export class Commander {
   async apply(c: ViewerCommand, remote: boolean): Promise<void> {
     const a = c.args || {};
     const v = this.viewer;
+    if (c.cmd === 'project' && env.projector && c.target === 'projector') {
+      location.replace(projectorUrl(a.stage, a.model_id, a.gcode_id, a.job_id));
+      return;
+    }
+    if (env.review) {
+      // Only a newly approved projector URL may change the reviewed asset or stage.
+      if (remote && ['load_model', 'load_gcode', 'live'].includes(c.cmd)) return;
+      if (c.cmd === 'mode' && (env.params.has('gcode') || ['toolpath','live'].includes(a.mode))) return;
+      if (c.cmd === 'supports' && !v.toolpath) return;
+      if (c.cmd === 'layer' && env.review === 'live') return;
+    }
     this.hooks.feed(c, remote);
     switch (c.cmd) {
       case 'load_model':

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
+import struct
 import secrets
 import socket
 import subprocess
@@ -46,9 +48,18 @@ class FakeForge:
         self.project_gets = 0
         self.gcodes = [{"id": "g_old", "name": "old.gcode", "model_id": "m_cube", "created_at": "2026-01-01T00:00:00",
                         "est_seconds": 600, "filament_g": 2.0, "layer_count": 20, "settings": {}}]
+        self.playground_scene = {"model_id": None, "name": None, "refs": []}
+        self.playground_catalog = [
+            {"shape": "surface", "label": "flat surface (wall, desk, plate)", "size": [200.0, 200.0, 2.0]},
+            {"shape": "box", "label": "box", "size": [40.0, 40.0, 40.0]},
+            {"shape": "cylinder", "label": "cylinder (magnet, boss, hole gauge)", "radius": 10.0, "height": 5.0},
+            {"shape": "sphere", "label": "sphere (magnet, knob)", "radius": 10.0},
+            {"shape": "controller", "label": "game controller (fit proxy)"},
+            {"shape": "model", "label": "library model used as context"},
+        ]
 
     def model(self, mid="m_cube", version=1):
-        parts = [{"id": "p0", "name": "Body", "description": "the box" if self.explained else "",
+        parts = [{"id": "p0", "name": "Body", "bbox_mm": {"min":[10,0,0],"max":[30,20,10]}, "description": "the box" if self.explained else "",
                   "function": "holds things" if self.explained else ""}]
         return {"id": mid, "title": "Test cube", "source": "upload", "version": version, "author": "tester",
                 "license": "CC0", "parts": parts,
@@ -142,7 +153,7 @@ class FakeForge:
         if p in ("/models/import", "/models/upload", "/models/generate"):
             return 200, self.model()
         if p == "/models":
-            return 200, [self.model(), self.model("m_two")] + self.extra_models
+            return 200, [self.model(), dict(self.model("m_two"), title="Second cube")] + self.extra_models
         if p == "/models/m_cube/analysis":
             return 200, self.model()["analysis"]
         if p == "/models/m_cube/transform":
@@ -152,6 +163,8 @@ class FakeForge:
         if p == "/models/m_cube/parts/explain":
             self.explained = True
             return 202, {}
+        if p == "/models/m_other":
+            return 200, self.model("m_other")
         if p == "/models/m_cube":
             return 200, self.model()
         if p == "/profiles":
@@ -183,6 +196,25 @@ class FakeForge:
             return 200, [{"id": "d1", "kind": "tablet", "since": 1}]
         if p == "/viewer/command":
             return 200, {"model_id": "m_cube", "mode": "hologram", "displays": [{"id": "d1", "kind": "tablet"}]}
+        if p == "/playground":
+            if method == "GET":
+                return 200, {"scene": self.playground_scene, "catalog": self.playground_catalog}
+            if method == "PUT":
+                data = body if isinstance(body, dict) else {}
+                if "model_id" in data:
+                    self.playground_scene["model_id"] = data.get("model_id") or None
+                if "name" in data:
+                    self.playground_scene["name"] = data.get("name")
+                if "model_transform" in data:
+                    self.playground_scene["model_transform"] = data["model_transform"]
+                if "refs" in data:
+                    refs = data.get("refs") or []
+                    self.playground_scene["refs"] = [dict(r, id=r.get("id") or f"r{k + 1}")
+                                                     for k, r in enumerate(refs) if isinstance(r, dict)]
+                return 200, self.playground_scene
+            if method == "DELETE":
+                self.playground_scene = {"model_id": None, "name": None, "refs": []}
+                return 200, self.playground_scene
         return 404, {"detail": f"no fake for {method} {p}"}
 
 
@@ -250,6 +282,9 @@ def serve(fake) -> ThreadingHTTPServer:
         def do_PATCH(self):
             self._do("PATCH")
 
+        def do_PUT(self):
+            self._do("PUT")
+
         def do_DELETE(self):
             self._do("DELETE")
 
@@ -289,6 +324,12 @@ class FakeFlux:
 
 # ------------------------------------------------------------------ the runs
 def main() -> int:
+    measure = runpy.run_path(str(RUN))["mesh_landmarks"]
+    triangle = struct.pack("<80xI12x9f2x", 1, 1, 2, 3, 7, 2, 3, 1, 5, 3)
+    landmarks = measure(triangle)
+    check(landmarks["ref_origin_mm"] == [4, 3.5, 3], "reference bounds centre")
+    check(landmarks["planes"][0] == {"normal": (0, 0, 1), "centroid_mm": [3, 3, 3]},
+          "surface orientation and area centroid", landmarks)
     tmp = Path(tempfile.mkdtemp(prefix="forge-tool-test-"))
     forge_token, ha_token = secrets.token_hex(16), secrets.token_hex(16)
     forge, ha = FakeForge(forge_token), FakeHA(ha_token)
@@ -537,6 +578,7 @@ def main() -> int:
     check(ha.services[-1] == ("button/press", {"entity_id": "button.tab_load_start_url"}),
           "tablet start page when nothing is recorded", ha.services[-1])
     r = run({"operation": "show", "target": "projector", "model_id": "m_cube"})
+    check("projector" not in r.get("shown", {}) and "UNVERIFIED" in r.get("pending", {}).get("projector", ""), "queued projector is unverified", r)
     svc, data = ha.services[-1]
     check(svc == "script/turn_on" and data["entity_id"] == "script.projector_show_url"
           and "display=projector" in data["variables"]["url"] and "kiosk=1" in data["variables"]["url"],
@@ -545,12 +587,171 @@ def main() -> int:
     run({"operation": "hide", "target": "projector"})
     check(len(ha.services) == count, "hide projector leaves it on", ha.services[count:])
     run({"operation": "hide", "target": "projector", "turn_off": True})
-    check(ha.services[-1] == ("media_player/turn_off", {"entity_id": "media_player.test_projector"}),
-          "projector off only when asked", ha.services[-1])
+    check(ha.services[-1] == ("script/turn_on", {"entity_id": "script.projector_turn_off"}),
+          "projector off only when asked (via off_script, not media_player)", ha.services[-1])
+    # With the Omarchy app's voice link up, the page goes there and not through Home Assistant.
+    shown_tv = []
+    def omarchy_control(answer):
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(runtime / "omarchy-ai-control.sock"))
+        server.listen(4)
+        def serve():
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                with conn:
+                    line = conn.makefile("rb").readline().decode()
+                    shown_tv.append(json.loads(line.partition(" ")[2]))
+                    conn.sendall((json.dumps(answer) + "\n").encode())
+        threading.Thread(target=serve, daemon=True).start()
+        return server
+    control = omarchy_control({"ok": True, "tv": True, "device": "HY300Pro"})
+    count = len(ha.services)
+    r = run({"operation": "show", "target": "projector", "model_id": "m_cube"})
+    check(len(ha.services) == count and shown_tv and shown_tv[-1]["where"] == "tv"
+          and "display=projector" in shown_tv[-1]["url"] and "Omarchy app on HY300Pro" in json.dumps(r),
+          "projector page in the Omarchy app", (r, shown_tv, ha.services[count:]))
+    run({"operation": "hide", "target": "projector", "turn_off": True})
+    check(shown_tv[-1] == {"where": "tv", "close": True}, "turning the projector off closes the app page", shown_tv)
+    control.close()
+    (runtime / "omarchy-ai-control.sock").unlink()
+    control = omarchy_control({"ok": True, "tv": False, "device": ""})
+    count = len(ha.services)
+    run({"operation": "show", "target": "projector", "model_id": "m_cube"})
+    check(ha.services[count:] and ha.services[-1][1]["entity_id"] == "script.projector_show_url",
+          "no voice link: Home Assistant shows it", ha.services[count:])
+    control.close()
+    (runtime / "omarchy-ai-control.sock").unlink()
     r = run({"operation": "show", "target": "phone", "model_id": "m_cube"})
     shares = [c for c in flux.calls if c[0] == "share.url"]
     check(len(shares) == 1 and shares[0][1]["device"] == "dev1" and "display=phone" in shares[0][1]["url"],
           "phone link to the online phone only", flux.calls)
+
+    # presenting by title/filename, running-print live preview, and viewer live fallback
+    r = run({"operation": "show", "target": "pc", "model_id": "Second cube"})
+    check("model=m_two" in r.get("link", ""), "show resolves model title", r)
+    r = run({"operation": "show", "target": "pc", "gcode_id": "cube.gcode"})
+    check("gcode=g_new" in r.get("link", ""), "show resolves gcode filename", r)
+    forge.printer_state = "printing"
+    r = run({"operation": "status", "brief": True})
+    check("gcode_id=g_new" in r and "m_cube 'Test cube'" in r and "HY300" in r,
+          "brief status includes job gcode_id, library models, and displays", r)
+    r = run({"operation": "show", "target": "projector"})
+    check("playground=1" in r["link"] and "live=1" not in r["link"], "printing cannot skip review", r)
+    run({"operation": "viewer", "cmd": "live", "target": "projector"}, expect_ok=False)
+    forge.printer_state = "idle"
+    run({"operation":"playground", "clear":True})
+    run({"operation":"hide","target":"projector","turn_off":True})
+
+    # playground: compose the loaded model with reference objects
+    r = run({"operation": "playground"})
+    check(r.get("scene", {}).get("count") == 0 and r.get("scene", {}).get("refs") is None,
+          "playground starts empty", r)
+    check({c.get("shape") for c in r.get("catalog", [])} ==
+          {"surface", "box", "cylinder", "sphere", "controller", "model"}, "playground catalog", r)
+    r = run({"operation": "playground", "scene": {"model_id": "m_cube",
+                                                  "refs": [{"shape": "controller"},
+                                                           {"shape": "cylinder", "radius": 6, "height": 2,
+                                                            "position": [0, 0, 12], "label": "magnet"}]}})
+    scene = r.get("scene", {})
+    check(scene.get("count") == 2 and scene.get("model_id") == "m_cube"
+          and (scene.get("refs") or [{}, {}])[0].get("shape") == "controller"
+          and (scene.get("refs") or [{}, {}])[1].get("label") == "magnet", "playground set refs", r)
+    r = run({"operation": "playground"})
+    check(r.get("scene", {}).get("count") == 2, "playground scene persists", r)
+    transform = {"position": [10, 20, 30], "rotation": [0, 90, 0], "scale": 1.5, "visible": True}
+    r = run({"operation": "playground", "scene": {"model_transform": transform}})
+    check(r.get("scene", {}).get("model_transform") == transform, "primary model transform returned to assistant", r)
+    r = run({"operation": "playground"})
+    check(r.get("scene", {}).get("model_transform") == transform, "primary model transform readable by assistant", r)
+    run({"operation": "playground", "mate_points": True, "ref_id": "r2"}, expect_ok=False)
+    check("Pick A and B" in outputs[-1], "missing points block alignment")
+    run({"operation": "playground", "view": "multi", "clear": True}, expect_ok=False)
+    move = {"operation": "playground", "ref_id": "r2", "direction": "front", "distance_mm": 5}
+    r = run(move)
+    check(r.get("after_mm") == [0, -5, 12] and r["scene"]["model_transform"] == transform
+          and len(r["scene"]["refs"]) == 2, "move one reference", r)
+    run(dict(move, ref_id="missing"), expect_ok=False)
+    run(dict(move, distance_mm=-1), expect_ok=False)
+    r = run(dict(move, direction="back"))
+    check(r.get("after_mm") == [0, 0, 12], "reverse direction", r)
+    r = run({"operation": "playground", "clear": True})
+    check(r.get("cleared") is True and r.get("scene", {}).get("count") == 0, "playground clear", r)
+    run({"operation": "playground", "scene": "not-an-object"}, expect_ok=False)
+    check("scene must be an object" in outputs[-1], "playground rejects a non-object scene", outputs[-1])
+    r = run({"operation": "playground", "target": "projector"})
+    check("projector" in r.get("pending", {}) and "playground=1" in r.get("link", ""),
+          "playground target opens the display in the playground area", r)
+    r = run({"operation": "show", "target": "pc", "model_id": "m_cube", "playground": True})
+    check("playground=1" in r.get("link", ""), "show playground opens the clean area", r)
+
+    pair = {"operation":"playground", "target":"projector", "model_ids":["m_cube","m_other"]}
+    r = run(pair)
+    ref = r["scene"]["refs"][0]
+    check(ref["model_id"] == "m_other" and ref["position"] == [50,10,5] and "playground=1" in r["link"],
+          "multi-model projector request composes real reference before showing", r)
+    r = run(dict(pair, operation="show"))
+    check(r["scene"]["refs"][0]["id"] == ref["id"], "show preserves matching reference", r)
+    run(dict(pair, model_ids=["m_cube","m_missing"]), expect_ok=False)
+
+    move = {"operation":"playground", "ref_id":"m_other", "delta_mm":[0,-1,1]}
+    r = run(move)
+    check(r["ref_id"] == ref["id"] and r["after_mm"] == [50,9,6], "unique model to ref, compound motion", r)
+    run(dict(move, direction="up"), expect_ok=False)
+    run(dict(move, delta_mm=[0,0,0]), expect_ok=False)
+    run({"operation":"transform","model_id":"m_other","op":"center"}, expect_ok=False)
+    check("Playground reference" in outputs[-1], "prevent library transform of reference")
+    run(dict(move,delta_mm=[0,1,-1]))
+    # Projector approvals are scoped to a single step. No preview starts a print.
+    review = {"operation": "projection"}
+    starts = len(posted("/jobs"))
+    slices = len(posted("/models/m_cube/slice"))
+    run(dict(review, step="sliced"), expect_ok=False)
+    run({"operation":"show","target":"projector","gcode_id":"g_new"}, expect_ok=False)
+    run({"operation":"slice","model_id":"m_cube"}, expect_ok=False)
+    run({"operation":"print","gcode_id":"g_new","confirmed":True}, expect_ok=False)
+    a = run(review)
+    check(a["step"] == "plate" and a["needs_confirmation"], "asks before plate", a)
+    advance = dict(review, step="plate", approval_id=a["approval_id"], confirmed=True)
+    run(dict(advance,confirmed=False), expect_ok=False)
+    r = run(advance)
+    check("review=plate" in r["link"] and "playground=1" not in r["link"], "approved plate", r)
+    run(advance, expect_ok=False)
+    run(dict(advance,operation="print",gcode_id="g_new"),expect_ok=False)
+    forge.gcodes = [g for g in forge.gcodes if g["id"] != "g_new"]
+    b = run(dict(review,settings={"layer_height":0.2}))
+    check(len(posted("/models/m_cube/slice")) == slices and b["step"] == "sliced", "wait before slicing", b)
+    cut = dict(review, step="sliced", approval_id=b["approval_id"], confirmed=True)
+    run(dict(cut,settings={"layer_height":0.3}),expect_ok=False)
+    r = run(cut)
+    check("review=sliced" in r["link"] and "gcode=g_new" in r["link"] and len(posted("/models/m_cube/slice")) == slices+1,
+          "approved slice", r)
+    run(cut, expect_ok=False)
+    # From the slice: slicing again with other settings (flat ones too), then a plain yes.
+    forge.gcodes = [g for g in forge.gcodes if g["id"] != "g_new"]
+    again = run(dict(review, supports=True, settings={"infill_percent": 20}))
+    check(again["step"] == "sliced" and again["needs_confirmation"]
+          and again["options"]["settings"] == {"infill_percent": 20, "supports": True}, "re-slice asks with its settings", again)
+    asked = run({"operation": "slice", "model_id": "m_cube", "settings": {"infill_percent": 20}, "supports": True})
+    check(asked["step"] == "sliced" and asked["needs_confirmation"] and len(posted("/models/m_cube/slice")) == slices + 1
+          and asked["options"]["settings"] == again["options"]["settings"], "slice of the reviewed model asks first", asked)
+    r = run(dict(review, confirmed=True))
+    call = posted("/models/m_cube/slice")[-1]
+    check("review=sliced" in r["link"] and len(posted("/models/m_cube/slice")) == slices + 2
+          and call[2].get("overrides") == {"infill_percent": 20, "supports": True}, "plain yes re-slices with those settings", (r, call))
+    run(dict(review, step="plate"), expect_ok=False)
+    check("projection with step sliced" in outputs[-1], "dead end names the ways on", outputs[-1])
+    check("approval_id" not in run(review), "no live job")
+    forge.printer_state = "printing"
+    c = run(review)
+    check(c["step"] == "live" and c["needs_confirmation"], "wait before live", c)
+    live = dict(review,step="live",approval_id=c["approval_id"],confirmed=True)
+    r = run(live)
+    check("review=live" in r["link"] and "job=j_1" in r["link"] and "live=1" in r["link"], "approved live job",r)
+    check(len(posted("/jobs")) == starts and forge.playground_scene["refs"], "review never prints or loses references")
+    forge.printer_state = "idle"
 
     # failures and secrets
     run({"operation": "status"}, expect_ok=False, extra={"FORGE_URL": "http://127.0.0.1:9"})

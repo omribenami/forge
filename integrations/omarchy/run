@@ -14,8 +14,11 @@ or phone push). The Forge API itself is still called.
 """
 from __future__ import annotations
 
+import base64
+import fcntl
 import json
 import ipaddress
+import math
 import mimetypes
 import os
 import re
@@ -24,6 +27,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -163,6 +167,9 @@ class Forge:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as response:
                 payload = response.read()
         except urllib.error.HTTPError as exc:
+            if exc.code == 404 and path == "/playground" and method == "GET":
+                raise Fail("This Forge server lacks Playground. Update the server before projector review. "
+                           "Do not add reference models or launch a fit task to retry.") from None
             raise Fail(f"Forge refused {method} {path} (HTTP {exc.code}): {_error_text(exc.read())}") from None
         except socket.timeout:
             raise TimeoutError(f"{method} {path}") from None
@@ -188,6 +195,12 @@ class Forge:
 
     def patch(self, path, body=None, **kw):
         return self.request("PATCH", path, {} if body is None else body, **kw)
+
+    def put(self, path, body=None, **kw):
+        return self.request("PUT", path, {} if body is None else body, **kw)
+
+    def delete(self, path, **kw):
+        return self.request("DELETE", path, **kw)
 
 
 def q(value) -> str:
@@ -259,6 +272,9 @@ def model_brief(m, parts: bool = False) -> dict:
     a = m.get("analysis") or {}
     out = {"id": m.get("id"), "title": m.get("title"), "source": m.get("source"), "version": m.get("version"),
            "author": m.get("author"), "license": m.get("license")}
+    if m.get("other_files"):
+        out["selected_file"] = m.get("original_name")
+        out["other_files"] = m["other_files"][:20]
     if a:
         out.update({"size": bbox_text(a.get("bbox_mm")), "fits_bed": a.get("fits_bed"),
                     "est_print": duration((a.get("est_print_minutes") or 0) * 60) if a.get("est_print_minutes") else None,
@@ -292,9 +308,26 @@ def viewer_brief(v) -> dict:
                   "displays": [d.get("kind") or d.get("id") for d in v.get("displays") or [] if isinstance(d, dict)]})
 
 
+def ref_brief(r) -> dict:
+    r = r if isinstance(r, dict) else {}
+    return clean({"id": r.get("id"), "shape": r.get("shape"),
+                  "warning": "Generic proxy only. Use shape model with the real library id for fit." if r.get("shape") == "controller" else None, "label": r.get("label"), "color": r.get("color"),
+                  "visible": r.get("visible"), "position": r.get("position"), "rotation": r.get("rotation"),
+                  "scale": r.get("scale"), "size": r.get("size"), "radius": r.get("radius"),
+                  "height": r.get("height"), "model_id": r.get("model_id")})
+
+
+def playground_brief(s) -> dict:
+    s = s if isinstance(s, dict) else {}
+    refs = [ref_brief(r) for r in s.get("refs") or [] if isinstance(r, dict)]
+    return clean({"model_id": s.get("model_id"), "name": s.get("name"), "count": len(refs),
+                  "refs": refs or None, "model_transform": s.get("model_transform")})
+
+
 def needs_confirmation(ask: str, then: str) -> dict:
     return {"needs_confirmation": True, "ask_user": ask,
-            "then": then + " Only after the user clearly says yes; never assume it."}
+            "then": then + " Only after the user clearly says yes (their latest words asking for exactly this "
+                    "step count as yes; printing needs its own explicit permission); never assume it."}
 
 
 def need(args: dict, key: str, what: str = ""):
@@ -313,7 +346,38 @@ def op_status(api: Forge, args: dict, cfg: dict):
     job = (printer or {}).get("job") or (None if brief else api.get("/jobs/current"))
     attention = [a for a in api.get("/attention") or [] if isinstance(a, dict) and a.get("status") == "open"]
     if brief:
-        return brief_line(printer, job, attention)
+        lines = [brief_line(printer, job, attention)]
+        if review := review_state():
+            lines.append("HY300Pro review: " + json.dumps(review_summary(review)) + ". Use projection to request the next approval.")
+        try:
+            pg = api.get("/playground", timeout=1)
+            scene = pg.get("scene") or {}
+            if scene.get("refs"):
+                lines.append("Playground (move with ref_id and delta_mm [right,back,up], never transform): " +
+                             json.dumps(playground_brief(scene), ensure_ascii=False)[:950])
+            if pg.get("focus"):
+                lines.append("Playground recent selection and A/B points: " + json.dumps(pg["focus"])[:650])
+        except (Fail, TimeoutError):
+            pass
+        try:
+            viewer = viewer_brief(api.get("/viewer/state"))
+            if viewer:
+                lines.append("Viewer now: " + ", ".join(f"{k}={v}" for k, v in viewer.items()) + ".")
+        except (Fail, TimeoutError):
+            pass
+        try:
+            models = [m for m in api.get("/models") or [] if isinstance(m, dict) and m.get("id")]
+            models.sort(key=lambda m: str(m.get("created_at") or ""), reverse=True)
+            if models:
+                items = [
+                    f"{m['id']} '{m.get('title') or m['id']}'" + (f" (v{m['version']})" if m.get("version") else "")
+                    for m in models[:15]
+                ]
+                lines.append("Library models (use exact model_id with show): " + "; ".join(items) + ".")
+        except (Fail, TimeoutError):
+            pass
+        lines.append("Displays for operation show (target): pc, tablet (wall tablet), projector (HY300 / HY300 Pro), phone, all (pc+tablet+phone).")
+        return "\n".join(lines)[:3300]
     out = {"printer": printer_brief(printer), "job": job_brief(job),
            "questions": [attention_brief(a) for a in attention]}
     try:
@@ -332,7 +396,9 @@ def brief_line(printer, job, attention) -> str:
     words = [f"Forge 3D printer: {p.get('state', 'unknown')}"]
     if job and job.get("state") not in ("done", "cancelled", "failed"):
         j = job_brief(job)
-        words.append(f"job '{j.get('name')}' {j.get('state')} {j.get('progress', '')}"
+        ids = ", ".join(f"{k}={j[k]}" for k in ("gcode_id", "model_id") if j.get(k))
+        id_note = f" ({ids})" if ids else ""
+        words.append(f"job '{j.get('name')}'{id_note} {j.get('state')} {j.get('progress', '')}"
                      + (f", layer {j['layer']}" if j.get("layer") else "")
                      + (f", {j['remaining']} left" if j.get("remaining") else ""))
     elif p.get("hotend"):
@@ -418,6 +484,9 @@ MODEL_FILE = re.compile(r"\.(stl|3mf|obj|zip)$", re.I)
 
 
 def op_details(api: Forge, args: dict, cfg: dict):
+    mid = args.get("model_id") or args.get("id")
+    if isinstance(mid, str) and mid.startswith("m_") and not args.get("source"):
+        return op_model(api, {"model_id": mid}, cfg)
     source, ident = _source_ref(args)
     if not (source and ident):
         raise Fail("details needs source and id (or result N of the last search)")
@@ -449,10 +518,13 @@ def op_import(api: Forge, args: dict, cfg: dict):
         path = Path(os.path.expanduser(str(args["path"]))).resolve()
         if not path.is_file():
             raise Fail(f"no such file: {path}")
-        if path.suffix.lower() not in (".stl", ".3mf", ".obj", ".step", ".stp", ".scad"):
-            raise Fail("upload takes .stl, .3mf, .obj, .step or .scad files")
+        if path.suffix.lower() not in (".stl", ".3mf", ".obj", ".step", ".stp", ".scad", ".zip"):
+            raise Fail("upload takes .zip, .stl, .3mf, .obj, .step or .scad files")
         data, ctype = _multipart(path)
-        model = api.request("POST", "/models/upload", data=data, content_type=ctype, timeout=110)
+        upload = "/models/upload"
+        if path.suffix.lower() == ".zip" and args.get("file_index") is not None:
+            upload += "?file_index=" + q(str(args["file_index"]))
+        model = api.request("POST", upload, data=data, content_type=ctype, timeout=110)
     elif args.get("url"):
         model = api.post("/models/import", {"url": str(args["url"])}, timeout=110)
     else:
@@ -529,7 +601,25 @@ def op_models(api: Forge, args: dict, cfg: dict):
 
 
 def op_model(api: Forge, args: dict, cfg: dict):
-    return {"model": model_brief(api.get(f"/models/{q(need(args, 'model_id'))}"), parts=True)}
+    return {"model": model_brief(api.get(f"/models/{q(need(args, 'model_id'))}"), parts=True),
+            "next": "To present just this model use show with model_id and target. No second model is needed."}
+
+
+def op_export_stl(api: Forge, args: dict, cfg: dict):
+    mid = str(need(args, "model_id"))
+    if not re.fullmatch(r"m_[a-zA-Z0-9_-]+", mid):
+        raise Fail("Give an exact library model_id")
+    data = api.get(f"/models/{mid}/stl", raw=True, timeout=60)
+    if not data:
+        raise Fail("Forge returned an empty STL")
+    folder = state_dir() / "exports"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    path = folder / f"{mid}-{uuid.uuid4().hex[:8]}.stl"
+    with path.open("xb") as output:
+        output.write(data)
+    return {"model_id": mid, "saved": str(path), "bytes": len(data),
+            "next": "Saved locally only. For a requested Flux transfer use send_to_phone with paths=[saved]. "
+                    "Report delivery only after Flux confirms receipt."}
 
 
 def op_analyze(api: Forge, args: dict, cfg: dict):
@@ -549,6 +639,10 @@ OP_KEYS = ("factor", "size_mm", "uniform", "axis", "degrees", "at_mm", "keep", "
 
 def op_transform(api: Forge, args: dict, cfg: dict):
     mid = need(args, "model_id")
+    scene = api.get("/playground")["scene"]
+    if any(r.get("model_id") == mid for r in scene.get("refs", [])):
+        raise Fail("This is a Playground reference. To move it use operation playground, ref_id " + mid +
+                   ", delta_mm [right,back,up]. Remove it from the scene before editing library geometry.")
     ops = args.get("ops")
     if ops is None and args.get("op"):   # one op given flat, beside operation
         ops = [{"op": args["op"], **{k: args[k] for k in OP_KEYS if k in args}}]
@@ -565,7 +659,10 @@ def op_transform(api: Forge, args: dict, cfg: dict):
 
 
 def op_undo(api: Forge, args: dict, cfg: dict):
-    return {"undone": model_brief(api.post(f"/models/{q(need(args, 'model_id'))}/undo", timeout=60))}
+    # "Undo that" names no model: the one under review, else the Playground primary.
+    mid = args.get("model_id") or (review_state() or {}).get("model_id") or (
+        (api.get("/playground") or {}).get("scene") or {}).get("model_id")
+    return {"undone": model_brief(api.post(f"/models/{q(need({**args, 'model_id': mid}, 'model_id'))}/undo", timeout=60))}
 
 
 def op_explain(api: Forge, args: dict, cfg: dict):
@@ -671,7 +768,7 @@ def op_print(api: Forge, args: dict, cfg: dict):
     if p.get("state") != "idle":
         raise Fail(f"the printer is {p.get('state')}; a print starts only when it is idle")
     brief = gcode_brief(g)
-    if not args.get("confirmed"):
+    if args.get("confirmed") is not True:
         s = brief.get("settings") or {}
         heat = ", ".join(x for x in (f"nozzle {s['nozzle_temp']}°C" if s.get("nozzle_temp") else "",
                                      f"bed {s['bed_temp']}°C" if s.get("bed_temp") else "") if x)
@@ -933,13 +1030,340 @@ def op_viewer(api: Forge, args: dict, cfg: dict):
             cargs["text"] = args["note"]
     if not isinstance(cargs, dict):
         raise Fail("args must be an object, e.g. {\"yaw\": 90}")
+    cargs = dict(cargs)
+    if cargs.get("model_id"):
+        cargs["model_id"] = _resolve_model_ref(api, str(cargs["model_id"]))
+    if cargs.get("gcode_id"):
+        cargs["gcode_id"] = _resolve_gcode_ref(api, str(cargs["gcode_id"]))
+    target_arg = str(args.get("target") or "all")
+    if target_arg == "projector":
+        if cmd == "load_model":
+            return begin_review(api, cfg, need(cargs, "model_id"))
+        if cmd in ("live", "load_gcode") or (cmd == "mode" and cargs.get("mode") in ("live", "toolpath")):
+            raise Fail("Projector stages require approval. Use projection for the next step")
+    opens_display = cmd in ("live", "load_model", "load_gcode") or (cmd == "mode" and cargs.get("mode") == "live")
+    try:
+        targets = _display_ids(api, target_arg)
+        if opens_display and target_arg in ("", "all"):
+            if not [d for d in api.get("/viewer/displays") or [] if isinstance(d, dict)]:
+                raise Fail("no display is showing Forge now")
+    except Fail:
+        if not opens_display:
+            raise
+        # A projector already showing an assembly must stay in the floating
+        # playground when a viewer command has to reopen its URL (for example
+        # when its websocket has not registered yet).  Without this, loading
+        # a model silently replaces the projection with the browser HUD.
+        keep_playground = bool(args.get("playground"))
+        if not keep_playground and target_arg == "projector":
+            try:
+                scene = api.get("/playground") or {}
+                scene = scene.get("scene") if isinstance(scene, dict) else scene
+                keep_playground = isinstance(scene, dict) and bool(
+                    scene.get("model_id") or scene.get("refs") or scene.get("model_transform"))
+            except Fail:
+                keep_playground = False
+        show_args = clean({
+            "operation": "show",
+            "target": target_arg,
+            "model_id": cargs.get("model_id") or args.get("model_id"),
+            "gcode_id": cargs.get("gcode_id") or args.get("gcode_id"),
+            "query": args.get("query"),
+            "result": args.get("result"),
+            "source": args.get("source"),
+            "id": args.get("id"),
+            "kiosk": args.get("kiosk"),
+            "playground": keep_playground,
+        })
+        return op_show(api, show_args, cfg)
     state = None
-    for target in _display_ids(api, str(args.get("target") or "all")):
+    for target in targets:
         state = api.post("/viewer/command", {"cmd": cmd, "args": cargs, "target": target})
     return {"done": cmd, "viewer": viewer_brief(state)}
 
 
-def hud_url(cfg: dict, display: str, model_id=None, gcode_id=None, kiosk=False, token="") -> str:
+DIRECTIONS = {"left": (0, -1), "right": (0, 1), "front": (1, -1),
+              "back": (1, 1), "up": (2, 1), "down": (2, -1)}
+
+
+def mesh_landmarks(raw):
+    """Measure bounds and cluster similar triangle planes in Forge's binary STL."""
+    if len(raw) < 84 or len(raw) != 84 + 50 * struct.unpack_from("<I", raw, 80)[0]:
+        raise Fail("Expected a binary STL from Forge")
+    low, high = [math.inf] * 3, [-math.inf] * 3
+    planes = {}
+    count = (len(raw) - 84) // 50
+    stride = max(1, math.ceil(count / 50000))
+    for index, triangle in enumerate(struct.iter_unpack("<12x9f2x", memoryview(raw)[84:])):
+        for i in range(3):
+            low[i] = min(low[i], *triangle[i::3])
+            high[i] = max(high[i], *triangle[i::3])
+        if index % stride:
+            continue
+        a, b, c = triangle[:3], triangle[3:6], triangle[6:]
+        u = [y-x for x, y in zip(a, b)]
+        v = [y-x for x, y in zip(a, c)]
+        cross = [u[i-2]*v[i-1] - u[i-1]*v[i-2] for i in range(3)]
+        length = math.hypot(*cross)
+        if not length:
+            continue
+        normal = tuple(round(x/length, 3) for x in cross)
+        offset = round(sum(x*y for x, y in zip(a, normal)), 1)
+        group = planes.setdefault((normal, offset), [0., 0., 0., 0.])
+        group[0] += length
+        for i in range(3):
+            group[i+1] += length * (a[i]+b[i]+c[i]) / 3
+    if not planes or not all(map(math.isfinite, low + high)):
+        raise Fail("No usable mesh surfaces")
+    return {"source_bounds_mm": [low, high], "ref_origin_mm": [(x+y)/2 for x,y in zip(low, high)],
+            "sample_stride": stride, "planes": [
+                {"normal": key[0], "centroid_mm": [round(x/group[0], 3) for x in group[1:]]}
+                for key, group in sorted(planes.items(), key=lambda item: -item[1][0])[:8]],
+            "limits": "Largest sampled plane groups in source XYZ. May combine disconnected faces. No collision test."}
+
+
+DIRECTION_WORDS = {"forward": "front", "forwards": "front", "backward": "back", "backwards": "back",
+                   "toward": "front", "away": "back", "above": "up", "below": "down"}
+
+
+def move_part(api, args):
+    direction = args.get("direction")
+    direction = DIRECTION_WORDS.get(str(direction).lower(), direction) if direction is not None else None
+    distance = args.get("distance_mm")
+    delta = args.get("delta_mm")
+    if delta is None:
+        if direction not in tuple(DIRECTIONS) or type(distance) not in (int, float) or not 0 < distance < math.inf:
+            raise Fail("Use left/right/front/back/up/down and positive distance_mm or delta_mm [right,back,up]")
+        axis, sign = DIRECTIONS[direction]
+        delta = [0, 0, 0]
+        delta[axis] = sign * distance
+    elif direction is not None or distance is not None:
+        raise Fail("Give delta_mm alone, without direction or distance_mm")
+    if not isinstance(delta, list) or len(delta) != 3 or not all(
+            type(x) in (int,float) and math.isfinite(x) for x in delta):
+        raise Fail("delta_mm must be three finite millimetres [right,back,up]")
+    scene = api.get("/playground")["scene"]
+    part = args.get("ref_id") or args.get("model_id")
+    if not part or not any(r["id"] == part for r in scene["refs"]):
+        matches = [r["id"] for r in scene["refs"] if part and r.get("model_id") == part]
+        if part and part == scene.get("model_id"):
+            matches.append("base")
+        if len(matches) == 1:
+            part = matches[0]
+        elif part != "base":
+            raise Fail("Choose a unique ref_id or base. Current scene: " + json.dumps(playground_brief(scene)))
+    def resolve(state):
+        if part == "base" and state.get("model_id"):
+            return state.setdefault("model_transform", {})
+        matches = [r for r in state["refs"] if r["id"] == part]
+        if len(matches) != 1:
+            raise Fail("Read playground and choose one exact reference id or base")
+        return matches[0]
+    obj = resolve(scene)
+    before = obj.get("position", [0, 0, 0])
+    after = [round(v+d, 4) if d else v for v,d in zip(before,delta)]
+    if after == before:
+        raise Fail("No measurable displacement")
+    obj["position"] = after
+    key = "model_transform" if part == "base" else "refs"
+    saved = api.put("/playground", {key: scene[key]})
+    if resolve(saved).get("position") != after or after == before:
+        raise Fail("Move unverified. Read playground again before retrying")
+    return {"ref_id": part, "direction": direction, "delta_mm": delta, "before_mm": before, "after_mm": after,
+            "scene": playground_brief(saved)}
+
+
+def check_fit(api, args):
+    if any(args.get(k) is not None for k in ("scene", "delta_mm", "direction", "distance_mm")) or args.get("clear") or args.get("inspect_mesh"):
+        raise Fail("Check the current pose separately from edits or inspection")
+    ident = need(args, "ref_id")
+    scene = api.get("/playground")["scene"]
+    refs = [r for r in scene["refs"] if r["id"] == ident]
+    if not scene.get("model_id") or len(refs) != 1 or refs[0]["shape"] != "model":
+        raise Fail("Choose one library model reference by exact id and a primary model")
+    ref = refs[0]
+    worker = Path(__file__).resolve().with_name("fit_blender.py")
+    blender = shutil.which("blender") or str(Path.home() / ".local/bin/blender")
+    if not worker.is_file() or not os.access(blender, os.X_OK):
+        raise Fail("Fit checking requires Blender and fit_blender.py")
+    with tempfile.TemporaryDirectory(prefix="forge-fit-") as folder:
+        root = Path(folder)
+        for name, mid in (("base", scene["model_id"]), ("ref", ref["model_id"])):
+            (root / (name + ".stl")).write_bytes(api.get(f"/models/{q(mid)}/stl", raw=True, timeout=15))
+        (root / "pose.json").write_text(json.dumps([scene.get("model_transform") or {}, ref]))
+        try:
+            done = subprocess.run([blender, "-b", "--factory-startup", "--disable-autoexec",
+                                   "--python-exit-code", "1", "--python", str(worker)],
+                                  cwd=root, timeout=65, capture_output=True)
+        except subprocess.TimeoutExpired:
+            raise Fail("Blender timed out. Fit is unknown") from None
+        report = root / "report.json"
+        if done.returncode or not report.is_file():
+            raise Fail("Blender could not evaluate these meshes. Fit is unknown")
+        if api.get("/playground", timeout=5)["scene"] != scene:
+            raise Fail("Playground changed during measurement. Recheck the new pose")
+        return {"model_id": scene["model_id"], "ref_id": ident, "ref_model_id": ref["model_id"],
+                **json.loads(report.read_text())}
+
+
+def inspect_view(api, args):
+    display = args.get("view_display")
+    views = args.get("view") != "current"
+    shot = api.post("/playground/capture", {"display": display, "views": views}, timeout=12)
+    pixels = shot.pop("jpeg")
+    scene = shot.pop("scene")
+    summary = {"focus": shot, "scene": playground_brief(scene)}
+    entry = Path(shutil.which("omarchy-ai") or Path.home() / ".local/bin/omarchy-ai")
+    python = entry.resolve().with_name("python3")
+    if not python.exists():
+        raise Fail("Omarchy vision environment unavailable")
+    question = args.get("visual_question") or "Which parts are visible? Are mating surfaces aligned, separated or apparently overlapping?"
+    layout = "Current 3D viewport above, front, right and top from left to right below." if views else "Current 3D viewport."
+    with tempfile.TemporaryDirectory(prefix="forge-view-") as folder:
+        path = Path(folder) / "view.jpg"
+        path.write_bytes(base64.b64decode(pixels, validate=True))
+        try:
+            proc = subprocess.run([str(python), "-I", "-c", """
+import sys
+from pathlib import Path
+from omarchy_ai.config import load_config
+from omarchy_ai.execution.vision import look
+print(look(Path(sys.argv[1]), sys.argv[2], load_config(), subject="Forge assembly preview", context=sys.stdin.read()))
+""", str(path), question], input=layout + json.dumps(summary)[:3200],
+                                  capture_output=True, text=True, timeout=55)
+        except subprocess.TimeoutExpired:
+            raise Fail("Image analysis timed out. Appearance unverified") from None
+    result = proc.stdout.strip()
+    if proc.returncode or not result or result.startswith("error:"):
+        raise Fail("Vision unavailable. Appearance unverified")
+    if api.get("/playground", timeout=5)["scene"] != scene:
+        raise Fail("Assembly changed during inspection. Request a fresh view")
+    if "What broad kind of scene" in result:
+        result = result.split("What broad kind of scene")[0].partition("\n")[2].strip()
+    return {"visual_observations": result[:1500] or "No relevant judgments. Ask a specific visual question.", **summary}
+
+
+def mate_points(api, args):
+    ident = need(args, "ref_id")
+    current = api.get("/playground")
+    focus = current.get("focus") or {}
+    if len(focus.get("picks", [])) != 2:
+        raise Fail("Pick A and B on different parts in Playground first")
+    saved = api.post("/playground/mate", {"ref_id": ident, "picks": focus["picks"]})
+    result = {"scene": playground_brief(saved), "moving": ident,
+              "limits": "A and B aligned with opposing normals. Twist and fit remain unverified."}
+    try:
+        result["verification"] = inspect_view(api, {**args, "view_display": focus["display"]})
+    except (Fail, TimeoutError) as error:
+        result["verification"] = f"Pose saved. Visual check unavailable: {error}"
+    return result
+
+
+def compose_models(api, args, cfg):
+    ids = args["model_ids"]
+    if not isinstance(ids, list) or len(ids) < 2 or not all(isinstance(i, str) and i.strip() for i in ids):
+        raise Fail("Give at least two library model IDs, primary first")
+    if any(args.get(k) for k in ("clear", "view", "mate_points", "delta_mm", "direction", "check_fit", "inspect_mesh", "ref_id", "gcode_id")) or args.get("scene") is not None:
+        raise Fail("Use model_ids separately from other scene operations")
+    if args.get("target"):
+        _targets(args)
+    ids = [_resolve_model_ref(api, i) for i in ids]
+    if args.get("model_id") and args["model_id"] != ids[0]:
+        raise Fail("The first model_ids entry must match model_id")
+    current = api.get("/playground")["scene"]
+    refs = current.get("refs", [])
+    matching = (current.get("model_id") == ids[0] and
+                [r.get("model_id") for r in refs if r.get("shape") == "model"] == ids[1:])
+    if matching:
+        if not (current.get("model_transform") or {}).get("visible", True) or any(
+                not r.get("visible", True) for r in refs if r.get("shape") == "model"):
+            raise Fail("Requested assembly contains hidden parts. Read playground and unhide them first")
+        payload = {}
+    else:
+        models = [api.get(f"/models/{q(mid)}") for mid in ids]
+        boxes = [part.get("bbox_mm") for part in models[0].get("parts", [])]
+        if not boxes or not all(b and b.get("min") and b.get("max") for b in boxes):
+            raise Fail("Primary bounds unavailable. Inspect meshes and place references explicitly")
+        lo = [min(b["min"][i] for b in boxes) for i in range(3)]
+        hi = [max(b["max"][i] for b in boxes) for i in range(3)]
+        edge = hi[0]
+        placed = []
+        for model in models[1:]:
+            size = (model.get("analysis") or {}).get("bbox_mm") or {}
+            if not size.get("x"):
+                raise Fail("Reference width unavailable. Inspect the model before placing it")
+            x = edge + 10 + size["x"]/2
+            placed.append({"shape": "model", "model_id": model["id"], "label": model.get("title"),
+                           "position": [x, (lo[1]+hi[1])/2, (lo[2]+hi[2])/2]})
+            edge = x + size["x"]/2
+        payload = {"scene": {"model_id": ids[0], "name": "Side by side", "model_transform": {},
+                             "refs": placed}}
+    result = op_playground(api, {"operation":"playground", "target":args.get("target"), **payload}, cfg)
+    result["layout"] = "Existing poses preserved" if matching else "Side by side for inspection. Fit not established"
+    return result
+
+
+def op_playground(api: Forge, args: dict, cfg: dict):
+    """Compose the loaded model with reference objects and preview the fit. get reads the scene and the
+    shape catalog; set merge-updates it; clear empties it; `target` also opens that display in the
+    playground area (the composed scene alone, no HUD chrome). Every change shows on all displays."""
+    if "model_ids" in args:
+        return compose_models(api, args, cfg)
+    if args.get("mate_points") or args.get("view"):
+        if any(args.get(k) for k in ("clear", "check_fit", "inspect_mesh", "delta_mm", "direction", "distance_mm")) or args.get("scene") is not None:
+            raise Fail("Inspect or mate separately from other operations")
+        if args.get("mate_points"):
+            return mate_points(api, args)
+        return inspect_view(api, args)
+    if args.get("check_fit"):
+        return check_fit(api, args)
+    moving = any(k in args for k in ("delta_mm", "direction", "distance_mm", "ref_id"))
+    if moving or args.get("inspect_mesh"):
+        if args.get("scene") is not None or args.get("clear") or (moving and args.get("inspect_mesh")):
+            raise Fail("Inspect, move, set or clear separately")
+        if moving:
+            moved = move_part(api, args)
+            if args.get("visual_question"):
+                try:
+                    moved["verification"] = inspect_view(api, args)
+                except (Fail, TimeoutError) as error:
+                    moved["verification"] = f"Move saved. Visual check unavailable: {error}"
+            return moved
+        mid = need(args, "model_id")
+        return {"model_id": mid, **mesh_landmarks(api.get(f"/models/{q(mid)}/stl", raw=True, timeout=60))}
+    scene = args.get("scene")
+    catalog = None
+    if scene is not None:
+        if not isinstance(scene, dict):
+            raise Fail("scene must be an object {model_id, name, refs}")
+        refs = scene.get("refs")
+        if refs is not None and not isinstance(refs, list):
+            raise Fail("scene.refs must be a list of reference objects")
+        current = api.put("/playground", scene)
+    elif args.get("clear"):
+        current = api.delete("/playground")
+    else:
+        data = api.get("/playground") or {}
+        current = data.get("scene")
+        catalog = [clean({"shape": c.get("shape"), "label": c.get("label"), "size": c.get("size"),
+                          "radius": c.get("radius"), "height": c.get("height")})
+                   for c in data.get("catalog") or [] if isinstance(c, dict)]
+    brief = playground_brief(current)
+    if args.get("target"):
+        # "show the playground on <display>": open it there around the model the scene is composed around
+        out = op_show(api, clean({"operation": "show", "target": args.get("target"), "playground": True,
+                                  "model_id": args.get("model_id") or (current or {}).get("model_id")}), cfg)
+        out["scene"] = brief
+        return out
+    if scene is not None:
+        return {"scene": brief}
+    if args.get("clear"):
+        return {"cleared": True, "scene": brief}
+    return clean({"focus": data.get("focus"), "scene": brief, "catalog": catalog})
+
+
+def hud_url(cfg: dict, display: str, model_id=None, gcode_id=None, kiosk=False, token="", live=False,
+            playground=False) -> str:
     params = {"display": display}
     if model_id:
         params["model"] = model_id
@@ -947,6 +1371,10 @@ def hud_url(cfg: dict, display: str, model_id=None, gcode_id=None, kiosk=False, 
         params["gcode"] = gcode_id
     if kiosk:
         params["kiosk"] = "1"
+    if live:
+        params["live"] = "1"
+    if playground:
+        params["playground"] = "1"
     if token:
         params["token"] = token
     return cfg["forge_url"] + "/?" + urllib.parse.urlencode(params)
@@ -1052,17 +1480,50 @@ def show_tablet(cfg: dict, url: str) -> str:
     return "showing on the tablet"
 
 
+def omarchy_tv(page: dict) -> dict | None:
+    """Omarchy's control socket `display {"where": "tv", ...}`: the page in the Omarchy app on the
+    projector (its voice link), so the user can keep talking to her there. None when Omarchy does
+    not answer."""
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "omarchy-ai-control.sock")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(3)
+            sock.connect(path)
+            sock.sendall(("display " + json.dumps({"where": "tv", **page}) + "\n").encode())
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        return json.loads(data)
+    except (OSError, ValueError):
+        return None
+
+
 def show_projector(cfg: dict, url: str) -> str:
     projector = (cfg.get("displays") or {}).get("projector") or {}
     script = projector.get("show_script")
-    if not script:
-        raise Fail("displays.projector.show_script is not set in config.json")
     field = projector.get("url_field") or "url"
     if DRY:
-        return f"dry run: would run {script} with {field}={redact(url)}"
+        return f"dry run: would show {redact(url)} in the Omarchy app, else run {script}"
+    if projector.get("via", "omarchy") == "omarchy":
+        shown = omarchy_tv({"url": url})
+        if shown and shown.get("ok") and shown.get("tv"):
+            on = projector.get("on_script")
+            if on:  # its light may be off (standby); the page is already there
+                try:
+                    HomeAssistant(cfg).service("script", "turn_on", {"entity_id": on})
+                except Fail:
+                    pass
+            return (f"shown in the Omarchy app on {shown.get('device') or 'the projector'} (voice link up); "
+                    "model visibility is UNVERIFIED")
+    if not script:
+        raise Fail("The Omarchy app on the projector is not connected, and displays.projector.show_script "
+                   "is not set in config.json")
     # turn_on returns at once; the script wakes the projector and opens the page by itself.
     HomeAssistant(cfg).service("script", "turn_on", {"entity_id": script, "variables": {field: url}})
-    return "the projector is waking up and will show it in a few seconds"
+    return "display request queued; Fully opening the page and model visibility are UNVERIFIED"
 
 
 class Flux:
@@ -1236,43 +1697,288 @@ def _picked(api: Forge, args: dict) -> str | None:
     return (model or {}).get("id")
 
 
+def _match_model_title(models: list, query: str) -> str:
+    q_fold = str(query).strip().casefold()
+    matches = [m for m in models if isinstance(m, dict) and q_fold == str(m.get("title", "")).casefold()]
+    if not matches:
+        words = set(re.findall(r"\w+", q_fold))
+        matches = [m for m in models if isinstance(m, dict) and words
+                   and words <= set(re.findall(r"\w+", str(m.get("title", "")).casefold()))]
+    if not matches:
+        raise Fail("no imported model matches query; search/import it first or give model_id")
+    identities = {(m.get("source"), m.get("source_id") or m.get("id")) for m in matches}
+    if len(identities) > 1:
+        cands = "; ".join(f"{m.get('id')} '{m.get('title')}'" for m in matches[:6])
+        raise Fail(f"several models match {query!r}: {cands} — choose model_id")
+    return matches[0]["id"]
+
+
+def _resolve_model_ref(api: Forge, ref: str) -> str:
+    ref = str(ref).strip()
+    if re.fullmatch(r"m_[a-z0-9]+", ref, re.I):
+        return ref
+    models = [m for m in api.get("/models") or [] if isinstance(m, dict)]
+    exact = next((m["id"] for m in models if m.get("id") == ref), None)
+    return exact or _match_model_title(models, ref)
+
+
+def _resolve_gcode_ref(api: Forge, ref: str) -> str:
+    ref = str(ref).strip()
+    if re.fullmatch(r"g_[a-z0-9]+", ref, re.I):
+        return ref
+    norm = ref.casefold().removesuffix(".gcode")
+    try:
+        job = api.get("/jobs/current") or {}
+    except Fail:
+        job = {}
+    if job.get("gcode_id") and str(job.get("name") or "").casefold().removesuffix(".gcode") == norm:
+        return job["gcode_id"]
+    items = [g for g in api.get("/gcode") or [] if isinstance(g, dict)]
+    items.sort(key=lambda g: str(g.get("created_at") or ""), reverse=True)
+    exact = next((g["id"] for g in items if g.get("id") == ref
+                  or str(g.get("name") or "").casefold().removesuffix(".gcode") == norm), None)
+    if exact:
+        return exact
+    words = set(re.findall(r"\w+", norm))
+    matches = [g for g in items if words and words <= set(re.findall(r"\w+", str(g.get("name") or "").casefold()))]
+    if len(matches) == 1:
+        return matches[0]["id"]
+    if matches:
+        cands = "; ".join(f"{g.get('id')} '{g.get('name')}'" for g in matches[:6])
+        raise Fail(f"several G-codes match {ref!r}: {cands} — choose gcode_id")
+    raise Fail(f"no G-code matches {ref!r}; pass gcode_id (g_...) from gcodes or status")
+
+
+# HY300Pro review. Keep this independent of the shared viewer (and other displays).
+def review_path():
+    return state_dir() / "projector-review.json"
+
+
+def review_state():
+    try:
+        return json.loads(review_path().read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def save_review(state):
+    if DRY:
+        return
+    path = review_path()
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(path)
+
+
+def review_summary(state):
+    return {k: state[k] for k in ("stage", "model_id", "version", "gcode_id", "job_id") if k in state}
+
+
+def project_review(api, cfg, state):
+    stage = state["stage"]
+    url = hud_url(cfg, "projector", state["model_id"], state.get("gcode_id"), True, api.token,
+                  live=stage == "live", playground=stage == "playground")
+    url += "&review=" + stage
+    if state.get("job_id"):
+        url += "&job=" + q(state["job_id"])
+    pending = show_projector(cfg, url)
+    save_review(state)
+    result = {"review": review_summary(state), "pending": {"projector": pending}, "link": redact(url)}
+    if stage != "live":
+        result["next"] = "Stay here. Use projection to request the next approval. Never assume approval."
+    return result
+
+
+def begin_review(api, cfg, mid):
+    model = api.get(f"/models/{q(mid)}")
+    if not DRY:
+        scene = api.get("/playground")["scene"]
+        if not scene.get("model_id"):
+            api.put("/playground", {"model_id": mid})
+        elif scene["model_id"] != mid:
+            api.put("/playground", {"model_id": mid, "refs": [], "model_transform": {}, "name": None})
+    return project_review(api, cfg, {"stage": "playground", "model_id": mid, "version": model["version"]})
+
+
+def check_version(api, state):
+    model = api.get(f"/models/{q(state['model_id'])}")
+    if model["version"] != state["version"]:
+        raise Fail("Model changed. Reopen it in Playground for a new review")
+    return model
+
+
+def op_projection(api, args, cfg):
+    state = review_state()
+    if not state:
+        if args.get("step") == "status":
+            return {"review": None, "next": "Open the primary model in Playground on the projector first"}
+        raise Fail("Open the primary model in Playground on the projector first")
+    mid = state["model_id"]
+    if args.get("model_id", mid) != mid:
+        raise Fail("Different model. Start its review in Playground first")
+    stage = state["stage"]
+    if args.get("step") == "status":
+        return {"review": review_summary(state)}
+    if args.get("step") == "playground":
+        return begin_review(api, cfg, mid)
+    model = check_version(api, state)
+    if stage == "live":
+        return {"review": review_summary(state), "note": "Final stage. Return to Playground for a new review."}
+    step = {"playground": "plate", "plate": "sliced", "sliced": "live"}[stage]
+    pending = state.get("approval") or {}
+    if (args.get("confirmed") is True and pending and not args.get("approval_id")
+            and args.get("step", pending.get("step")) == pending.get("step")):
+        # A plain yes to the question just asked (phone 2026-12-13 01:01: she
+        # reworded the second call a dozen times and never sent the token).
+        args = {**args, "approval_id": pending["id"], "step": pending["step"]}
+    settings = dict(args.get("settings") or {}) if isinstance(args.get("settings") or {}, dict) else args.get("settings")
+    if isinstance(settings, dict):
+        settings.update({k: args[k] for k in SLICE_SETTINGS if k in args})  # settings passed flat
+        args = {**args, "settings": settings}
+    # From a slice, slicing again with other settings is allowed: "it needs
+    # supports" after the first slice was a dead end (2026-12-13 01:00).
+    allowed = {step, "sliced"} if stage == "sliced" else {step}
+    wanted = args.get("step") or ("sliced" if stage == "sliced" and (args.get("settings") or args.get("profile")) else step)
+    if wanted not in allowed:
+        if stage == "sliced":
+            raise Fail(f"Currently sliced: the slice ({state.get('gcode_id')}) is on the projector. To slice again with "
+                       "other settings call projection with step sliced and settings; to print, call print with this "
+                       "gcode_id. Live is only for a running print")
+        raise Fail(f"Currently {stage}. The next approval is {step}. Do not skip stages")
+    step = wanted
+    title = model.get("title") or mid
+    options = {k: args[k] for k in ("profile", "settings") if args.get(k)}
+    if step != "sliced" and options:
+        raise Fail("Slice settings go with step sliced (projection step sliced with settings)")
+    if step == "plate":
+        scene = api.get("/playground")["scene"]
+        if scene.get("model_id") not in (None, mid):
+            raise Fail("The Playground primary changed. Open the new model on the projector first")
+        question = f"Show {title} alone on the printer plate, using its printable orientation? Playground references and preview transforms stay behind."
+    elif step == "sliced":
+        if (model.get("analysis") or {}).get("fits_bed") is False:
+            raise Fail("Model exceeds the printer bed. Correct the printable model before slicing")
+        question = f"Slice {title} and show its toolpath on the plate? This does not start printing."
+    else:
+        job = api.get("/jobs/current") or {}
+        if (not job.get("id") or job.get("gcode_id") != state["gcode_id"]
+                or job.get("state") not in ("starting", "printing", "paused", "pausing", "resuming")):
+            return {"review": review_summary(state), "note": "No matching active job. Stay on the slice. "
+                    "Only if printing is requested, use print with this exact gcode_id and its separate bed-clear confirmation."}
+        question = f"Show live progress of the running print of {title} on the projector?"
+        options = {"job_id": job["id"]}
+    if step == "sliced" and options:
+        question += " Settings: " + json.dumps(options, ensure_ascii=False)
+    if not args.get("approval_id"):
+        token = uuid.uuid4().hex[:12]
+        state["approval"] = {"id": token, "step": step, "options": options, "expires": time.time() + 600}
+        save_review(state)
+        return {"review": review_summary(state), "step": step, "approval_id": token, "options": options,
+                **needs_confirmation(question, f"Call projection with step {step}, approval_id {token} and confirmed true.")}
+    if (args.get("confirmed") is not True or args.get("step", step) != step or args["approval_id"] != pending.get("id")
+            or pending.get("step") != step or time.time() > pending.get("expires", 0)
+            or (options and options != pending["options"])):
+        raise Fail("Approval missing, changed or expired. Ask for a fresh projection approval")
+    if DRY:
+        raise Fail("Dry run cannot advance the projector review")
+    state.pop("approval")
+    save_review(state)  # consume before any side effect, including a timed-out slice
+    result = {}
+    if step == "sliced":
+        sliced = op_slice(api, {"model_id": mid, **pending["options"]}, cfg)
+        file = sliced.get("sliced") or {}
+        if not file.get("id") or file.get("model_id") != mid:
+            return {"review": review_summary(state), "note": "No verified slice yet. Stay on the plate and check gcodes before retrying."}
+        check_version(api, state)
+        state["gcode_id"] = file["id"]
+        result = {k: v for k, v in sliced.items() if k != "next"}
+    if step == "live":
+        state["job_id"] = options["job_id"]
+    state["stage"] = step
+    return {**result, **project_review(api, cfg, state)}
+
+
 def op_show(api: Forge, args: dict, cfg: dict):
+    if "model_ids" in args:
+        return compose_models(api, {"target":"pc", **args}, cfg)
     targets = _targets(args)
-    mid, gid = args.get("model_id") or _picked(api, args), args.get("gcode_id")
+    mid = _resolve_model_ref(api, str(args["model_id"])) if args.get("model_id") else _picked(api, args)
+    gid = _resolve_gcode_ref(api, str(args["gcode_id"])) if args.get("gcode_id") else None
     if not mid and not gid and args.get("query"):
         # A named model must not silently turn into an empty HUD.
-        query = str(args["query"]).strip().casefold()
-        models = api.get("/models") or []
-        matches = [m for m in models if query == str(m.get("title", "")).casefold()]
-        if not matches:
-            words = set(re.findall(r"\w+", query))
-            matches = [m for m in models if words and words <= set(re.findall(r"\w+", str(m.get("title", "")).casefold()))]
-        if not matches:
-            raise Fail("no imported model matches query; search/import it first or give model_id")
-        identities = {(m.get("source"), m.get("source_id") or m.get("id")) for m in matches}
-        if len(identities) > 1:
-            raise Fail("several models match query; choose model_id from the library")
-        mid = matches[0]["id"]
-    if not mid and not gid:
-        state = api.get("/viewer/state") or {}
-        mid, gid = state.get("model_id"), state.get("gcode_id")
+        mid = _match_model_title(api.get("/models") or [], str(args["query"]))
+    explicit = any(args.get(k) not in (None, "") for k in ("model_id", "gcode_id", "query", "result", "source", "id"))
+    if not explicit and targets == ["projector"]:
+        if review := review_state():
+            check_version(api, review)
+            return project_review(api, cfg, review)
+        mid = (api.get("/playground").get("scene") or {}).get("model_id")
+        if mid:
+            return begin_review(api, cfg, mid)
+    if not explicit:
+        try:
+            job = api.get("/jobs/current") or {}
+        except Fail:
+            job = {}
+        job_gcode = job.get("gcode_id")
+        if job_gcode and job.get("state") not in ("done", "cancelled", "failed"):
+            gid = job_gcode
+            try:
+                mid = (api.get(f"/gcode/{q(gid)}") or {}).get("model_id")
+            except Fail:
+                mid = None
+        else:
+            state = api.get("/viewer/state") or {}
+            mid, gid = state.get("model_id"), state.get("gcode_id")
+    if targets == ["projector"]:
+        if args.get("gcode_id"):
+            raise Fail("Use projection to review the plate and slice before displaying G-code")
+        if not mid:
+            raise Fail("Choose a library model to begin projector review")
+        return begin_review(api, cfg, mid)
+    live = _shows_running_print(api, args, mid, gid)
     if mid or gid:   # displays that already show Forge switch at once
         api.post("/viewer/command", {"cmd": "load_gcode" if gid else "load_model",
                                      "args": {"gcode_id": gid} if gid else {"model_id": mid}, "target": "all"})
-    shown, failed, link = {}, {}, ""
+    if live:
+        api.post("/viewer/command", {"cmd": "live", "args": {}, "target": "all"})
+    shown, pending, failed, link = {}, {}, {}, ""
+    pg = bool(args.get("playground"))
     for target in targets:
         kiosk = bool(args.get("kiosk")) or target in ("tablet", "projector", "phone")
-        url = hud_url(cfg, target, mid, gid, kiosk, api.token)
+        url = hud_url(cfg, target, mid, gid, kiosk, api.token, live=live, playground=pg)
         link = redact(url)
         try:
             shown[target] = (show_phone(cfg, url, model_title(api, mid, gid)) if target == "phone"
                              else SHOW[target](cfg, url))
+            if target == "projector" and not DRY:
+                pending[target] = shown.pop(target)
         except Fail as exc:
             failed[target] = str(exc)
-    if not shown:
+    if not shown and not pending:
         raise Fail("; ".join(f"{t}: {m}" for t, m in failed.items()))
-    return clean({"shown": shown, "failed": failed, "link": link,
+    return clean({"shown": shown, "pending": pending, "failed": failed, "link": link,
                   "next": "drive it with operation viewer (rotate, set_view, zoom, explode, focus_part, layer, mode)"})
+
+
+def _shows_running_print(api: Forge, args: dict, mid, gid) -> bool:
+    """While a print runs, showing that print (or nothing in particular) means the live toolpath view on every
+    display (the user's rule, 2026-12-08); another model asked for by name stays a hologram."""
+    try:
+        job = api.get("/jobs/current") or {}
+    except Fail:
+        return False
+    job_gcode = job.get("gcode_id")
+    if not job_gcode or job.get("state") in ("done", "cancelled", "failed"):
+        return False
+    if not any(args.get(k) not in (None, "") for k in ("model_id", "gcode_id", "query", "result", "source", "id")):
+        return True
+    if gid:
+        return gid == job_gcode
+    try:
+        return bool(mid) and (api.get(f"/gcode/{job_gcode}") or {}).get("model_id") == mid
+    except Fail:
+        return False
 
 
 def op_hide(api: Forge, args: dict, cfg: dict):
@@ -1344,12 +2050,13 @@ def _hide_pc(state: dict) -> str:
 def _hide_projector(cfg: dict, args: dict) -> str:
     if not args.get("turn_off"):
         return "left as it is (turn_off true switches the projector off, only when the user asks)"
-    player = ((cfg.get("displays") or {}).get("projector") or {}).get("media_player")
-    if not player:
-        raise Fail("displays.projector.media_player is not set in config.json")
+    # Not media_player.turn_off: on this projector that is a full shutdown nothing remote can undo.
+    # script.projector_turn_off only switches the light off, so show/turn_on work again later.
+    script = ((cfg.get("displays") or {}).get("projector") or {}).get("off_script") or "script.projector_turn_off"
     if DRY:
-        return f"dry run: would turn off {player}"
-    HomeAssistant(cfg).service("media_player", "turn_off", {"entity_id": player})
+        return f"dry run: would run {script}"
+    omarchy_tv({"close": True})  # the app's page, when it showed one
+    HomeAssistant(cfg).service("script", "turn_on", {"entity_id": script})
     return "projector turned off"
 
 
@@ -1361,10 +2068,11 @@ OPERATIONS = {
     "status": op_status, "attention": op_attention, "answer": op_answer,
     "search": op_search, "details": op_details, "import": op_import, "generate": op_generate,
     "design": op_design, "design_script": op_design_script, "edit_design": op_edit_design,
-    "models": op_models, "model": op_model, "analyze": op_analyze, "transform": op_transform, "undo": op_undo,
+    "models": op_models, "model": op_model, "export_stl": op_export_stl, "analyze": op_analyze, "transform": op_transform, "undo": op_undo,
     "explain": op_explain, "profiles": op_profiles, "slice": op_slice, "gcodes": op_gcodes,
     "print": op_print, "pause": op_pause, "resume": op_resume, "cancel": op_cancel, "set": op_set,
-    "snapshot": op_snapshot, "check": op_check, "viewer": op_viewer, "show": op_show, "hide": op_hide,
+    "snapshot": op_snapshot, "check": op_check, "viewer": op_viewer, "playground": op_playground,
+    "show": op_show, "hide": op_hide, "projection": op_projection,
     "project_start": op_project_start, "projects": op_projects, "project": op_project,
     "project_update": op_project_update,
 }
@@ -1380,13 +2088,61 @@ def main() -> int:
         print(f"forge: arguments must be a JSON object ({exc})")
         return 1
     operation = str(args.get("operation") or "status")
+    if operation in ("show", "playground") and "display" in args and "target" not in args:
+        args["target"] = args.pop("display")
+    if operation == "move":  # a Playground move by another name
+        operation = args["operation"] = "playground"
+    ids = args.get("model_ids")
+    if operation in ("show", "playground") and isinstance(ids, list) and len(ids) == 1:
+        if not isinstance(ids[0], str) or not ids[0].strip() or args.get("model_id", ids[0]) != ids[0]:
+            print("forge: give one unambiguous library model_id")
+            return 1
+        args["model_id"] = ids[0]
+        del args["model_ids"]
+        if operation == "playground" and set(args) <= {"operation", "model_id", "target"}:
+            if args.get("target"):
+                operation = args["operation"] = "show"
+                args["playground"] = True
+            else:
+                # No display was requested. Resolve the model without replacing a shared assembly.
+                operation = args["operation"] = "model"
     handler = OPERATIONS.get(operation)
     if handler is None:
         print(f"forge: unknown operation {operation!r}; one of: {', '.join(OPERATIONS)}")
         return 1
     try:
         cfg = load_config()
-        result = handler(Forge(cfg), args, cfg)
+        api = Forge(cfg)
+        if operation != "projection" and (args.get("step") or args.get("approval_id")):
+            raise Fail("Projection approval cannot authorize another operation, including print")
+        if operation in ("show", "hide", "projection", "playground", "viewer", "print", "slice"):
+            with (state_dir() / "review.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise Fail("Another Forge action is in progress. Wait for its result") from None
+                review = review_state()
+                if review and operation == "slice" and args.get("model_id") in (None, review["model_id"]):
+                    # The model on the projector is sliced through its review: the
+                    # request becomes that step's question, settings included
+                    # (phone 2026-12-13 01:01: six refused slices in a row).
+                    keys = ("model_id", "profile", "settings", *SLICE_SETTINGS)
+                    result = op_projection(api, {"operation": "projection", "step": "sliced",
+                                                 **{k: args[k] for k in keys if k in args}}, cfg)
+                    print(json.dumps(result, ensure_ascii=False))
+                    return 0
+                if review and operation == "print" and (
+                    args.get("model_id") == review["model_id"] or (args.get("gcode_id") and args["gcode_id"] == review.get("gcode_id"))
+                    or (args.get("gcode_id") and (api.get("/gcode/" + q(args["gcode_id"])) or {}).get("model_id") == review["model_id"])
+                ):
+                    if review["stage"] != "sliced" or args.get("gcode_id") != review.get("gcode_id"):
+                        raise Fail("Review the slice first and use its exact G-code ID for print confirmation")
+                    check_version(api, review)
+                result = handler(api, args, cfg)
+                if operation == "hide" and args.get("turn_off") and "projector" in result.get("hidden", {}) and not DRY:
+                    save_review({})
+        else:
+            result = handler(api, args, cfg)
     except Fail as exc:
         print(f"forge {operation}: {exc}")
         return 1

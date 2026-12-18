@@ -26,13 +26,19 @@ function detectWeakGpu(): boolean {
   return cores <= 4 || mem <= 3;
 }
 
+const review = kind === 'projector' ? params.get('review') : null;
+
 export const env = {
+  review,
+  onPlate: review === 'plate' || review === 'sliced' || review === 'live',
   params,
   kind,
   /** what we announce in the WS hello: the explicit name if one was given, else the detected kind */
   displayName: displayParam || kind,
   projector: kind === 'projector',
   kiosk: params.get('kiosk') === '1' || kind === 'projector',
+  /** playground area: the composed scene alone, fullscreen, no HUD chrome */
+  playground: params.get('playground') === '1',
   boot: params.get('boot') !== '0',
   quality: ((params.get('quality') as QualityPref) || (kind === 'projector' ? 'low' : 'auto')) as QualityPref,
   layoutParam: params.get('layout') as Layout | null,

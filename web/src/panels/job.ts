@@ -1,6 +1,6 @@
 // Job panel: progress ring (outer = job, inner = current layer), layer/Z/ETA/elapsed/filament, pause/
 // resume/cancel with confirm, and — when idle — start a G-code from the list.
-import { api, errText } from '../net/api';
+import { api, authUrl, errText } from '../net/api';
 import { store } from '../store';
 import type { Commander } from '../commands';
 import type { JobState } from '../types';
@@ -19,6 +19,23 @@ export function buildJob(cmd: Commander, notify: Notify): PanelRefs {
   const controls = h('div', { class: 'jctl' });
   const idle = h('div', { class: 'jidle' });
   p.body.append(h('div', { class: 'jtop' }, ring.el, h('div', { class: 'jside' }, name, stats)), reason, controls, idle);
+
+  const rows = h('div');
+  const history = h('details', { class: 'sect' }, h('summary', null, 'PRINT HISTORY'), rows);
+  history.ontoggle = async () => {
+    if (!history.open) return;
+    rows.textContent = 'Loading…';
+    try {
+      const jobs = await api.get<JobState[]>('/api/jobs');
+      rows.textContent = jobs.length ? '' : 'No previous jobs';
+      for (const j of jobs) rows.append(h('div', { class: 'trow' },
+        h('span', null, j.name + ' · ' + j.state + ' · ' + fmtDuration(j.elapsed_s)),
+        btn('VIEW', () => cmd.act('load_gcode', { gcode_id: j.gcode_id }), 'small ghost'),
+        h('a', { href: authUrl('/api/timelapse/' + encodeURIComponent(j.id) + '.mp4'),
+          title: 'Download if recorded', target: '_blank', rel: 'noopener' }, 'MP4')));
+    } catch (e) { rows.textContent = errText(e); }
+  };
+  p.body.append(history);
 
   const post = async (path: string, body: unknown, label: string) => {
     try {

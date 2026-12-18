@@ -128,6 +128,8 @@ export interface VisionStatus {
   enabled: boolean;
   camera_id: string;
   interval_s: number;
+  first_check_after_layers: number;
+  timelapse: boolean;
   pause_threshold: number;
   warn_threshold: number;
   last: VisionCheck | null;
@@ -172,6 +174,52 @@ export interface ViewerCommand {
   target?: string;
 }
 
+// ------------------------------------------------------------------ playground
+
+export type PlaygroundShape = 'surface' | 'box' | 'cylinder' | 'sphere' | 'controller' | 'model';
+
+export interface PlaygroundRef {
+  id: string;
+  shape: PlaygroundShape | string;
+  label?: string | null;
+  color?: string | null;
+  visible: boolean;
+  /** content space of the scene's model: printer mm, Z up */
+  position: Vec3;
+  /** degrees, content space */
+  rotation: Vec3;
+  scale: number;
+  /** box-ish shapes (surface, box) */
+  size?: Vec3;
+  /** cylinder, sphere */
+  radius?: number;
+  height?: number;
+  /** shape 'model': the library model used as context */
+  model_id?: string | null;
+}
+
+export interface PlaygroundTransform {
+  position: Vec3;
+  rotation: Vec3;
+  scale: number;
+  visible: boolean;
+}
+
+export interface PlaygroundScene {
+  model_transform?: PlaygroundTransform;
+  model_id: string | null;
+  name: string | null;
+  refs: PlaygroundRef[];
+}
+
+export interface PlaygroundCatalogItem {
+  shape: PlaygroundShape | string;
+  label: string;
+  size?: Vec3;
+  radius?: number;
+  height?: number;
+}
+
 export interface SearchHit {
   source: string;
   id: string;
@@ -199,6 +247,7 @@ export interface Hello {
   printer: PrinterState | null;
   job: JobState | null;
   viewer: ViewerState | null;
+  playground?: PlaygroundScene | null;
   vision: VisionStatus | null;
   attention: Attention[];
 }

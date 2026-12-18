@@ -1,5 +1,4 @@
-// The holographic projection table: floor grid, projector disc with rotating tick rings, light cone,
-// gyroscope rings, particle dust, the scan plane and a cheap halo used when bloom is off.
+// Printer build plate with a subdued grid and optional holographic effects.
 import * as THREE from 'three';
 import { shared } from './shared';
 
@@ -47,45 +46,19 @@ void main() {
 }
 `;
 
+// A quiet square outline and 10 mm grid, with no radar sweep or central glow.
 const DISC_FRAG = /* glsl */ `
-uniform float uTime, uIntensity;
-uniform vec3 uColor, uAccent;
+uniform float uIntensity;
+uniform vec3 uColor;
+uniform vec2 uBed;
 varying vec2 vP;
-float ring(float r, float c, float w, float aa) { return 1.0 - smoothstep(w, w + aa, abs(r - c)); }
-float lines(float v) {
-  float d = abs(fract(v + 0.5) - 0.5);
-  return 1.0 - smoothstep(0.5, 1.6, d / max(fwidth(v), 1e-4));
-}
 void main() {
-  float r = length(vP);
-  if (r > 1.0) discard;
-  float a = atan(vP.y, vP.x);
-  float u = a / 6.2831853 + 0.5;
-  float aa = fwidth(r) * 1.4;
-  float c = 0.0;
-  c += ring(r, 0.988, 0.005, aa) * 1.3;
-  c += ring(r, 0.948, 0.0018, aa) * 0.8;
-  c += ring(r, 0.735, 0.002, aa) * 0.5;
-  c += ring(r, 0.43, 0.0018, aa) * 0.35;
-  c += ring(r, 0.25, 0.0015, aa) * 0.25;
-  float band = step(0.952, r) * step(r, 0.98);
-  float major = step(0.925, r) * step(r, 0.98);
-  float tick = lines(u * 180.0) * band * 0.7 + lines(u * 18.0) * major * 0.9;
-  float u1 = fract(u + uTime * 0.025);
-  c += ring(r, 0.865, 0.0045, aa) * step(0.45, fract(u1 * 48.0)) * step(fract(u1 * 2.0), 0.72) * 0.9;
-  float u2 = fract(u - uTime * 0.045);
-  c += ring(r, 0.80, 0.011, aa) * step(fract(u2 * 3.0), 0.2) * 0.85;
-  float u3 = fract(u + uTime * 0.07);
-  c += ring(r, 0.62, 0.006, aa) * step(fract(u3 * 5.0), 0.08) * 1.0;
-  float spokes = lines(u * 24.0) * step(r, 0.735) * step(0.25, r) * 0.11;
-  float circles = lines(r * 14.0) * step(r, 0.735) * 0.06;
-  float sa = fract(u - uTime * 0.11);
-  float radar = pow(1.0 - sa, 10.0) * step(r, 0.94) * 0.32;
-  float fill = 0.04 * (1.0 - r) + 0.1 * exp(-r * r * 10.0);
-  vec3 col = uColor * (c + tick + spokes + circles + radar + fill);
-  float notch = (1.0 - smoothstep(0.004, 0.012, abs(fract(u * 4.0 + 0.5) - 0.5) / 4.0)) * step(0.9, r) * step(r, 0.998);
-  col += uAccent * notch * 0.9;
-  gl_FragColor = vec4(col * uIntensity, 1.0);
+  vec2 mm = (vP + 1.0) * 0.5 * uBed;
+  vec2 g = abs(fract(mm / 10.0 - 0.5) - 0.5) / max(fwidth(mm / 10.0), vec2(1e-4));
+  float grid = 1.0 - min(min(g.x, g.y), 1.0);
+  float edge = max(abs(vP.x), abs(vP.y));
+  float border = smoothstep(0.99 - fwidth(edge), 0.99, edge);
+  gl_FragColor = vec4(uColor * (grid * 0.09 + border * 0.35) * uIntensity, 1.0);
   ${OUT}
 }
 `;
@@ -226,7 +199,7 @@ export class Stage {
   readonly cone: THREE.Mesh;
   readonly rings: THREE.Mesh[] = [];
   readonly gyro: THREE.Group;
-  /** disc, puck, cone and tick rings: scaled to the content footprint */
+  /** Plate geometry: scaled from the configured bed dimensions. */
   readonly table = new THREE.Group();
   readonly dust: THREE.Points;
   readonly scan: THREE.Mesh;
@@ -238,7 +211,7 @@ export class Stage {
     g.add(this.table);
 
     this.floor = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), new THREE.ShaderMaterial({
-      uniforms: { uTime: shared.uTime, uIntensity: { value: 1 }, uColor: { value: new THREE.Color('#1f7fb8') } },
+      uniforms: { uTime: shared.uTime, uIntensity: { value: 0.15 }, uColor: { value: new THREE.Color('#1f7fb8') } },
       vertexShader: FLOOR_VERT, fragmentShader: FLOOR_FRAG,
       transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
     }));
@@ -247,15 +220,15 @@ export class Stage {
     this.floor.renderOrder = -10;
     g.add(this.floor);
 
-    // physical projector puck (dark metal) under the light disc
+    // Dark square build plate under the grid.
     this.base = new THREE.Mesh(
-      new THREE.CylinderGeometry(DISC_R * 1.04, DISC_R * 1.1, 0.09, 96, 1, false),
+      new THREE.BoxGeometry(DISC_R * 2, 0.09, DISC_R * 2),
       new THREE.MeshStandardMaterial({ color: '#05121c', metalness: 0.8, roughness: 0.35 }),
     );
     this.base.position.y = -0.05;
     this.table.add(this.base);
 
-    this.disc = new THREE.Mesh(new THREE.CircleGeometry(DISC_R, 128), flatMat(DISC_FRAG, DISC_R, { uAccent: { value: new THREE.Color('#ffb347') } }));
+    this.disc = new THREE.Mesh(new THREE.PlaneGeometry(DISC_R * 2, DISC_R * 2), flatMat(DISC_FRAG, DISC_R, { uBed: { value: new THREE.Vector2(235, 235) } }));
     this.disc.rotation.x = -Math.PI / 2;
     this.disc.position.y = 0.002;
     this.disc.renderOrder = -5;
@@ -347,6 +320,10 @@ export class Stage {
     this.halo.renderOrder = -1;
     g.add(this.halo);
 
+    // Keep decorative light out of the model silhouette.
+    this.cone.visible = false;
+    this.gyro.visible = false;
+    for (const ring of this.rings) ring.visible = false;
     this.setProjector(opts.projector);
   }
 
@@ -372,11 +349,9 @@ export class Stage {
     this.halo.visible = opacity > 0.001;
   }
 
-  /** Content height drives the halo/gyro placement. */
-  /** Size the table to the content: `foot` = horizontal radius of the content on the table. */
+  /** Content height drives decorative placement; plate dimensions remain physical. */
   fitTo(height: number, foot: number): void {
-    const k = Math.min(1.15, Math.max(0.5, (foot * 1.3) / DISC_R));
-    this.table.scale.setScalar(k);
+    const k = 1;
     this.halo.position.y = 0.15 + height / 2;
     const hs = Math.max(1.4, Math.max(foot, height / 2) * 3.0);
     this.halo.scale.set(hs, hs, 1);
@@ -384,6 +359,13 @@ export class Stage {
     this.gyro.position.y = 0.15 + height * 0.55;
   }
 
+
+  /** Use the same mm-to-world conversion as the visible model or toolpath. */
+  setBed(x: number, y: number, scale: number): void {
+    if (![x, y, scale].every(v => Number.isFinite(v) && v > 0)) return;
+    this.table.scale.set(x * scale / (2 * DISC_R), 1, y * scale / (2 * DISC_R));
+    (this.disc.material as THREE.ShaderMaterial).uniforms.uBed.value.set(x, y);
+  }
 
   setScan(y: number | null, radius = 1.3, intensity = 1): void {
     if (y === null) {
@@ -393,7 +375,7 @@ export class Stage {
     this.scan.visible = true;
     this.scan.position.y = y;
     this.scan.scale.setScalar(radius);
-    (this.scan.material as THREE.ShaderMaterial).uniforms.uIntensity.value = intensity;
+    (this.scan.material as THREE.ShaderMaterial).uniforms.uIntensity.value = intensity * 0.25;
   }
 
   update(dt: number, t: number): void {

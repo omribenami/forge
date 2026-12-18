@@ -5,9 +5,9 @@ HUD's own routes.
     forge --config forge.yaml                  or   uvicorn --factory forge.app:create_app
 
 Components are built in the contract's order (printer, jobs, library, gcode, slicer, vision,
-attention, viewer, projects) with `<module>.create(config, bus, services)` and started in that order (stopped
-in reverse). The models and vision components are optional: one that is missing or fails to load is
-logged and left None, and the server runs without it (so are print projects).
+attention, viewer, playground, projects) with `<module>.create(config, bus, services)` and started in
+that order (stopped in reverse). The models and vision components are optional: one that is missing or
+fails to load is logged and left None, and the server runs without it (so are print projects).
 """
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
 
 from . import __version__
+from . import playground as playground_component
 from . import viewer as viewer_component
 from .ai import AI
 from .config import Config, load
@@ -40,12 +41,13 @@ from .events import EventBus
 from .printer import jobs as jobs_component
 from .printer import manager as printer_component
 from .printer.base import PrinterError
+from .playground import PlaygroundError
 from .viewer import ViewerCommandError
 
 log = logging.getLogger("forge")
 
 STATIC_DIR = Path(__file__).parent / "static"
-ORDER = ("printer", "jobs", "library", "gcode", "slicer", "vision", "attention", "viewer", "projects")
+ORDER = ("printer", "jobs", "library", "gcode", "slicer", "vision", "attention", "viewer", "playground", "projects")
 OPTIONAL = {"library": "forge.models.library", "gcode": "forge.models.gcode", "slicer": "forge.models.slicer",
             "vision": "forge.vision.watchdog", "attention": "forge.vision.attention", "projects": "forge.projects"}
 _ANSWER_PATH = re.compile(r"/api/attention/[^/]+/answer")
@@ -72,6 +74,7 @@ class Services:
         self.vision: Any = None
         self.attention: Any = None
         self.viewer: Any = None
+        self.playground: Any = None
         self.projects: Any = None
 
     async def start(self) -> None:
@@ -110,7 +113,8 @@ def load_config(path: str | None = None) -> Config:
 def build_services(config: Config, *, optional_components: bool = True) -> Services:
     svc = Services(config)
     own: dict[str, Callable[..., Any]] = {"printer": printer_component.create, "jobs": jobs_component.create,
-                                           "viewer": viewer_component.create}
+                                           "viewer": viewer_component.create,
+                                           "playground": playground_component.create}
     for name in ORDER:
         if name in own:
             setattr(svc, name, own[name](config, svc.bus, svc))
@@ -192,7 +196,8 @@ async def _websocket(websocket: WebSocket) -> None:
     """Server -> client: `hello` with a snapshot, then every bus event. Client -> server:
     {"type":"hello","display":"tablet"} registers a display (answered with a `display` frame
     carrying its id), {"type":"viewer.command","data":{...}} drives the viewer (a bad command is
-    answered with an `error` frame), {"type":"terminal","on":true} turns on `printer.log`."""
+    answered with an `error` frame), {"type":"playground.set","data":{...}} replaces the playground
+    scene, {"type":"terminal","on":true} turns on `printer.log`."""
     svc = services(websocket)
     queue = svc.bus.subscribe()
     display: dict | None = None
@@ -220,6 +225,11 @@ async def _websocket(websocket: WebSocket) -> None:
                     await svc.viewer.command(data.get("data"))
                 except ViewerCommandError as exc:
                     _direct(queue, "error", {"for": "viewer.command", "message": exc.message})
+            elif kind == "playground.set" and svc.playground is not None:
+                try:
+                    await svc.playground.set_scene(data.get("data"))
+                except PlaygroundError as exc:
+                    _direct(queue, "error", {"for": "playground.set", "message": exc.message})
             elif kind == "terminal" and svc.printer is not None:
                 on = bool(data.get("on"))
                 if on != terminal:
@@ -274,6 +284,7 @@ async def _snapshot(svc: Services) -> dict[str, Any]:
         "printer": await _safe(lambda: svc.printer.state(), None),
         "job": await _safe(lambda: svc.jobs.current(), None),
         "viewer": await _safe(lambda: svc.viewer.snapshot(), None),
+        "playground": await _safe(lambda: svc.playground.snapshot(), None),
         "vision": await _safe(lambda: svc.vision.status(), vision_default) if svc.vision is not None else vision_default,
         "attention": await _safe(lambda: svc.attention.list("open"), []) if svc.attention is not None else [],
     }
@@ -320,7 +331,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 def create_app(config: Config | None = None, *, optional_components: bool = True) -> FastAPI:
-    """The ASGI app. `optional_components=False` builds only the printer, jobs and viewer."""
+    """The ASGI app. `optional_components=False` builds only the printer, jobs, viewer and playground."""
     config = config or load_config()
     svc = build_services(config, optional_components=optional_components)
     app = FastAPI(title="Forge", version=__version__, lifespan=_lifespan)
@@ -328,6 +339,7 @@ def create_app(config: Config | None = None, *, optional_components: bool = True
     app.add_middleware(TokenAuth, token=svc.api_token)
     app.add_exception_handler(PrinterError, _status_error)
     app.add_exception_handler(ViewerCommandError, _status_error)
+    app.add_exception_handler(PlaygroundError, _status_error)
     import forge.api as api_package
     for info in sorted(pkgutil.iter_modules(api_package.__path__), key=lambda m: m.name):
         module_name = f"forge.api.{info.name}"

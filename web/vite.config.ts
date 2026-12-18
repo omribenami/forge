@@ -44,7 +44,8 @@ export default defineConfig({
   build: {
     outDir: '../src/forge/static',
     emptyOutDir: true,
-    target: 'es2022',
+    // chrome83: the projector's WebView (see src/polyfills.ts); es2022 left it a black page.
+    target: ['es2022', 'chrome83'],
     assetsInlineLimit: 0,
     chunkSizeWarningLimit: 1200,
   },

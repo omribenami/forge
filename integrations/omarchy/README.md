@@ -7,7 +7,7 @@ Forge's public API (`docs/ARCHITECTURE.md`).
 
 | File | What it is |
 |---|---|
-| `tool.json`, `run`, `test` | the `forge` user tool (Python 3, standard library only) |
+| `tool.json`, `run`, `test`, `fit_blender.py` | the `forge` user tool (Python 3, standard library only) |
 | `config.example.json` | its settings: copy to `config.json` next to `run` |
 | `SKILL.md` | the `3d-printing` skill: the workflows the assistant follows |
 | `bridge/` | `forge-omarchy-bridge`, its systemd user unit, example config and test |
@@ -17,9 +17,10 @@ Forge's public API (`docs/ARCHITECTURE.md`).
 One tool with an `operation` argument instead of many small tools: status, attention/answer,
 search/details/import, design/design_script/edit_design (Forma), generate (OpenSCAD), models/model,
 analyze, transform/undo, explain, profiles/slice/gcodes, print/pause/resume/cancel, set
-(temperatures, fan, speed, flow), snapshot/check (camera), viewer (3D viewer commands) and
-show/hide (displays). Operations are a table in `run` (`OPERATIONS`): a new one is a function, an
-entry there and an enum value in `tool.json`.
+(temperatures, fan, speed, flow), snapshot/check (camera), viewer (3D viewer commands),
+playground (compose the loaded model with reference objects — a controller, a wall, a magnet — to
+preview the fit), show/hide (displays). Operations are a table in `run` (`OPERATIONS`): a new one is
+a function, an entry there and an enum value in `tool.json`.
 
 Safety lives in the tool as well as in the skill: `print`, heating (`set` above 0 °C) and `cancel`
 first return the question to ask the user and act only with `"confirmed": true`; temperatures,
@@ -32,8 +33,11 @@ Displays (`show` / `hide`, `target`):
 - `tablet`: a Fully Kiosk tablet through Home Assistant (`fully_kiosk.load_url`); the page it
   showed before is kept and `hide` loads it back (else its "Load start URL" button).
 - `projector`: a Home Assistant script that wakes the projector and opens a URL
-  (`displays.projector.show_script`, field `url_field`). `hide` leaves it on; `turn_off: true`
-  calls `media_player.turn_off` on `displays.projector.media_player`.
+  (`displays.projector.show_script`, field `url_field`). This is asynchronous: the result is
+  `pending`, not `shown`, until visibility can be independently checked. `hide` leaves it on;
+  `turn_off: true` runs `displays.projector.off_script` (default `script.projector_turn_off`) —
+  deliberately not `media_player.turn_off`, which on this projector is a full shutdown no remote
+  can undo.
 - `phone`: a link through the Flux phone link (`share.url` on the user's fluxd socket).
 - `all`: pc, tablet and phone (never the projector unless named).
 
@@ -65,10 +69,18 @@ token are printed redacted.
 needs (Hyprland for the PC window, the user's fluxd socket for phone links). Everything else it
 does is HTTP to Forge and Home Assistant.
 
+### Files and projector review
+
+Use `import` with a ZIP path. The response identifies the selected model and lists other members when present. Pass `file_index` to select a different member in alphabetical order, starting at zero. Use `model` for a library ID and `details` for a search result.
+
+For a single model, call `show` with `target=projector` and `model_id`. A pending result means the display request is queued. Use `projection` to advance the review. A missing Playground endpoint indicates an outdated server.
+
+Use `export_stl` with `model_id` to save a local copy. When the user requests Flux delivery, pass the returned path to `send_to_phone` and check its result.
+
 ### Install
 
     dir=~/.config/omarchy-ai/tools/_drafts/forge
-    mkdir -p "$dir" && cp tool.json run test "$dir"/ && cp config.example.json "$dir/config.json"
+    mkdir -p "$dir" && cp tool.json run test fit_blender.py "$dir"/ && cp config.example.json "$dir/config.json"
     $EDITOR "$dir/config.json"                        # forge_url, Home Assistant, displays
     omarchy-ai-tool check "$dir"                      # validates and runs ./test
     omarchy-ai-tool propose "$dir"

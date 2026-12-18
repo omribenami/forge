@@ -5,11 +5,11 @@ import { computeLayout, env, type Layout } from '../env';
 import type { Rect } from '../viewer/callouts';
 import { h } from '../util';
 
-export type PanelKey = 'parts' | 'model' | 'project' | 'library' | 'printer' | 'job' | 'camera';
-export type LeftTab = 'parts' | 'model' | 'project';
-export type SheetTab = 'parts' | 'model' | 'project' | 'library' | 'print' | 'camera';
+export type PanelKey = 'parts' | 'model' | 'project' | 'playground' | 'library' | 'printer' | 'job' | 'camera';
+export type LeftTab = 'parts' | 'model' | 'project' | 'playground';
+export type SheetTab = 'parts' | 'model' | 'project' | 'playground' | 'library' | 'print' | 'camera';
 
-const SHEET_TABS: [SheetTab, string][] = [['parts', 'Parts'], ['model', 'Model'], ['project', 'Project'], ['library', 'Library'], ['print', 'Print'], ['camera', 'Cam']];
+const SHEET_TABS: [SheetTab, string][] = [['parts', 'Parts'], ['model', 'Model'], ['project', 'Project'], ['playground', 'Play'], ['library', 'Library'], ['print', 'Print'], ['camera', 'Cam']];
 
 export class Shell {
   readonly app: HTMLElement;
@@ -64,6 +64,7 @@ export class Shell {
       this.right, this.sheet, this.vbDock, this.caption, this.feed, this.toasts, this.kioskStatus, this.libOverlay,
       this.attention, this.drop, this.boot);
     if (env.kiosk) root.classList.add('kiosk');
+    if (env.playground) root.classList.add('pg-mode');
     if (env.projector) {
       root.classList.add('projector');
       document.documentElement.classList.add('projector-root');
@@ -91,7 +92,7 @@ export class Shell {
   private buildTabs(): void {
     const t = (key: LeftTab, label: string) => h('button', { class: 'tab', type: 'button', dataset: { tab: key }, onclick: () => this.setLeftTab(key) }, label);
     this.leftTabs.append(
-      t('parts', 'PARTS'), t('model', 'MODEL'), t('project', 'PROJECT'),
+      t('parts', 'PARTS'), t('model', 'MODEL'), t('project', 'PROJECT'), t('playground', 'PLAY'),
       h('button', { class: 'tab lib', type: 'button', title: 'Library', onclick: () => this.openLibrary(true) }, 'LIB ↗'),
       h('button', { class: 'tab collapse', type: 'button', title: 'Hide panel', onclick: () => this.toggleLeft(false) }, '◂'),
     );
@@ -133,7 +134,7 @@ export class Shell {
   reveal(key: PanelKey): void {
     if (this.layout === 'phone') this.setSheetTab(key === 'printer' || key === 'job' ? 'print' : (key as SheetTab));
     else if (key === 'library') this.openLibrary(true);
-    else if (key === 'parts' || key === 'model' || key === 'project') this.setLeftTab(key);
+    else if (key === 'parts' || key === 'model' || key === 'project' || key === 'playground') this.setLeftTab(key);
   }
 
   openLibrary(on: boolean): void {
@@ -153,7 +154,7 @@ export class Shell {
       return this.sheetTab === tab;
     }
     if (key === 'library') return this.libraryOpen;
-    if (key === 'parts' || key === 'model' || key === 'project') return this.leftOpen && this.leftTab === key;
+    if (key === 'parts' || key === 'model' || key === 'project' || key === 'playground') return this.leftOpen && this.leftTab === key;
     return true;
   }
 
@@ -166,14 +167,14 @@ export class Shell {
     const P = (k: PanelKey) => this.panels.get(k);
     if (!env.kiosk) {
       if (l === 'phone') {
-        for (const k of ['parts', 'model', 'project', 'library', 'printer', 'job', 'camera'] as PanelKey[]) {
+        for (const k of ['parts', 'model', 'project', 'playground', 'library', 'printer', 'job', 'camera'] as PanelKey[]) {
           const el = P(k);
           if (!el) continue;
           if (el.parentElement !== this.sheetBody) this.sheetBody.append(el);
           el.hidden = !this.isVisible(k);
         }
       } else {
-        for (const k of ['parts', 'model', 'project'] as PanelKey[]) {
+        for (const k of ['parts', 'model', 'project', 'playground'] as PanelKey[]) {
           const el = P(k);
           if (!el) continue;
           if (el.parentElement !== this.leftBody) this.leftBody.append(el);
@@ -217,6 +218,15 @@ export class Shell {
 
   computeFree(): Rect {
     const W = innerWidth, H = innerHeight;
+    if (env.onPlate) return { x: W * 0.035, y: H * 0.115, w: W * 0.93, h: H * 0.855 };
+    if (env.playground && env.projector) {
+      return { x: W * 0.04, y: H * 0.055, w: W * 0.92, h: H * 0.80 };
+    }
+    if (env.playground) {
+      const mobile = W < 700;
+      return { x: mobile ? 12 : 300, y: mobile ? 66 : 76,
+        w: W - (mobile ? 24 : 324), h: Math.max(100, H - (mobile ? 380 : 280)) };
+    }
     // projector: generous keystone/overscan margins; the band under the hologram is kept for captions
     if (env.projector) return { x: W * 0.08, y: H * 0.07, w: W * 0.84, h: H * 0.6 };
     if (env.kiosk) return { x: W * 0.04, y: H * 0.06, w: W * 0.92, h: H * 0.74 };

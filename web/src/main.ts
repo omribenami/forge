@@ -1,5 +1,6 @@
 // Forge workshop HUD — entry point. Wires the WebSocket link, the store, the holographic viewer, the HUD
 // chrome and the panels; then plays the boot sequence.
+import './polyfills';
 import '@fontsource/rajdhani/latin-400.css';
 import '@fontsource/rajdhani/latin-500.css';
 import '@fontsource/rajdhani/latin-600.css';
@@ -13,7 +14,7 @@ import { api, initToken } from './net/api';
 import { env } from './env';
 import { Link } from './net/link';
 import { store, type ShareMode } from './store';
-import type { Attention, DisplayInfo, GcodeFile, Hello, JobState, Model, Part, PrinterState, ViewerCommand, ViewerState, VisionCheck } from './types';
+import type { Attention, DisplayInfo, GcodeFile, Hello, JobState, Model, Part, PlaygroundScene, PrinterState, ViewerCommand, ViewerState, VisionCheck } from './types';
 import { Shell } from './hud/shell';
 import { Viewer } from './viewer/viewer';
 import { Commander } from './commands';
@@ -29,6 +30,9 @@ import { buildPrinter } from './panels/printer';
 import { buildJob } from './panels/job';
 import { buildCamera } from './panels/camera';
 import { buildProject, buildProjectLine, loadProjects, projectUpdated } from './panels/project';
+import { buildPlayground } from './panels/playground';
+import { buildPgArea } from './hud/pg-area';
+import { buildPgAreaClean } from './hud/pg-area-clean';
 
 initToken();
 
@@ -47,16 +51,59 @@ const commander = new Commander(viewer, link, {
 // An explicit display link must work even when the server has no current model.
 const requestedModel = env.params.get('model');
 const requestedGcode = env.params.get('gcode');
+if (env.review) {
+  shell.app.classList.add('review-mode');
+  const bar = document.createElement('div');
+  bar.className = 'review-stage';
+  const title = document.createElement('strong');
+  const detail = document.createElement('span');
+  bar.append(title, detail);
+  shell.app.append(bar);
+  title.textContent = ({ playground: '1 / 4   Playground', plate: '2 / 4   Build plate',
+    sliced: '3 / 4   Sliced', live: '4 / 4   Live' } as Record<string,string>)[env.review];
+  const update = () => {
+    const job = store.job.value, g = store.gcode.value, m = store.model.value;
+    const bed = store.printer.value?.bed;
+    if (env.review === 'playground') detail.textContent = 'Next · Plate';
+    if (env.review === 'plate') detail.textContent = m && bed
+      ? (m.analysis?.fits_bed === false ? 'Outside bed limits' : bed.x + ' × ' + bed.y + ' mm · Next: slice') : 'Loading plate…';
+    if (env.review === 'sliced') detail.textContent = g ? [
+      g.layer_count ? g.layer_count + ' layers' : '', g.est_seconds ? Math.ceil(g.est_seconds/60) + ' min' : '',
+      g.filament_g ? Math.ceil(g.filament_g) + ' g' : '',
+    ].filter(Boolean).join(' · ') || g.name : 'Loading layers…';
+    if (env.review === 'live') detail.textContent = job && job.id === env.params.get('job') && job.gcode_id === requestedGcode
+      ? job.state + ' · ' + Math.round(job.progress*100) + '% · Layer ' + job.layer + '/' + job.layer_count
+      : 'Reviewed job inactive';
+  };
+  store.model.on(update); store.printer.on(update); store.gcode.on(update); store.job.on(update);
+}
 if (requestedGcode) commander.act('load_gcode', { gcode_id: requestedGcode });
 else if (requestedModel) commander.act('load_model', { model_id: requestedModel });
+// ?live=1 (the projector during a print): the live toolpath view as soon as the running job is known, and it
+// stays live while that print runs (the server's shared viewer mode would otherwise switch it back).
+const requestedLive = env.review ? env.review === 'live' : env.params.get('live') === '1';
+const printing = (job: JobState | null): job is JobState =>
+  !!job?.gcode_id && !['done', 'cancelled', 'failed'].includes(job.state);
+if (requestedLive) {
+  let off = (): void => {};
+  const goLive = (job: JobState | null): boolean => {
+    if (!printing(job)) return false;
+    if (env.review && (job?.id !== env.params.get('job') || job?.gcode_id !== requestedGcode)) return false;
+    off();
+    commander.act('live');
+    return true;
+  };
+  if (!goLive(store.job.value)) off = store.job.on((job) => { goLive(job); }, true);
+}
 let initialSelection = true;
 function syncViewer(state: ViewerState): void {
+  if (env.review) return;
   if (initialSelection && (requestedModel || requestedGcode)) {
     initialSelection = false;
     return;
   }
   initialSelection = false;
-  commander.sync(state);
+  commander.sync(requestedLive && printing(store.job.value) ? { ...state, mode: 'live' } : state);
 }
 const input = new Input(viewer, shell.stage, commander);
 const readout = buildReadout(shell, viewer);
@@ -65,6 +112,12 @@ shell.app.append(specs);
 // kiosk/projector: one project line under the spec dock (its own element; the dock stays as it is)
 const projectLine = env.kiosk || env.projector ? buildProjectLine() : null;
 if (projectLine) shell.app.append(projectLine);
+// the projection build's assembly workspace is the default; ?pg=clean opts into the
+// bare playground (scene alone + mm/in scale + related-models list)
+if (env.playground) {
+  const clean = new URLSearchParams(location.search).get('pg') === 'clean';
+  shell.app.append(clean ? buildPgAreaClean(viewer, notify) : buildPgArea(viewer, notify, link));
+}
 const placeFloating = () => {
   const f = viewer.freeRect;
   // The spec dock: a column beside the hologram on wide screens, a row above it on phone/kiosk/projector.
@@ -133,7 +186,8 @@ else {
   shell.register('printer', buildPrinter(notify).el);
   shell.register('job', buildJob(commander, notify).el);
   shell.register('camera', buildCamera(shell, notify).el);
-  shell.register('project', buildProject(commander).el);
+  shell.register('project', buildProject(commander, notify).el);
+  shell.register('playground', buildPlayground(viewer, notify).el);
 }
 shell.apply();
 const attention = new AttentionOverlay(shell.attention, notify);
@@ -165,13 +219,16 @@ link.on('hello', (d: Hello & Record<string, any>) => {
   if (d.printer) store.printer.set(d.printer);
   store.job.set(d.job ?? d.printer?.job ?? null);
   if (d.vision) store.vision.set(d.vision);
-  store.attention.set(Array.isArray(d.attention) ? d.attention : []);
+  const notices = Array.isArray(d.attention) ? d.attention : [];
+  if (requestedModel || requestedGcode || requestedLive) attention.dismissExisting(notices);
+  store.attention.set(notices);
   for (const k of ['display_id', 'id']) if (typeof d[k] === 'string') commander.myIds.add(d[k]);
   if (d.you?.id) commander.myIds.add(String(d.you.id));
   if (d.viewer) {
     identify(d.viewer.displays);
     if (store.share.value !== 'solo' || !viewer.model) syncViewer(d.viewer);
   }
+  if (d.playground !== undefined) store.playground.set(d.playground ?? null);
 });
 link.on('printer.state', (p: PrinterState) => {
   store.printer.set(p);
@@ -211,6 +268,7 @@ link.on('attention.new', (a: Attention) => attention.push(a));
 link.on('attention.answered', (a: Attention) => attention.answered(a));
 link.on('viewer.command', (c: ViewerCommand) => commander.remote(c));
 link.on('viewer.state', (s: ViewerState) => identify(s?.displays));
+link.on('playground.state', (s: PlaygroundScene | null) => store.playground.set(s ?? null));
 link.on('notice', (n: { level?: 'info' | 'warn' | 'error'; text?: string }) => {
   if (n?.text) notify(n.level === 'error' || n.level === 'warn' ? n.level : 'info', n.text);
 });
@@ -221,11 +279,13 @@ link.connect();
 setTimeout(async () => {
   if (helloSeen) return;
   try {
-    const [state, printer] = await Promise.all([
+    const [state, printer, playground] = await Promise.all([
       api.get<ViewerState>('/api/viewer/state').catch(() => null),
       api.get<PrinterState>('/api/printer').catch(() => null),
+      api.get<{ scene: PlaygroundScene | null }>('/api/playground').catch(() => null),
     ]);
     if (printer) { store.printer.set(printer); store.job.set(printer.job ?? null); }
+    if (playground) store.playground.set(playground.scene ?? null);
     void loadProjects();
     if (state && !helloSeen) syncViewer(state);
   } catch { /* offline: standby hologram stays */ }

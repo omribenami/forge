@@ -1,0 +1,231 @@
+"""PlaygroundHub: a library model composed with reference objects (a controller, a magnet, a surface,
+… ) so a fit can be previewed on every display before anything is printed.
+
+The scene is one printed part (`model_id`) plus a list of reference objects. Each reference is a
+primitive from the catalog (surface, box, cylinder, sphere, a controller proxy) or another library
+model used as context. Transforms live in the model's own content space — printer millimetres, Z up —
+so a reference at `[0, 0, 0]` sits at the model's origin and the HUD can drop the whole group into the
+same normalisation the model gets. The hub validates a scene, keeps it, and rebroadcasts it as
+`playground.state`; the REST API sets/clears it for assistants and the HUD edits it the same way.
+"""
+from __future__ import annotations
+
+import copy
+import inspect
+import math
+from typing import Any
+
+from .config import Config
+from .events import EventBus
+from .store import new_id
+
+# shape -> label + default dimensions (millimetres). The catalog is served to assistants so they can
+# compose a scene without guessing field names.
+SHAPES: dict[str, dict[str, Any]] = {
+    "surface": {"label": "flat surface (wall, desk, plate)", "size": [200.0, 200.0, 2.0]},
+    "box": {"label": "box", "size": [40.0, 40.0, 40.0]},
+    "cylinder": {"label": "cylinder (magnet, boss, hole gauge)", "radius": 10.0, "height": 5.0},
+    "sphere": {"label": "sphere (magnet, knob)", "radius": 10.0},
+    "controller": {"label": "game controller (fit proxy)"},
+    "model": {"label": "library model used as context"},
+}
+MAX_REFS = 12
+
+
+class PlaygroundError(ValueError):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _finite(value: Any, key: str) -> float:
+    if isinstance(value, bool):
+        raise PlaygroundError(f"{key} must be a number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise PlaygroundError(f"{key} must be a number") from None
+    if not math.isfinite(number):
+        raise PlaygroundError(f"{key} must be a finite number")
+    return number
+
+
+def _positive(value: Any, key: str, default: float | None = None) -> float:
+    if value is None:
+        if default is None:
+            raise PlaygroundError(f"{key} is required")
+        return default
+    number = _finite(value, key)
+    if number <= 0:
+        raise PlaygroundError(f"{key} must be greater than 0")
+    return number
+
+
+def _vec3(value: Any, key: str, default: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> list[float]:
+    if value is None:
+        return list(default)
+    if not isinstance(value, (list, tuple)) or len(value) < 3:
+        raise PlaygroundError(f"{key} must be [x, y, z]")
+    return [round(_finite(value[i], f"{key}[{i}]"), 3) for i in range(3)]
+
+
+def _flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.lower() in ("true", "false", "on", "off", "yes", "no", "1", "0"):
+        return value.lower() in ("true", "on", "yes", "1")
+    raise PlaygroundError("visible must be true or false")
+
+
+def _text(value: Any, key: str, limit: int = 120) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text[:limit] if text else None
+
+
+def _color(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text.startswith("#"):
+        text = text[1:]
+    if len(text) == 6 and all(c in "0123456789abcdef" for c in text):
+        return f"#{text}"
+    raise PlaygroundError("color must be a hex string like '#ff8800'")
+
+
+async def _maybe(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value
+
+
+def _initial_state() -> dict[str, Any]:
+    return {"model_id": None, "name": None, "refs": []}
+
+
+class PlaygroundHub:
+    def __init__(self, config: Config, bus: EventBus, services: Any):
+        self.config = config
+        self.bus = bus
+        self.services = services
+        self._state = _initial_state()
+
+    @property
+    def state(self) -> dict[str, Any]:
+        return self.snapshot()
+
+    def snapshot(self) -> dict[str, Any]:
+        return copy.deepcopy(self._state)
+
+    def catalog(self) -> list[dict[str, Any]]:
+        return [{"shape": shape, **{k: copy.deepcopy(v) for k, v in defn.items()}}
+                for shape, defn in SHAPES.items()]
+
+    async def set_scene(self, data: Any) -> dict[str, Any]:
+        """Merge-update the scene from {model_id?, name?, refs?} (only present keys change); returns it."""
+        if not isinstance(data, dict):
+            raise PlaygroundError("a scene is an object {model_id, name, refs}")
+        before = copy.deepcopy(self._state)
+        candidate = copy.deepcopy(before)
+        if "model_id" in data:
+            candidate["model_id"] = await self._model_id(data.get("model_id"))
+        if "name" in data:
+            candidate["name"] = _text(data.get("name"), "name")
+        if "refs" in data:
+            candidate["refs"] = await self._refs(data.get("refs"))
+        if "model_transform" in data:
+            raw = data["model_transform"]
+            if raw is None:
+                raw = {}
+            if not isinstance(raw, dict):
+                raise PlaygroundError("model_transform must be an object")
+            candidate["model_transform"] = {
+                "position": _vec3(raw.get("position"), "model_transform.position"),
+                "rotation": _vec3(raw.get("rotation"), "model_transform.rotation"),
+                "scale": _positive(raw.get("scale", 1), "model_transform.scale"),
+                "visible": _flag(raw.get("visible", True)),
+            }
+        self._state = candidate
+        if self._state != before:
+            self._publish_state()
+        return self.snapshot()
+
+    async def clear(self) -> dict[str, Any]:
+        before = copy.deepcopy(self._state)
+        self._state = _initial_state()
+        if self._state != before:
+            self._publish_state()
+        return self.snapshot()
+
+    # ------------------------------------------------------------------ validation
+    async def _model_id(self, value: Any) -> str | None:
+        if value in (None, ""):
+            return None
+        ident = str(value).strip()
+        if not ident:
+            return None
+        return await self._existing(ident)
+
+    async def _existing(self, ident: str) -> str:
+        getter = getattr(getattr(self.services, "library", None), "get", None)
+        if not callable(getter):
+            return ident
+        try:
+            found = await _maybe(getter(ident))
+        except (LookupError, FileNotFoundError):
+            found = None
+        except Exception:  # noqa: BLE001 - a broken store must not block the playground
+            return ident
+        if not found:
+            raise PlaygroundError(f"no model {ident!r}", 404)
+        return ident
+
+    async def _refs(self, value: Any) -> list[dict[str, Any]]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise PlaygroundError("refs must be a list of reference objects")
+        if len(value) > MAX_REFS:
+            raise PlaygroundError(f"at most {MAX_REFS} reference objects")
+        return [await self._ref(raw, i) for i, raw in enumerate(value)]
+
+    async def _ref(self, raw: Any, index: int) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            raise PlaygroundError(f"refs[{index}] must be an object")
+        shape = str(raw.get("shape") or "").strip().lower()
+        if shape not in SHAPES:
+            raise PlaygroundError(
+                f"refs[{index}].shape {raw.get('shape')!r} must be one of: {', '.join(SHAPES)}")
+        ref: dict[str, Any] = {
+            "id": str(raw.get("id") or "").strip() or new_id("r"),
+            "shape": shape,
+            "label": _text(raw.get("label"), "label"),
+            "color": _color(raw.get("color")),
+            "visible": _flag(raw.get("visible", True)),
+            "position": _vec3(raw.get("position"), f"refs[{index}].position"),
+            "rotation": _vec3(raw.get("rotation"), f"refs[{index}].rotation"),
+            "scale": _positive(raw.get("scale", 1.0), "scale", 1.0),
+        }
+        defaults = SHAPES[shape]
+        if "size" in defaults:
+            ref["size"] = _vec3(raw.get("size"), f"refs[{index}].size", tuple(defaults["size"]))
+        if "radius" in defaults:
+            ref["radius"] = _positive(raw.get("radius", defaults["radius"]), "radius", defaults["radius"])
+        if "height" in defaults:
+            ref["height"] = _positive(raw.get("height", defaults["height"]), "height", defaults["height"])
+        if shape == "model":
+            ident = raw.get("model_id")
+            if ident in (None, ""):
+                raise PlaygroundError(f"refs[{index}] is a model reference; give model_id")
+            ref["model_id"] = await self._existing(str(ident).strip())
+        return ref
+
+    def _publish_state(self) -> None:
+        self.bus.publish("playground.state", self.snapshot())
+
+
+def create(config: Config, bus: EventBus, services: Any) -> PlaygroundHub:
+    return PlaygroundHub(config, bus, services)

@@ -95,13 +95,13 @@ async def import_model(body: ImportBody, svc=Depends(get_services)):
 
 
 @router.post("/models/upload")
-async def upload_model(file: UploadFile = File(...), svc=Depends(get_services)):
+async def upload_model(file: UploadFile = File(...), svc=Depends(get_services), file_index: int | None = None):
     lib = svc.library
     with tempfile.TemporaryDirectory(prefix="forge-up-", dir=lib.tmp) as tmp:
         path = Path(tmp) / "upload.bin"
         await save_upload(file, path, MAX_UPLOAD)
         with errors():
-            return await lib.import_file(path, file.filename or "upload.stl", source="upload")
+            return await lib.import_file(path, file.filename or "upload.stl", source="upload", file_index=file_index)
 
 
 @router.post("/models/generate")

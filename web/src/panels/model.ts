@@ -2,7 +2,7 @@
 // version history and slicing (options → slice.progress ring → result with view/print).
 import { api, authUrl, errText } from '../net/api';
 import { store } from '../store';
-import type { Commander } from '../commands';
+import { projectorUrl, type Commander } from '../commands';
 import type { GcodeFile, JobState, Model, Profile } from '../types';
 import { ago, armConfirm, clear, fmtDuration, fmtNum, h } from '../util';
 import { btn, panel, Ring, type PanelRefs } from '../hud/widgets';
@@ -21,7 +21,37 @@ export function buildModel(cmd: Commander, notify: Notify, reload: (id: string) 
     const d = h('details', { class: 'sect', open }, h('summary', null, title), body);
     return d;
   };
-  p.body.append(empty, ident, section('ANALYSIS', analysis), section('TRANSFORM', tools), section('SLICE', slice), section('VERSIONS', versions, false));
+  const stage = h('select', { class: 'inp wide', 'aria-label': 'Projector view' },
+    h('option', { value: 'playground' }, 'Playground'),
+    h('option', { value: 'plate' }, 'Build plate'),
+    h('option', { value: 'sliced' }, 'Selected toolpath'),
+    h('option', { value: 'live' }, 'Current print'));
+  const project = async (local: boolean) => {
+    const view = stage.value;
+    const job = store.job.value;
+    const model = store.model.value?.id;
+    const gcode = store.gcode.value?.id;
+    if (view === 'live' && (!job?.gcode_id || ['done', 'failed', 'cancelled'].includes(job.state)))
+      return notify('warn', 'No active print');
+    if (view === 'sliced' && !gcode) return notify('warn', 'View a toolpath first');
+    const mesh = view === 'plate' || view === 'playground';
+    if (mesh && !model) return notify('warn', 'Load a model first');
+    const mid = mesh ? model : undefined;
+    const gid = view === 'live' ? job?.gcode_id : view === 'sliced' ? gcode : undefined;
+    if (local) {
+      window.open(projectorUrl(view, mid, gid, view === 'live' ? job?.id : undefined), '_blank', 'noopener');
+      return;
+    }
+    try {
+      await api.post('/api/viewer/command', { target: 'projector', cmd: 'project',
+        args: { stage: view, model_id: mid, gcode_id: gid } });
+      notify('info', 'View sent to connected projectors');
+    } catch (e) { notify('error', errText(e)); }
+  };
+  const projection = h('div', null, stage, h('div', { class: 'trow end' },
+    btn('OPEN IN TAB', () => void project(true), 'small ghost'),
+    btn('SEND TO PROJECTOR', () => void project(false), 'small')));
+  p.body.append(section('PROJECTOR', projection, false), empty, ident, section('ANALYSIS', analysis), section('TRANSFORM', tools), section('SLICE', slice), section('VERSIONS', versions, false));
 
   // ------------------------------------------------------------ transform tools
   let busy = false;
@@ -42,6 +72,10 @@ export function buildModel(cmd: Commander, notify: Notify, reload: (id: string) 
       tools.classList.remove('busy');
     }
   };
+  const instruction = h('input', { class: 'inp wide', placeholder: 'Describe a change to the generated design' });
+  tools.append(instruction, btn('EDIT DESIGN', () => {
+    if (instruction.value.trim()) void transform([{ op: 'edit', instruction: instruction.value.trim() }], 'Design edit');
+  }, 'small'));
   const undo = async () => {
     const m = store.model.value;
     if (!m || busy) return;

@@ -2,7 +2,7 @@
 // vision watchdog's last verdict badge (ok/warning/failure, confidence, summary).
 import { api, authUrl, errText } from '../net/api';
 import { store } from '../store';
-import type { VisionCheck } from '../types';
+import type { VisionCheck, VisionStatus } from '../types';
 import { add, ago, clear, h } from '../util';
 import { btn, panel, type PanelRefs } from '../hud/widgets';
 import type { Shell } from '../hud/shell';
@@ -32,9 +32,68 @@ export function buildCamera(shell: Shell, notify: Notify): PanelRefs {
   p.body.append(view, badge);
 
   let camId = '';
+  const settings = h('form');
+  const history = h('div');
+  const options = h('details', { class: 'sect' }, h('summary', null, 'WATCHDOG SETTINGS'), settings);
+  const checks = h('details', { class: 'sect' }, h('summary', null, 'RECENT CHECKS'), history);
+  p.body.append(options, checks);
+  const snapshot = h('a', { target: '_blank', rel: 'noopener' }, 'SNAPSHOT');
+  p.actions.append(snapshot);
+  options.ontoggle = async () => {
+    if (!options.open) return;
+    settings.textContent = 'Loading…';
+    try {
+      const [v, cams] = await Promise.all([api.get<VisionStatus>('/api/vision/status'),
+        api.get<{ id: string; name: string }[]>('/api/vision/cameras')]);
+      const camera = h('select', { class: 'inp wide', 'aria-label': 'Watchdog camera' },
+        ...cams.map(c => h('option', { value: c.id, selected: c.id === v.camera_id }, c.name || c.id)));
+      const enabled = h('input', { type: 'checkbox', checked: v.enabled });
+      const timelapse = h('input', { type: 'checkbox', checked: v.timelapse });
+      settings.replaceChildren(camera, h('label', { class: 'trow' }, enabled, 'Monitor prints'),
+        h('label', { class: 'trow' }, timelapse, 'Record timelapse'));
+      const fields = [
+        ['interval_s', 'Interval (seconds)', 10, 3600, 1],
+        ['first_check_after_layers', 'First check after layers', 0, 100000, 1],
+        ['warn_threshold', 'Warning threshold', 0, 1, 0.01],
+        ['pause_threshold', 'Pause threshold', 0, 1, 0.01],
+      ] as const;
+      const inputs = fields.map(([key, label, min, max, step]) => {
+        const input = h('input', { class: 'inp', type: 'number', min, max, step,
+          required: true, value: String(v[key]), style: { width: '6em' } });
+        settings.append(h('label', { class: 'trow' }, label, input));
+        return [key, input] as const;
+      });
+      const save = h('button', { class: 'btn primary small', type: 'submit' }, 'SAVE SETTINGS');
+      settings.append(save);
+      settings.onsubmit = async e => {
+        e.preventDefault();
+        save.disabled = true;
+        try {
+          store.vision.set(await api.put<VisionStatus>('/api/vision/settings', {
+            enabled: enabled.checked, timelapse: timelapse.checked, camera_id: camera.value || undefined,
+            ...Object.fromEntries(inputs.map(([key, input]) => [key, input.valueAsNumber])),
+          }));
+          notify('info', 'Watchdog settings saved');
+        } catch (error) { notify('error', errText(error)); }
+        finally { save.disabled = false; }
+      };
+    } catch (e) { settings.textContent = errText(e); }
+  };
+  checks.ontoggle = async () => {
+    if (!checks.open) return;
+    try {
+      const recent = await api.get<VisionCheck[]>('/api/vision/checks?limit=20');
+      history.textContent = recent.length ? '' : 'No checks yet';
+      for (const c of recent) history.append(h('p', null,
+        h('a', { href: authUrl(c.snapshot_url), target: '_blank', rel: 'noopener' }, ago(c.at) + ' · ' + c.verdict),
+        ' ' + c.summary));
+    } catch (e) { history.textContent = errText(e); }
+  };
   let streaming = '';
   const want = () => shell.isVisible('camera') && !document.hidden && !!camId;
   const sync = () => {
+    snapshot.hidden = !camId;
+    snapshot.href = authUrl('/api/vision/cameras/' + encodeURIComponent(camId) + '/snapshot.jpg');
     const url = want() ? authUrl(`/api/vision/cameras/${encodeURIComponent(camId)}/stream`) : '';
     if (url === streaming) return;
     streaming = url;
@@ -57,7 +116,7 @@ export function buildCamera(shell: Shell, notify: Notify): PanelRefs {
         if (cams?.[0]) p.status.textContent = (cams[0].name || cams[0].id).toUpperCase();
       } catch { camId = ''; }
     }
-    if (camId && !p.status.textContent) p.status.textContent = camId.toUpperCase();
+    if (camId) p.status.textContent = camId.toUpperCase();
     sync();
   };
   store.vision.on((v) => {
