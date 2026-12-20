@@ -192,7 +192,7 @@ every setting:
 | Section | What you set |
 |---|---|
 | `printer` | `backend: marlin \| octoprint \| moonraker \| simulator`, the USB port or URL, bed size, `default_profile` |
-| `slicer` | profiles from [`profiles/`](profiles) (`biqu-b1`, `biqu-b1-klipper`, …), or your own PrusaSlicer `.ini` |
+| `slicer` | profiles from [`profiles/`](profiles) (`biqu-b1`, `biqu-b1-klipper`, `biqu-b1-klipper-sturdy` for tall supports, …), or your own PrusaSlicer `.ini` |
 | `ai` | any OpenAI-compatible endpoint and the models to use (default: the Vercel AI Gateway) |
 | `vision` | the cameras (HTTP snapshot, MJPEG, RTSP, Frigate, USB webcam), how often to check, confidence thresholds, what pauses a print |
 | `notify` | where questions and "print done" go |

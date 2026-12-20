@@ -1,9 +1,9 @@
 ---
 name: 3d-printing
-description: 3D printing with Forge - design a custom part or find one online, show it as a hologram on the PC, wall tablet, projector or phone, turn/explode/zoom it by voice, preview the fit against reference objects (a controller, a wall, a magnet), adjust it, slice, print after the user confirms, watch the print and answer the printer's questions.
+description: 3D printing with Forge - design a part or find one online, show it as a hologram on PC, tablet, projector or phone, compose and preview the Forge playground (fit against reference objects - a controller, a wall, a magnet - on any display, including the HY300 projector), adjust, slice, print, watch and answer the printer.
 created: 2026-12-07 00:00
-updated: 2026-12-09 22:30
-revision: 7
+updated: 2026-12-20 01:15
+revision: 10
 ---
 
 Use the forge tool for every step. Take every id (m_..., g_..., a_..., part ids) from the tool's answers; never invent one. Keep spoken answers short: name, size, time, grams.
@@ -19,8 +19,9 @@ HY300Pro review
 - Live preview requires a running job matching the reviewed slice. Starting a print always needs a separate explicit print request and clear-bed confirmation. Never interpret approval to view as permission to print.
 
 Assembly and fit
+- Showing a model with another object to see if it fits and works goes to Codex: a playground call that composes references (scene refs, several model_ids) or checks the fit (check_fit, mate_points, inspect_mesh) starts that task instead of running. Tell the user it is on it; for small moves afterwards (ref_id + direction) the rules below still apply.
 - Before composing multiple library models verify the object roles. Names mentioning a device often describe its holder. Never substitute another bracket for the device. For a side-by-side preview use playground with model_ids (primary first) and target. Verify the returned refs and use view=current with view_display=projector to check the actual HY300Pro after loading. Pending only means queued.
-- For spatial requests use playground with view=multi and a concrete visual_question before deciding, then verify after changes. Use view=current for just the user's angle. Optionally set view_display (pc, tablet, phone, projector). Only a visible, updated workspace can answer. Describe observations separately from measurements. If visual evidence is missing, say so.
+- For spatial requests use playground with view=multi and a concrete visual_question before deciding, then verify after changes. Use view=current for just the user's angle. Optionally set view_display (pc, tablet, phone, projector). Only a visible, updated workspace can answer. Describe observations separately from measurements. Treat near-even visual probabilities as unknown even when labeled yes. Never infer mechanical clearance from pixels. If visual evidence is missing, say so.
 - Read focus for recent selection and A/B surface points (XYZ mm and normals). For “this part” use selected. If ambiguous ask the user to tap Pick surface A, then B on the other part. Only when asked to join them, use mate_points=true with ref_id of the moving reference. This rotates and translates it to oppose the normals, preserves the fixed part, and requests fresh views. Twist is unconstrained. Verify fit with check_fit for library models. For moves add visual_question to verify the new view. Never repeat an edit when only verification failed.
 - Read playground first. Identify the fixed support, moving assembly and intended contact features. Use the actual library models. Keep linked parts together and check units against known dimensions before rescaling.
 - Call playground with inspect_mesh=true and model_id for each model. Compare bounds and plane landmarks. Subtract ref_origin_mm from reference landmarks before applying scale, XYZ Euler rotation and position. Primary landmarks use their source origin. Look for opposing normals, several separated matching features and a free insertion path. A centroid can fall in a hole. If two poses remain plausible, ask which face touches or request a seated view. Describe a preview as tentative until interference and clearance are checked.
@@ -29,10 +30,10 @@ Assembly and fit
 - Example spoken instruction “Move the bracket 5 mm toward Front”. Report the part and actual before_mm → after_mm. A target or display acknowledgement alone proves no movement. Never retry a relative move blindly after a timeout. Read the scene and compare first.
 
 Get the part
-1. Something that does not exist or needs the user's own sizes ("make me a bracket for...", "design a holder for my..."): design, with description = what it is for + every size the user said, in mm. Ask ONE short question only when a size it cannot work without is missing (the pipe's diameter); otherwise choose sensible values and say them. Search first only when the user names a known object.
+1. Something that does not exist or needs the user's own sizes ("make me a bracket for...", "design a holder for my..."): design, with description = what it is for + every size the user said, in mm. Ask ONE short question only when a size it cannot work without is missing (the pipe's diameter); otherwise choose sensible values and say them. Search first only when the user names a known object. design (and generate) hands the job to Codex, which designs, checks and adds the model to the library: tell the user it is being designed and that you will say when it is ready; the task's report has the model_id.
 2. A known object ("a Benchy", "a GoPro mount", "a cable clip"): search with an English query (also when the user speaks Hebrew) -> tell the top 3 in a few words (title, author, likes) -> import the one they pick (source + id). Nothing fits: design it. A file on this computer: import with path.
 3. Show it at once as a hologram: show with model_id, target where the user is (pc by default). Say its size and the estimated time and filament from the answer, then offer to change it.
-4. Changes: edit_design (model_id, instruction with sizes) for a designed part; transform for any model: scale {factor} or {size_mm}, rotate {axis, degrees}, mirror, lay_flat, center, cut, drill, hollow, emboss_text {text, face, depth_mm, text_size_mm}, repair. undo goes back one version. After a change: viewer cmd scan replays the build-up on every display.
+4. Changes: edit_design (model_id, instruction with sizes) for a designed part. Codex saves a new revision. Include accepted constraints, corrections and reference IDs. Wait for its returned model_id and verify that exact revision before showing it. Use transform for any model: scale {factor} or {size_mm}, rotate {axis, degrees}, mirror, lay_flat, center, cut, drill, hollow, emboss_text {text, face, depth_mm, text_size_mm}, repair. undo goes back one version. After a change: viewer cmd scan replays the build-up on every display.
 5. "What is this part for?": explain names and explains the parts; point at one with viewer focus_part / highlight_part / isolate_part {part_id}.
 
 Slice and print
@@ -63,7 +64,7 @@ Displays ("show me the model on the tablet", "put it on the wall", "show the liv
 13. When done: `hide` `target="tablet"` (back to its page). `hide` `target="projector"` leaves it on; `turn_off=true` only when the user asks to switch the projector off.
 
 Playground (preview the fit: "will this mount fit my controller?", "show it against the wall")
-14. `operation="playground"` composes the loaded model with reference objects around it, live on every display. No arguments: reads the scene + the shape catalog (surface, box, cylinder, sphere, controller = an Xbox-style controller, model = another library model). `scene` sets/merge-updates it; `clear: true` empties it. Refs sit in the model's own space (printer mm, Z up, primary source coordinate frame) and follow the model you show: `position` [x,y,z], `rotation` [x,y,z] degrees, `scale`, `size` [x,y,z] (surface/box), `radius`/`height` (cylinder/sphere), `model_id` (shape model), optional `label`, `color` '#rrggbb', `visible`. Example, a magnet resting on top: `scene={"refs":[{"shape":"cylinder","radius":6,"height":2,"position":[0,0,12],"label":"magnet"}]}`. Build the scene from what the user describes, say what you placed, and `clear` it when done.
+14. `operation="playground"` composes the loaded model with reference objects around it, live on every display. No arguments: reads the scene + the shape catalog (surface, box, cylinder, sphere, controller = an Xbox-style controller, model = another library model). `scene` sets/merge-updates it; `clear: true` empties it. Refs sit in the model's own space (printer mm, Z up, primary source coordinate frame) and follow the model you show: `position` [x,y,z], `rotation` [x,y,z] degrees, `scale`, `size` [x,y,z] (surface/box), `radius`/`height` (cylinder/sphere), `model_id` (shape model), optional `label`, `color` '#rrggbb', `visible`. Example, a magnet resting on top: `scene={"refs":[{"shape":"cylinder","radius":6,"height":2,"position":[0,0,12],"label":"magnet"}]}`. Build the scene from what the user describes, say what you placed, and `clear` it when done. When the user says "playground" they mean this Forge playground area - never a viewer mode, a web page or a viewer command. To present it on a display add `target` (the HY300 / HY300 Pro is `target="projector"`; also pc, tablet, phone, all): `operation="playground", target="projector"` opens that display on the playground area with the saved scene, and `operation="show"` with `playground=true` does the same; a read (no scene, no target) never touches a display.
 
 Intricate designs
 15. When the forma CLI is installed on this computer (~/.local/bin/forma; `forma spec` prints the Forma-Pipe language reference), a coding task can write and lint a Forma-Pipe script for a part too intricate to describe in one sentence, then hand it to Forge with design_script (script, or path to the file); or export an STL and import it with path.
@@ -95,3 +96,37 @@ Multi-file prints (one model page, several files)
 ### Assembly transforms
 
 The playground has a central scaled workspace, a left assembly list and a bottom model gallery. Read the scene before editing. `scene.model_transform` controls the primary model independently with `position` (offset in source millimetres), `rotation` (XYZ Euler degrees about the source origin), `scale` (positive uniform factor), and `visible`. Send all four transform fields, preserving unchanged values. References use the same fields inside `scene.refs`; preserve all other references when replacing this list. Context model geometry is centred on its own bounds; positions are in the primary source coordinate frame (Z up), not relative to the transformed primary model. These are assembly preview transforms, not edits to printable files. Camera orbit is separate from rotating a model.
+
+### Print lessons (from real failures)
+
+These take priority over rules 16-21 when they disagree. Facts about one printer (its calibration values, missing sensors, model ids) belong in the installed copy of this skill, not here.
+
+Before slicing: choose how the part lies on the bed (this matters most)
+- The largest flat face goes on the bed. Ask: how much plastic touches the bed, how tall is it, and what holds up the rest? A tall part standing on a thin strip plus supports is a bad plan even when fits_bed is true and the first layer looks perfect.
+- Example: a 70 mm tall holder stood on a strip of 41x6 mm. Its first layer was perfect; about 4 hours in, the thin supports broke. Turned upside down, its whole flat plate sits on the bed.
+- To flip: transform rotate {axis: x or y, degrees: 180}, then read the analysis again and show it. Tell the user which face gets the bed texture and which gets rough from supports.
+
+Slicing
+- Supports taller than about 20 mm, or holding up a main part: pass a profile with solid supports and a nozzle lift when profiles lists one (biqu-b1-klipper-sturdy for the BIQU B1 on Klipper). Thin tree supports are for short, light supports.
+- Brim on for small footprints and tall parts, except articulated parts (rule 17).
+- Look at the sliced view before offering to print: first layer, every support and what it stands on. Say the weak point BEFORE a long print.
+
+Before every print
+- Ask whether the bed is clear and wiped, and whether the spool has the grams needed plus about 10 g. Without a working filament sensor the printer does not notice an empty spool.
+- Look at a fresh snapshot. With no camera picture, say so and do not call the bed clear.
+- Say that the head is about to move and give the user a few seconds to get their hands away.
+
+While it prints
+- First layer: good = flat, lines touching, every support foot complete. Curling, gaps, dragging or scraping: tell the user at once and offer pause.
+- A good first layer does not mean a good print. Look at a snapshot about every 30 minutes, more often once supports are tall. Loose strings in the air mean it has failed: ask to stop it.
+- Do not trust the automatic camera watch alone. It can raise false "detached" alarms when the head hides the part, and it goes quiet when its AI account has no credit or the picture is judged too dark. "No alarm" is not "all good": check that its last verdict is recent and is ok, not unknown.
+
+When a first layer fails: find the cause before changing settings
+1. One side only: something mechanical. Ask the user to rock the print head gently and check its wheels.
+2. Every second row of the bed map higher or lower: also play in the head, not a bent bed.
+3. Everywhere: dirty bed or nozzle height. Round, loose lines = too high. Scraping or torn = too low.
+4. Change ONE thing, then test with a few small single-layer squares on both sides of the bed before a long print.
+- Look at photos at full size before explaining them, and take the user's own observations seriously.
+
+Talking to the user at the printer
+- Directions are as seen from the front. For bed knobs say clockwise or counterclockwise seen from above, and how far. One step at a time, then wait.
