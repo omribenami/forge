@@ -1,5 +1,5 @@
 """PrinterManager: owns the configured backend, turns its status into PrinterState, publishes
-`printer.state` (at most twice a second, and at once when `state` changes) and applies the safety
+`printer.state` (up to 10 Hz during printing, otherwise 2 Hz, and at once when `state` changes) and applies the safety
 rules for manual control: nothing goes to a disconnected or stopped printer, only live adjustments
 while a print runs, and an emergency stop always goes through.
 """
@@ -25,6 +25,7 @@ HOST_PRINTING = frozenset({"printing", "pausing", "paused", "cancelling"})
 MAX_HOTEND_C = 300.0
 MAX_BED_C = 130.0
 PUBLISH_INTERVAL_S = 0.5
+PRINT_INTERVAL_S = 0.1
 RECONNECT_INTERVAL_S = 30.0
 LOG_LINES_PER_S = 20
 
@@ -159,7 +160,7 @@ class PrinterManager:
 
     async def _publisher(self) -> None:
         while True:
-            await asyncio.sleep(PUBLISH_INTERVAL_S)
+            await asyncio.sleep(PRINT_INTERVAL_S if self._published_state == "printing" else PUBLISH_INTERVAL_S)
             if self._dirty:
                 self._publish()
 

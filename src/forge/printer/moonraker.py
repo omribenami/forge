@@ -31,6 +31,7 @@ class MoonrakerBackend(RemoteHostBackend):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.has_motion_report = False
         self.sensors: list[str] = []        # Klipper object names of the filament sensors
         self._actions: set[asyncio.Task] = set()
 
@@ -44,11 +45,20 @@ class MoonrakerBackend(RemoteHostBackend):
         if info.get("klippy_state") not in (None, "ready"):
             raise PrinterError(f"Klipper is not ready ({info.get('klippy_state')})", 503)
         listed = (await self.request("GET", "/printer/objects/list")).json().get("result") or {}
+        self.has_motion_report = "motion_report" in (listed.get("objects") or [])
         self.sensors = [name for name in listed.get("objects") or [] if name.startswith(_SENSOR_KINDS)]
         self.status.capabilities["runout_sensor"] = bool(self.sensors)
 
+    def _poll_delay(self) -> float:
+        # Only accelerate healthy prints. Keep the normal retry window on errors.
+        if self.status.state == "printing" and not self._failures:
+            return min(self.poll_interval, 0.1)
+        return self.poll_interval
+
     async def poll(self) -> None:
         objects = OBJECTS | {name: None for name in self.sensors}
+        if self.has_motion_report:
+            objects["motion_report"] = ["live_position"]
         r = await self.request("POST", "/printer/objects/query", json={"objects": objects})
         status = (r.json().get("result") or {}).get("status") or {}
         st = self.status
@@ -60,6 +70,15 @@ class MoonrakerBackend(RemoteHostBackend):
         position = move.get("gcode_position") or (status.get("toolhead") or {}).get("position")
         if isinstance(position, list) and len(position) >= 3:
             st.position = {axis: round(float(v), 3) for axis, v in zip("xyze", position)}
+            # Planned endpoints can be seconds ahead. Convert live XY to the
+            # file's coordinates, keeping logical layer Z and extrusion E.
+            live = (status.get("motion_report") or {}).get("live_position")
+            planned = move.get("position")
+            if ((status.get("print_stats") or {}).get("state") == "printing"
+                    and move.get("gcode_position") and isinstance(planned, list) and len(planned) >= 2
+                    and isinstance(live, list) and len(live) >= 2):
+                for i, axis in enumerate("xy"):
+                    st.position[axis] = round(live[i] + position[i] - planned[i], 3)
         st.fan_percent = round((as_float((status.get("fan") or {}).get("speed")) or 0.0) * 100, 1)
         st.speed_percent = round((as_float(move.get("speed_factor")) or 1.0) * 100, 1)
         st.flow_percent = round((as_float(move.get("extrude_factor")) or 1.0) * 100, 1)

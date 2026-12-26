@@ -117,9 +117,12 @@ class RemoteHostBackend(PrinterBackend):
                 return str(err)[:200]
         return f"HTTP {response.status_code}"
 
+    def _poll_delay(self) -> float:
+        return self.poll_interval
+
     async def _poll_loop(self) -> None:
         while True:
-            await asyncio.sleep(self.poll_interval)
+            await asyncio.sleep(self._poll_delay())
             try:
                 await self.poll()
             except (PrinterError, ValueError, KeyError, TypeError) as exc:
