@@ -13,6 +13,9 @@ data_dir: /data                     # Docker volume; outside Docker e.g. ./data
 # With a token every /api call needs "Authorization: Bearer <token>" (or ?token=); GET /api/health
 # stays open. Empty: open to the local network.
 api_token_file: ""                  # e.g. /config/secrets/api-token
+# Optional Quest calls through the Omarchy AI Gemini phone bridge. Requires Forge auth.
+omarchy_url: ""                     # e.g. https://127.0.0.1:8766
+omarchy_ca_file: ""                 # trusted phone_bridge/cert.pem (public certificate only)
 
 printer:
   backend: marlin                   # marlin (USB serial) | octoprint | moonraker | simulator
@@ -37,7 +40,7 @@ ai:                                 # any OpenAI-compatible chat completions API
   api_key_file: ""                  # e.g. /config/secrets/ai-gateway-key; or env FORGE_AI_API_KEY
   api_key_env: FORGE_AI_API_KEY
   text_model: anthropic/claude-sonnet-5.5     # writes OpenSCAD / Forma, names and explains parts
-  vision_model: anthropic/claude-sonnet-5.5   # judges the camera picture during a print
+  vision_model: alibaba/qwen3.7-flash   # judges the camera picture during a print
   timeout_s: 90
 
 vision:

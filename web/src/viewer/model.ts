@@ -55,6 +55,41 @@ function isUnder(o: THREE.Object3D, ancestor: THREE.Object3D): boolean {
   return false;
 }
 
+/** Resolve the same independently movable GLB nodes in the HUD and in WebXR. */
+export function modelParts(scene: THREE.Object3D, info: Model, meshes: THREE.Mesh[]) {
+  // which node is which part
+  type Def = { id: string; info: Part; object: THREE.Object3D };
+  const defs: Def[] = [];
+  for (const p of info.parts || []) {
+    const obj = findByName(scene, p.id);
+    if (obj && !defs.some((d) => d.object === obj)) defs.push({ id: p.id, info: p, object: obj });
+  }
+  if (!defs.length) {
+    scene.traverse((o) => {
+      if (/^p\d+$/.test(o.name) && !defs.some((d) => isUnder(o, d.object))) {
+        defs.push({ id: o.name, info: { id: o.name, name: `Part ${o.name.slice(1)}` }, object: o });
+      }
+    });
+  }
+  if (!defs.length) {
+    if (meshes.length > 1 && meshes.length <= 256) {
+      meshes.forEach((m, i) => defs.push({ id: m.name || `p${i}`, info: { id: m.name || `p${i}`, name: m.name || `Part ${i + 1}` }, object: m }));
+    } else {
+      defs.push({ id: 'p0', info: { id: 'p0', name: info.title || 'Model' }, object: scene });
+    }
+  }
+  const rest = meshes.filter((m) => !defs.some((d) => isUnder(m, d.object)));
+  if (rest.length) {
+    const g = new THREE.Group();
+    g.name = '_rest';
+    scene.add(g);
+    for (const m of rest) g.attach(m);
+    defs.push({ id: '_rest', info: { id: '_rest', name: 'Other geometry' }, object: g });
+    scene.updateMatrixWorld(true);
+  }
+  return defs;
+}
+
 export class ModelView {
   readonly root = new THREE.Group();
   readonly assembly = new THREE.Group();
@@ -91,37 +126,7 @@ export class ModelView {
       meshes.push(m);
     });
 
-    // which node is which part
-    type Def = { id: string; info: Part; object: THREE.Object3D };
-    const defs: Def[] = [];
-    for (const p of info.parts || []) {
-      const obj = findByName(scene, p.id);
-      if (obj && !defs.some((d) => d.object === obj)) defs.push({ id: p.id, info: p, object: obj });
-    }
-    if (!defs.length) {
-      scene.traverse((o) => {
-        if (/^p\d+$/.test(o.name) && !defs.some((d) => isUnder(o, d.object))) {
-          defs.push({ id: o.name, info: { id: o.name, name: `Part ${o.name.slice(1)}` }, object: o });
-        }
-      });
-    }
-    if (!defs.length) {
-      if (meshes.length > 1 && meshes.length <= 256) {
-        meshes.forEach((m, i) => defs.push({ id: m.name || `p${i}`, info: { id: m.name || `p${i}`, name: m.name || `Part ${i + 1}` }, object: m }));
-      } else {
-        defs.push({ id: 'p0', info: { id: 'p0', name: info.title || 'Model' }, object: scene });
-      }
-    }
-    const rest = meshes.filter((m) => !defs.some((d) => isUnder(m, d.object)));
-    if (rest.length) {
-      const g = new THREE.Group();
-      g.name = '_rest';
-      scene.add(g);
-      for (const m of rest) g.attach(m);
-      defs.push({ id: '_rest', info: { id: '_rest', name: 'Other geometry' }, object: g });
-      this.root.updateMatrixWorld(true);
-    }
-
+    const defs = modelParts(scene, info, meshes);
     defs.forEach((d, i) => {
       const pm: THREE.Mesh[] = [];
       d.object.traverse((o) => { if ((o as THREE.Mesh).isMesh) pm.push(o as THREE.Mesh); });

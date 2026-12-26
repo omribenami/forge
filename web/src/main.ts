@@ -103,6 +103,12 @@ function syncViewer(state: ViewerState): void {
     return;
   }
   initialSelection = false;
+  // The assembly has its own primary and pose, independent of a shared print preview.
+  if (env.playground && !requestedGcode && !requestedLive) {
+    const id = requestedModel || store.playground.value?.model_id || state.model_id;
+    if (id) commander.sync({ ...state, model_id: id, mode: 'hologram', explode: 0, focus_part: null, camera: null, auto_rotate: false });
+    return;
+  }
   commander.sync(requestedLive && printing(store.job.value) ? { ...state, mode: 'live' } : state);
 }
 const input = new Input(viewer, shell.stage, commander);
@@ -224,11 +230,11 @@ link.on('hello', (d: Hello & Record<string, any>) => {
   store.attention.set(notices);
   for (const k of ['display_id', 'id']) if (typeof d[k] === 'string') commander.myIds.add(d[k]);
   if (d.you?.id) commander.myIds.add(String(d.you.id));
+  if (d.playground !== undefined) store.playground.set(d.playground ?? null);
   if (d.viewer) {
     identify(d.viewer.displays);
     if (store.share.value !== 'solo' || !viewer.model) syncViewer(d.viewer);
   }
-  if (d.playground !== undefined) store.playground.set(d.playground ?? null);
 });
 link.on('printer.state', (p: PrinterState) => {
   store.printer.set(p);
@@ -268,7 +274,14 @@ link.on('attention.new', (a: Attention) => attention.push(a));
 link.on('attention.answered', (a: Attention) => attention.answered(a));
 link.on('viewer.command', (c: ViewerCommand) => commander.remote(c));
 link.on('viewer.state', (s: ViewerState) => identify(s?.displays));
-link.on('playground.state', (s: PlaygroundScene | null) => store.playground.set(s ?? null));
+link.on('playground.state', (s: PlaygroundScene | null) => {
+  const previous = store.playground.value?.model_id;
+  store.playground.set(s ?? null);
+  if (env.playground && !env.review && !requestedModel && !requestedGcode && !requestedLive &&
+      s?.model_id && previous !== s.model_id && viewer.model?.info.id !== s.model_id) {
+    void viewer.loadModel(s.model_id, { fresh: true });
+  }
+});
 link.on('notice', (n: { level?: 'info' | 'warn' | 'error'; text?: string }) => {
   if (n?.text) notify(n.level === 'error' || n.level === 'warn' ? n.level : 'info', n.text);
 });
@@ -309,3 +322,8 @@ void runBoot(shell.boot).then(() => {
   forge.ready = true;
   document.body.classList.add('booted');
 });
+
+// Keep the immersive workspace and its mesh acceleration code off the normal HUD path.
+if (!env.projector && (env.params.get('quest') === '1' || /OculusBrowser|Quest 3/i.test(navigator.userAgent))) {
+  void import('./quest/start').then(({ setup }) => setup(viewer, shell.topbar));
+}

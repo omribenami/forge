@@ -710,6 +710,12 @@ route('GET', '/api/viewer/displays', (req, res) => json(res, viewer.displays));
 
 let focus = null;
 let captureResponse;
+route('POST', '/api/playground/remove', (req, res, body) => {
+  if (!playground.refs.some((r) => r.id === body.ref_id)) return json(res, { detail: 'Choose an existing reference ID' }, 404);
+  json(res, setPlayground({ refs: playground.refs.filter((r) => r.id !== body.ref_id) }));
+});
+route('POST', '/api/playground/contact', (req, res, body) => json(res, { ref_id: body.ref_id, pairs: playground.refs
+  .filter((r) => r.id !== body.ref_id).map((r) => ({ id: r.id, state: 'separated', gap_mm: 12.5, intersection_mm3: 0 })), scene: playground }));
 route('POST', '/api/playground/focus', (req,res,body) => { focus = body; json(res,{}); });
 route('POST', '/api/playground/capture', (req,res,body) => {
   captureResponse = res;

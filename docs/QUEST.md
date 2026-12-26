@@ -1,0 +1,96 @@
+# Forge on Quest 3
+
+Open your Forge address with `/?quest=1` in Quest Browser and pinch **Enter workshop**.
+You can also select **Quest 3** in the normal HUD. Enable hand tracking on the headset
+and allow spatial tracking when prompted. The workshop requests
+[WebXR hands](https://developers.meta.com/vr/documentation/web/webxr-hands/) and
+[passthrough](https://developers.meta.com/vr/documentation/web/webxr-mixed-reality/).
+It uses immersive VR if the browser reports only VR support.
+
+![Simulated view of the holographic bench, a selected model and the radial dial](images/quest-workshop.png)
+
+*Browser simulation with a sample gearbox. The black background leaves room for passthrough on the headset.*
+
+## Serving Forge
+
+1. Build the HUD from `web/` with `npm ci && npm run build`. Run the updated Forge server with your usual configuration. For development use the simulator.
+2. Serve Forge over HTTPS with a certificate the headset trusts. The proxy must pass HTTP and WebSocket upgrades for `/api/` to the same Forge instance. An HTTP LAN address will show the setup dialog but cannot launch WebXR. For example, with a trusted certificate and key you can serve a local checkout directly from its root.
+
+   ```sh
+   FORGE_CONFIG=/path/to/forge.yaml .venv/bin/uvicorn forge.app:create_app --factory \
+     --host 0.0.0.0 --port 8443 --ssl-certfile /path/to/fullchain.pem --ssl-keyfile /path/to/private.key
+   ```
+
+3. Open `https://your-forge-host:8443/?quest=1` using the certificate's hostname and your actual port. Use Forge's usual authenticated link on first access. Keep the link private. An optional `&model=m_...` opens a specific library model. Without an explicit selection, a populated Playground takes priority over the normal model view.
+
+## Working with your hands
+
+The workshop has no flat panels. A holographic bench floats in front of you with a radial
+**dial** resting on its near edge. Turn an open palm towards your face and the dial jumps to
+that hand; touch it with a finger of the other hand, or point and pinch. Turn the palm away
+and the dial stays exactly where you left it, also on your next visit. You can also pinch the
+amber gem under the dial and drag it. Pinch and carry the **amber gem** beside the bench to set the
+bench on a real desk; the dial and library stay put. **Scenes → Recenter** brings everything back.
+
+| Goal | Gesture or control |
+|---|---|
+| Pick up | Pinch on or near a surface, or point and pinch. Turn your wrist to rotate. **Grab** cycles between single parts, complete models (the Playground default), attached groups and the whole scene. |
+| Resize | Pinch with both hands and change the gap. This is a preview: the callout shows the design size in mm and warns when an object is not at 100%. **True size** (centre of the dial) returns everything to one metre per 1,000 Forge millimetres and keeps the arrangement. |
+| Remove a model | Throw it, or release it in the amber disposal field that opens while you hold something. In the Playground this removes it from Forge at once (the primary model is hidden instead, as elsewhere in Forge). **Undo** restores it. |
+| Assemble | Turn **Magnet** on and carry a part near another. It jumps into place in your hand, turns flush, squares up and lines up with centres and edges. The face it holds on to lights up green. Slide it along the face to adjust, let go to attach. It holds like a weak magnet: pick an attached part up again and pull gently. It stretches, then comes off after about 22 mm, and the rest stays put. Let go earlier and it springs back. Parts of one model go to the position they were designed for when you bring them within 20 mm at roughly the right angle (use **Grab: Part**). Round shapes stick where they touch. **Grab: Group** carries everything that is attached together, and **Object → Detach** separates a part without moving it. A red callout marks surfaces that cross. |
+| Object | Duplicate, Isolate, Lock, Detach, Discard, Its size, Check fit, Next. **Check fit** asks Forge for exact clearance or overlap of the saved layout. |
+| View | Solid, X-ray and Blueprint, Section (pinch empty space and pull to move the cut), Explode, Measure (pinch two surface points), Fit, Reset, Redo, and **Lab**, which replaces the room with a virtual laboratory. |
+| Add models | Touch the round **Library** button on the right side of the dial. A tray opens with your models as 3D miniatures. Pinch one, pull it over the bench and let go: it appears there at its real size (times the current view scale). Let go over the tray to put it back. Models above 250,000 triangles show a picture instead. Drag the amber gem under the tray to move it. |
+| Save | **Save** writes the Playground layout to Forge. Forge keeps one placement per model, so parts pulled out of a model stay in the session, and the message says so. A scene changed on another display is never overwritten. |
+| Review a print | **Scenes → Plate** shows the bed and build volume, **Sliced** steps through layers, and **Live** follows the running job with its telemetry and the printer camera. The unprinted remainder appears as an X-ray of the model when it lines up with the G-code. These views never start, pause or stop a print. |
+
+Unsaved edits stay available when you visit Plate, Sliced or Live and return to the same
+workspace. Loading another scene or leaving XR discards them. Magnetic contact and the red
+callout are visual aids; use **Check fit** for measured clearances.
+
+## Talk to Omarchy
+
+The optional voice path uses **Omarchy AI with Gemini Live**, its phone bridge and the Forge user tool.
+The hand workshop works without them.
+
+1. On the Omarchy desktop, enable phone access in **Settings → Connections → Phone Bridge**. Configure Gemini Live for calls and Omarchy vision for visual questions. The headset and desktop need a direct WebRTC network path. A new call can end an existing phone call.
+2. [Install the updated Forge tool and skill](../integrations/omarchy/README.md#install) on the Omarchy desktop. When upgrading, keep your existing tool settings in the draft. The new schema must include `operation=quest`. Complete Omarchy's tool approval prompt. Use the same Forge server and API token as the headset.
+3. Set the following fields in your private `forge.yaml` and restart Forge. Use an address reachable **from Forge** that matches the bridge certificate. The loopback example assumes both services run directly on the same host. For a container, mount a trusted copy of the bridge's public `cert.pem` and use the desktop address. Keep the private key on the desktop.
+
+   ```yaml
+   api_token_file: /path/to/forge-token
+   omarchy_url: https://127.0.0.1:8766
+   omarchy_ca_file: ~/.config/omarchy-ai/phone_bridge/cert.pem
+   ```
+
+4. Generate a fresh pairing link on the desktop with **Pair a phone**, or use the command below to display the temporary link privately. It expires in five minutes.
+
+   ```sh
+   omarchy-ai-settings pair-phone | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])'
+   ```
+
+5. In the **Quest 3** setup dialog, expand **Omarchy voice**, paste the pairing link or token and pinch **Pair**. Enter the workshop and select **Scenes → Omarchy**. Allow microphone access. End the call with **Scenes → End call** or **Exit**.
+
+Try “Look at the part I'm holding. Where could this bracket flex?”, “Rotate the selected part
+30 degrees around the vertical axis”, or “Open the sliced view and show layer 20”.
+Omarchy can see the current selection and poses and request a render from three angles,
+even as you hold the part. Release it before asking her to move it. For a printable revision,
+ask her to edit the library design and load that model in the headset.
+
+During a call the headset sends audio to the Omarchy bridge and workspace metadata to the
+voice session. The Forge tool can request a snapshot of the virtual objects for Omarchy vision.
+It contains no room image or tracked hands. Your configured Omarchy services process the
+audio and visual questions. Anyone with the Forge API token can also use the Quest command
+endpoint during that call. Only use this on a trusted Forge instance. The Quest endpoint
+controls the preview only. Omarchy's existing tools retain their own permissions and
+confirmation steps for hardware actions.
+
+[Example of the three views sent for inspection](images/quest-inspection.jpg)
+
+## Verification
+
+From `web/`, run `npm run build && npm run verify:quest` with Playwright Chromium installed.
+The browser test uses synthetic hand poses, a fake microphone and a local WebRTC peer.
+From the repository root, run `pytest tests/test_quest.py` for the authenticated bridge.
+On a real headset, check comfortable reach, object scale against a known dimension, hand
+occlusion, release distance, permission prompts, microphone playback and the live assistant.

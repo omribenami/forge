@@ -79,7 +79,6 @@ export class ToolpathView {
   private ghost: THREE.LineSegments;
   readonly nozzle = new THREE.Group();
   private nozzleTarget = new THREE.Vector3();
-  private nozzleSet = false;
   private pulses: { mesh: THREE.Mesh; t0: number }[] = [];
   private lastPulseLayer = -1;
   private seg: Float32Array;
@@ -224,7 +223,8 @@ export class ToolpathView {
   }
 
   /** Live: everything up to the nozzle solid, the layer in progress bright, the remainder ghosted. */
-  setLiveProgress(line: number | null | undefined, z: number | null | undefined, now: number): number {
+  setLiveProgress(line: number | null | undefined, z: number | null | undefined, now: number,
+                  position?: { x: number; y: number; z: number } | null): number {
     this.live = true;
     const i = this.layerFor(line, z);
     const L = this.layers[i];
@@ -241,28 +241,24 @@ export class ToolpathView {
       if (this.lastPulseLayer >= 0) this.pulse(L.z, now);
       this.lastPulseLayer = i;
     }
-    if (!this.nozzleSet && seg > 0) {
+    if (position && [position.x, position.y, position.z].every(Number.isFinite)) {
+      this.nozzleTarget.set(position.x, position.y, position.z);
+    } else if (line && line >= L.line_start && L.line_end > L.line_start && seg > 0) {
+      // Hosts without XYZ telemetry can still track progress through the file.
       const o = (Math.min(seg, this.segCount) - 1) * 7;
-      this.setNozzle({ x: this.seg[o + 3], y: this.seg[o + 4], z: this.seg[o + 5] });
-    }
-    return i;
-  }
-
-  setNozzle(p: { x: number; y: number; z: number } | null): void {
-    if (!p || !Number.isFinite(p.x)) {
+      this.nozzleTarget.fromArray(this.seg, o + 3);
+    } else {
       this.nozzle.visible = false;
-      return;
+      return i;
     }
-    this.nozzleTarget.set(p.x, p.y, p.z);
     if (!this.nozzle.visible) this.nozzle.position.copy(this.nozzleTarget);
-    this.nozzle.visible = this.live;
-    this.nozzleSet = true;
+    this.nozzle.visible = true;
+    return i;
   }
 
   stopLive(): void {
     this.live = false;
     this.nozzle.visible = false;
-    this.nozzleSet = false;
     this.lastPulseLayer = -1;
   }
 

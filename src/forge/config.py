@@ -42,7 +42,7 @@ class AIConfig(BaseModel):
     api_key_file: str = ""
     api_key_env: str = "FORGE_AI_API_KEY"
     text_model: str = "anthropic/claude-sonnet-5.5"
-    vision_model: str = "anthropic/claude-sonnet-5.5"
+    vision_model: str = "alibaba/qwen3.7-flash"
     timeout_s: float = 90
 
 
@@ -88,6 +88,8 @@ class Config(BaseModel):
     public_url: str = ""                # how phones/tablets reach Forge (links in notifications)
     data_dir: str = "data"
     api_token_file: str = ""
+    omarchy_url: str = ""
+    omarchy_ca_file: str = ""
     printer: PrinterConfig = Field(default_factory=PrinterConfig)
     slicer: SlicerConfig = Field(default_factory=SlicerConfig)
     ai: AIConfig = Field(default_factory=AIConfig)

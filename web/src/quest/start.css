@@ -1,0 +1,16 @@
+.quest-launch.btn { background: #73eeff; color: #021425; font-weight: 700; min-height: 36px; }
+.quest-floating { position: fixed; z-index: 80; right: 14px; top: 12px; }
+.quest-setup { width: min(92vw, 530px); padding: 30px; background: #071827; color: var(--ink);
+  font-size: 19px; font-weight: 500; border: 1px solid #3086a4; border-radius: 20px; }
+.quest-setup::backdrop { background: #000916ad; }
+.quest-setup small, .quest-setup [role="status"] { font: 16px var(--f-mono); color: var(--c); }
+.quest-setup h1 { margin: 12px 0; font: bold 29px var(--f-disp); }
+.quest-setup details { margin: 20px 0; border-block: 1px solid var(--line); padding: 14px 0; }
+.quest-setup summary { cursor: pointer; color: var(--amber); }
+.quest-setup footer, .quest-pair { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 20px; }
+.quest-setup button, .quest-setup input { border-radius: 8px; border: 1px solid var(--line); background: #103048;
+  font-weight: 600; min-height: 50px; padding: 10px 14px; flex: auto; min-width: 0; }
+.quest-setup button { cursor: pointer; }
+.quest-setup .quest-primary { background: #78edff; color: #031626; font-weight: 700; }
+.quest-setup button:disabled { opacity: .44; cursor: default; }
+.quest-setup button:enabled:hover { border-color: white; }

@@ -52,6 +52,20 @@ If `config.api_token` is set, every `/api` request except `GET /api/health` must
 `Authorization: Bearer <token>` or `?token=<token>` (the HUD gets it from its URL once and keeps it
 in localStorage). Unset = open on the LAN.
 
+## Quest 3
+
+The [Quest workshop](QUEST.md) uses the normal HUD store and reads model and toolpath
+assets over the existing API. Each immersive session owns its part poses and magnetic links.
+Save writes whole-model placement through `PUT /playground`. Discarding a model calls
+`POST /playground/remove` (or hides the primary) at once, and undo puts it back.
+The optional Gemini Live integration requires Forge token authentication and a configured
+HTTPS Omarchy bridge. All routes below use the `/api/quest` prefix.
+
+- `GET /voice` reports configuration and the presence of a pairing cookie.
+- `POST /pair` exchanges `{token}` with the configured bridge and sets a scoped Secure, HttpOnly cookie.
+- `WS /call` requires the cookie, accepts one WebRTC offer as SDP text and returns an answer as `{sdp}`. Audio flows over WebRTC. One headset call is active per server process.
+- `POST /command` sends an allowlisted preview action over the active call socket with a fresh correlation key. The headset replies with that key and its current workspace state. Only `inspect` includes a base64 JPEG. A second concurrent request returns 409. A missing acknowledgement returns 504 after 15 seconds. Check status before repeating any relative edit. The socket bypasses shared event history.
+
 ## Events (WebSocket `GET /api/ws`)
 
 Server → client frames: `{"type": str, "data": {...}, "ts": float}`. On connect the server sends
@@ -64,7 +78,7 @@ Client → server: `{"type":"hello","display":"pc|tablet|phone|projector|<name>"
 
 | type | data |
 |---|---|
-| `printer.state` | PrinterState (≤ 2 Hz, and on every change of `state`) |
+| `printer.state` | PrinterState (≤ 10 Hz while printing, otherwise ≤ 2 Hz, and on every change of `state`) |
 | `printer.log` | `{"dir":"tx"|"rx","line":str}` (only when a terminal client asked: throttled) |
 | `job.update` | JobState |
 | `job.finished` | JobState (state done/cancelled/failed) |
@@ -194,6 +208,10 @@ Vision (vision owner):
 - `GET /attention` → [Attention]; `POST /attention/{id}/answer` `{action, note?, by?}` → Attention
   (resume → jobs.resume, cancel → jobs.cancel, ignore → resume and suppress the same issue kind for 10 min)
 - `GET /timelapse/{job_id}.mp4`
+
+Playground stores the assembly in printer mm, Z up. `GET /playground` returns scene, catalog and recent focus. `PUT /playground` merges fields and `DELETE /playground` clears the scene. `POST /playground/remove` takes a unique reference `ref_id`. Changes broadcast as `playground.state`.
+
+`POST /playground/contact` takes a scene `ref_id` (or `base`) and returns per-visible-part state, gap_mm, intersection_mm3 (null for open meshes, where only surface distance is known), proxies and scene. Optional direction (left/right, front/back, down/up) commits a rigid translation along the corresponding signed axis to first contact within 0.005 mm. Rotations are intrinsic XYZ degrees. The primary uses the source origin and references are centred on their bounds. Hidden parts are excluded. Unverified solids, failed sweeps and concurrent scene changes leave placement untouched.
 
 Viewer (server owner): `GET /viewer/state`; `POST /viewer/command` ViewerCommand → ViewerState; `GET /viewer/displays`.
 Commands (`cmd` → `args`): `load_model{model_id}`, `load_gcode{gcode_id}`, `live{}` (follow the active job),

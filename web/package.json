@@ -11,14 +11,16 @@
     "prebuild": "node scripts/fetch-hand-model.mjs",
     "build": "tsc --noEmit && vite build",
     "preview": "node mock/server.mjs --static",
-    "verify": "node scripts/verify.mjs"
+    "verify": "node scripts/verify.mjs",
+    "verify:quest": "node scripts/test-quest.mjs && node scripts/verify-quest.mjs"
   },
   "dependencies": {
     "@fontsource/orbitron": "^5.3.1",
     "@fontsource/rajdhani": "^5.3.1",
     "@fontsource/share-tech-mono": "^5.3.1",
     "@mediapipe/tasks-vision": "0.10.21",
-    "three": "^0.187.0"
+    "three": "^0.187.0",
+    "three-mesh-bvh": "^0.10.1"
   },
   "devDependencies": {
     "@types/three": "^0.187.0",

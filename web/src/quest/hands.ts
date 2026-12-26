@@ -1,0 +1,266 @@
+import * as T from 'three';
+import type { Content } from './content';
+import type { Stick } from './magnet';
+import { Grab, pick, pinched, type Grip, type Side, type Piece } from './manipulation';
+
+const V = T.Vector3;
+const sides = ['left', 'right'] as const;
+/** Release faster than this and the part leaves the bench. */
+const THROW = 1.35;
+
+export type Target = {
+  point: T.Vector3;
+  press?: () => void;
+  drag?: (by: T.Vector3) => void;
+  /** Follows the fingers until `drop`. `sure` is false when tracking was lost rather than released. */
+  hold?: (at: T.Vector3) => void;
+  drop?: (at: T.Vector3, sure: boolean) => void;
+};
+export interface Host {
+  content: Content;
+  loading: boolean;
+  measuring: boolean;
+  aim(ray: T.Ray, point: T.Vector3): Target | undefined;
+  poke(side: Side, tip: T.Vector3): boolean;
+  mark(point: T.Vector3): void;
+  slice(dz: number): void;
+  grabbed(piece: Piece): void;
+  dropped(parts: Set<T.Object3D>, piece: Piece, point: T.Vector3, speed: T.Vector3, stick?: Stick): void;
+  /** A carried piece has just caught on a neighbour. */
+  caught(stick: Stick, piece: Piece): void;
+  /** Carried pieces have been pulled off what they were attached to. */
+  freed(parts: Piece[]): void;
+  refuse(why: string): void;
+}
+
+class Hand {
+  down = false;
+  armed = false;
+  grab?: Grab;
+  piece?: Piece;
+  hover?: Piece;
+  drag?: Target['drag'];
+  carry?: Target;
+  /** Last place the carried thing was held. Opening the fingers shifts their midpoint. */
+  readonly holding = new V();
+  /** `p` in the bench frame, `w` on the same axes but fixed to the room (the bench may move). */
+  trail: { t: number; p: T.Vector3; w: T.Vector3 }[] = [];
+  palm?: { position: T.Vector3; since: number };
+  readonly surface = new V();
+  // A reticle that closes with the pinch.
+  readonly ring = new T.Mesh(new T.RingGeometry(.0062, .0078, 32),
+    new T.MeshBasicMaterial({ depthTest: false, depthWrite: false, transparent: true, side: T.DoubleSide, toneMapped: false }));
+  readonly line = new T.Line(new T.BufferGeometry().setFromPoints([new V(), new V()]),
+    new T.LineBasicMaterial({ color: '#8ffaff', opacity: .5, transparent: true, depthTest: false }));
+  constructor() {
+    this.ring.renderOrder = 121;
+    this.line.renderOrder = 120;
+    this.line.frustumCulled = false;
+  }
+}
+
+export class Hands {
+  readonly nodes = new T.Group();
+  readonly pair = { left: new Hand(), right: new Hand() };
+  magnet = false;
+  tracked = 0;
+  private now = 0;
+  /** What the magnet is holding right now. */
+  get stick() { return sides.map(s => this.pair[s].grab?.magnet.stick).find(Boolean); }
+  get busy() { return !!(this.pair.left.grab || this.pair.right.grab); }
+  /** The open palm holding the dial, if any. */
+  get palm() { return sides.map(s => this.pair[s].palm).find(p => p && this.now - p.since > 420); }
+  /** Pieces in hand and whether they could be thrown away. */
+  get held() { return new Set(sides.flatMap(s => [...this.pair[s].grab?.parts || []])); }
+  get reach() { return sides.filter(s => this.pair[s].grab).map(s => this.pair[s].trail.at(-1)!.p); }
+
+  constructor(private host: Host) {
+    for (const h of Object.values(this.pair)) this.nodes.add(h.ring, h.line);
+  }
+
+  private begin(side: Side, grip: Grip) {
+    const { host } = this, { content } = host;
+    const hand = this.pair[side];
+    const other = this.pair[side === 'left' ? 'right' : 'left'].grab;
+    const target = hand.hover;
+    if (host.measuring) { if (target) host.mark(hand.surface.clone()); return; }
+    if (other && (!target || other.parts.has(target))) hand.grab = other;
+    else if (target) {
+      const set = content.grabSet(target);
+      if (!set.size) { host.refuse(target.name + ' is locked in place'); return; }
+      content.settle();
+      hand.grab = new Grab(set);
+      content.focus(target, content.isolated);
+      host.grabbed(target);
+    } else { host.slice(0); hand.drag = by => host.slice(by.z); return; }
+    hand.piece = target || content.selected;
+    hand.grab!.hands.set(side, grip);
+    hand.grab!.rebase();
+    this.prime(hand.grab!);
+  }
+
+  private prime(grab: Grab) {
+    if (!this.magnet || grab.hands.size > 1 || this.host.content.grip === 'All') return;
+    const [moving] = this.sides(grab);
+    grab.magnet.prime(moving, this.host.content.attached(moving));
+  }
+
+  private release(side: Side, tracked = false) {
+    const h = this.pair[side], grab = h.grab, { trail } = h;
+    h.grab = undefined;
+    h.down = false;
+    h.hover = undefined;
+    h.drag = undefined;
+    const { carry } = h;
+    h.carry = undefined;
+    carry?.drop?.(h.holding.clone(), tracked);
+    if (!grab) return;
+    grab.hands.delete(side);
+    if (grab.hands.size) { grab.rebase(); this.prime(grab); return; }
+    // Tracking loss never throws or joins: the part stays where it was last seen.
+    const last = trail.at(-1), first = trail.find(s => last && last.t - s.t < 110);
+    const speed = tracked && last && first && last.t - first.t > 25
+      ? last.w.clone().sub(first.w).multiplyScalar(1000 / (last.t - first.t)) : new V();
+    const stick = tracked && !Hands.thrown(speed) && grab.magnet.stick ? grab.magnet.finish(...this.sides(grab)) : undefined;
+    if (tracked && h.piece) this.host.dropped(grab.parts, h.piece, last!.p, speed, stick);
+  }
+
+  /** Carried pieces, and those they may attach to. */
+  private sides(grab: Grab, skip?: Set<T.Object3D>): [Piece[], Piece[]] {
+    const { parts } = this.host.content;
+    return [parts.filter(p => grab.parts.has(p)), parts.filter(p => !grab.parts.has(p) && !skip?.has(p))];
+  }
+  private attract(hand: Hand, dt: number, skip?: Set<T.Object3D>) {
+    const { content: c } = this.host, { grab, trail } = hand;
+    if (!grab) return;
+    if (!this.magnet || !c.editable || c.grip === 'All' || c.isolated || grab.hands.size > 1) { grab.magnet.reset(); return; }
+    // The other hand took hold of the neighbour: from now on that hand does the pulling.
+    if (grab.magnet.stick && skip?.has(grab.magnet.stick.other)) grab.magnet.reset();
+    const [moving, fixed] = this.sides(grab, skip), last = trail.at(-1)!, first = trail.find(s => last.t - s.t < 110)!;
+    if (!moving.length) return;
+    const speed = last.t - first.t > 25 ? last.w.distanceTo(first.w) * 1000 / (last.t - first.t) : 0;
+    const event = grab.magnet.pull(grab, moving, fixed, dt, speed);
+    if (event === 'caught') this.host.caught(grab.magnet.stick!, moving[0]);
+    else if (event === 'freed') this.host.freed(moving);
+  }
+
+  static thrown(speed: T.Vector3) { return speed.length() > THROW; }
+
+  cancel() {
+    for (const side of sides) {
+      this.release(side);
+      this.pair[side].armed = false;
+      this.pair[side].palm = undefined;
+    }
+  }
+
+  update(frame: XRFrame, space: XRReferenceSpace, bench: T.Group, head: T.Vector3, now: number) {
+    const { content, loading } = this.host;
+    const inverse = bench.matrixWorld.clone().invert();
+    const rotation = bench.quaternion.clone().invert();
+    const dt = Math.min(.1, Math.max(0, now - this.now) / 1000);
+    this.tracked = 0;
+    this.now = now;
+    for (const side of sides) {
+      const hand = this.pair[side];
+      hand.ring.visible = hand.line.visible = false;
+      const source = Array.from(frame.session.inputSources).find(s => s.handedness === side && s.hand);
+      const joint = (name: XRHandJoint) => {
+        const spaceId = source?.hand?.get(name);
+        return spaceId && frame.getJointPose?.(spaceId, space)?.transform;
+      };
+      const index = joint('index-finger-tip'), thumb = joint('thumb-tip'), wrist = joint('wrist');
+      if (!source || !index || !thumb || !wrist || frame.session.visibilityState !== 'visible') {
+        this.release(side);
+        hand.armed = false;
+        hand.palm = undefined;
+        continue;
+      }
+      this.tracked++;
+      const point = new V().copy(index.position), tip = point.clone().applyMatrix4(inverse);
+      const gap = point.distanceTo(thumb.position);
+      // A hand that reappears already closed must open before it can click again.
+      if (!pinched(gap, true)) hand.armed = true;
+      const down = hand.armed && pinched(gap, hand.down);
+      point.lerp(thumb.position, .5).applyMatrix4(inverse);
+      const previous = hand.trail.at(-1)?.w, room = point.clone().applyMatrix4(bench.matrixWorld).applyQuaternion(rotation);
+      hand.trail.push({ t: now, p: point.clone(), w: room });
+      while (now - hand.trail[0].t > 260) hand.trail.shift();
+      const eye = head.clone().applyMatrix4(inverse);
+      this.watchPalm(side, hand, eye, inverse, gap, now, joint);
+
+      const grip = { point, wrist: new T.Quaternion().copy(wrist.orientation).premultiply(rotation) };
+      const aim = frame.getPose(source.targetRaySpace, space)?.transform;
+      const ray = aim ? new T.Ray(new V().copy(aim.position),
+        new V(0,0,-1).applyQuaternion(new T.Quaternion().copy(aim.orientation))).applyMatrix4(inverse)
+        : new T.Ray(point, point.clone().sub(new V().copy(wrist.position).applyMatrix4(inverse)).normalize());
+      const free = !hand.palm && !hand.grab && !hand.drag && !hand.carry;
+      const poking = free && !down && this.host.poke(side, tip);
+      const target = free && !this.busy && !poking ? this.host.aim(ray, point) : undefined;
+      hand.hover = free && !loading && !target && !poking ? pick(content.parts, point, ray, hand.surface) : undefined;
+
+      hand.ring.visible = !hand.palm;
+      hand.ring.position.copy(target ? target.point : point);
+      hand.ring.lookAt(bench.localToWorld(eye.clone()));
+      hand.ring.scale.setScalar(T.MathUtils.clamp(gap / .032, .5, 1.7));
+      hand.ring.material.color.set(down ? '#ffbd6f' : '#8ffaff');
+      const end = target?.point || (hand.hover && hand.surface);
+      if (end && end.distanceTo(point) > .04) {
+        hand.line.visible = true;
+        const pos = hand.line.geometry.attributes.position;
+        pos.setXYZ(0, ...point.toArray()); pos.setXYZ(1, ...end.toArray()); pos.needsUpdate = true;
+      }
+      if (down && !hand.down && !hand.palm) {
+        if (target?.drag) hand.drag = target.drag;
+        else if (target?.hold) { hand.carry = target; hand.holding.copy(point); target.hold(point); }
+        else if (target) target.press?.();
+        else if (!loading && !poking) this.begin(side, grip);
+      } else if (!down && hand.down) this.release(side, true);
+      else if (down) {
+        hand.grab?.hands.set(side, grip);
+        if (hand.carry) { hand.holding.copy(point); hand.carry.hold?.(point); }
+        if (hand.drag && previous) hand.drag(room.clone().sub(previous));
+      }
+      hand.down = down;
+    }
+    const { left, right } = this.pair;
+    left.grab?.move();
+    if (right.grab !== left.grab) {
+      right.grab?.move();
+      // With a part in each hand, the right one gives way to the left.
+      this.attract(right, dt);
+    }
+    this.attract(left, dt, right.grab !== left.grab ? right.grab?.parts : undefined);
+    const hovered = new Set([left.hover, right.hover].flatMap(p => p ? [...content.grabSet(p), p] : []));
+    const { stick } = this;
+    for (const part of content.parts) {
+      const held = left.grab?.parts.has(part) || right.grab?.parts.has(part);
+      part.paint.glow.set(held ? stick && stick.strain < .5 ? '#0b7a4c' : '#a35410' : stick?.other === part ? '#0b7a4c' : hovered.has(part) ? '#0c5f80'
+        : part === content.selected ? '#3d2205' : part.links.size > 1 ? '#00452f' : part.frozen ? '#20204a' : '#000000');
+    }
+  }
+
+  // An open hand turned towards the face is asking for the dial.
+  private watchPalm(side: Side, hand: Hand, eye: T.Vector3, inverse: T.Matrix4, gap: number, now: number,
+                    joint: (name: XRHandJoint) => XRRigidTransform | undefined) {
+    const [w, i, p, m] = (['wrist', 'index-finger-metacarpal', 'pinky-finger-phalanx-proximal', 'middle-finger-phalanx-proximal'] as XRHandJoint[])
+      .map(name => joint(name)).map(t => t && new V().copy(t.position).applyMatrix4(inverse));
+    let open = false;
+    if (w && i && p && m && !hand.grab && !hand.drag && !hand.carry) {
+      const normal = i.clone().sub(w).cross(p.clone().sub(w));
+      if (side === 'left') normal.negate();
+      const at = m.clone().lerp(w, .35), look = eye.clone().sub(at).normalize();
+      // Entering takes a deliberate turn. Leaving tolerates some wobble.
+      if (normal.lengthSq() > 1e-9) open = gap > .042 && normal.normalize().dot(look) > (hand.palm ? .5 : .8);
+      if (open) hand.palm = { position: at.addScaledVector(look, .05).add(new V(0, .09, 0)), since: hand.palm?.since ?? now };
+    }
+    if (!open) hand.palm = undefined;
+  }
+
+  dispose() {
+    for (const h of Object.values(this.pair)) {
+      h.ring.geometry.dispose(); h.line.geometry.dispose();
+      h.ring.material.dispose(); h.line.material.dispose();
+    }
+  }
+}

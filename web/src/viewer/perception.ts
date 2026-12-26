@@ -8,6 +8,26 @@ import type { Link } from '../net/link';
 type Mark = { part: string; mesh: THREE.Mesh; point: THREE.Vector3; normal: THREE.Vector3; pin: THREE.Sprite };
 type Request = { key: string; display?: string; views: boolean };
 
+export function pickAssembly(viewer: Viewer, e: PointerEvent) {
+  const model = viewer.model!;
+  const c = viewer.canvasRect;
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(new THREE.Vector2((e.clientX-c.x)*2/c.w-1, 1-(e.clientY-c.y)*2/c.h), viewer.camera);
+  model.root.updateWorldMatrix(true, true);
+  const hits: THREE.Intersection[] = [];
+  const owners = new Map<THREE.Object3D, string>();
+  for (const root of [model.assembly, ...viewer.refs.root.children]) {
+    root.traverseVisible(o => {
+      if (!(o instanceof THREE.Mesh) || o.material.colorWrite === false) return;
+      owners.set(o, root === model.assembly ? 'base' : root.name.slice(4));
+      // References normally opt out of the viewer's part-selection raycaster.
+      THREE.Mesh.prototype.raycast.call(o, ray, hits);
+    });
+  }
+  const hit = hits.sort((a,b) => a.distance-b.distance)[0];
+  return { hit, owners, ray };
+}
+
 export function perception(viewer: Viewer, link: Link, controls: HTMLElement, selected: () => string) {
   let armed = false;
   let marks: Mark[] = [];
@@ -30,7 +50,7 @@ export function perception(viewer: Viewer, link: Link, controls: HTMLElement, se
     mate.disabled = true;
     try {
       await api.post('/api/playground/focus', focus);
-      await api.post('/api/playground/mate', { ref_id: ref.part, picks: focus.picks });
+      store.playground.set(await api.post('/api/playground/mate', { ref_id: ref.part, picks: focus.picks }));
       clear.click();
       feedback.textContent = 'Faces aligned. Check rotation around the joint.';
     } catch (e) { feedback.textContent = errText(e); }
@@ -86,21 +106,7 @@ export function perception(viewer: Viewer, link: Link, controls: HTMLElement, se
     const model = viewer.model;
     if (!armed || !model || e.button !== 0) return;
     e.preventDefault(); e.stopImmediatePropagation();
-    const c = viewer.canvasRect;
-    const ray = new THREE.Raycaster();
-    ray.setFromCamera(new THREE.Vector2((e.clientX-c.x)*2/c.w-1, 1-(e.clientY-c.y)*2/c.h), viewer.camera);
-    model.root.updateWorldMatrix(true, true);
-    const hits: THREE.Intersection[] = [];
-    const owners = new Map<THREE.Object3D, string>();
-    for (const root of [model.assembly, ...viewer.refs.root.children]) {
-      root.traverseVisible(o => {
-        if (!(o instanceof THREE.Mesh) || o.material.colorWrite === false) return;
-        owners.set(o, root === model.assembly ? 'base' : root.name.slice(4));
-        // References normally opt out of the viewer's part-selection raycaster.
-        THREE.Mesh.prototype.raycast.call(o, ray, hits);
-      });
-    }
-    const hit = hits.sort((a,b) => a.distance-b.distance)[0];
+    const { hit, owners } = pickAssembly(viewer, e);
     if (!hit?.face) return;
     if (marks.length === 2) { marks.forEach(remove); marks = []; }
     const mesh = hit.object as THREE.Mesh;
@@ -170,6 +176,9 @@ export function perception(viewer: Viewer, link: Link, controls: HTMLElement, se
     };
     const deadline = performance.now()+5500;
     respond();
+  });
+  store.playground.on(() => {
+    if (marks.length && viewer.model) state();
   });
   return publish;
 }

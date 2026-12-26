@@ -1,11 +1,10 @@
 // The playground area (URL ?playground=1): the composed scene alone — no build plate, no HUD chrome.
 // On top of the clean scene this module adds the two things the area needs to stay usable:
 //   · a dimension scale (millimetres and inches) for the loaded model,
-//   · a small list of related library models (name + spinning mini preview) so a model can be
+//   · a small list of related library models (name + thumbnail) so a model can be
 //     named to the assistant — or clicked — and added to the scene as context.
-import * as THREE from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { api } from '../net/api';
+import { beside } from '../viewer/refs';
+import { api, authUrl } from '../net/api';
 import { store } from '../store';
 import type { Model, PlaygroundScene } from '../types';
 import type { Viewer } from '../viewer/viewer';
@@ -14,52 +13,6 @@ type Notify = (l: 'info' | 'warn' | 'error', t: string) => void;
 
 const VOCAB = ['xbox', 'controller', 'mount', 'magnet', 'magnetic', 'hook', 'shelf', 'stand',
   'holder', 'wall', 'grip', 'cradle', 'merge'];
-const FRAMES = 12;
-const SPIN_PX = 96;
-
-// one shared offscreen renderer bakes every preview into a sprite sheet: no WebGL context per row
-let spinRenderer: THREE.WebGLRenderer | null = null;
-function renderer(): THREE.WebGLRenderer {
-  if (!spinRenderer) {
-    spinRenderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, preserveDrawingBuffer: true });
-    spinRenderer.setSize(SPIN_PX, SPIN_PX);
-  }
-  return spinRenderer;
-}
-
-async function spriteSheet(id: string): Promise<string> {
-  const info = await api.get<Model>(`/api/models/${encodeURIComponent(id)}`);
-  const buf = await api.binary(info.glb_url || `/api/models/${encodeURIComponent(id)}/glb`);
-  const gltf = await new GLTFLoader().parseAsync(buf, '');
-  const scene = gltf.scene;
-  const box = new THREE.Box3().setFromObject(scene);
-  const size = box.getSize(new THREE.Vector3());
-  scene.position.sub(box.getCenter(new THREE.Vector3()));
-  const holder = new THREE.Group();
-  holder.add(scene);
-  holder.scale.setScalar(70 / Math.max(size.x, size.y, size.z, 1e-3));
-  const sc = new THREE.Scene();
-  sc.add(holder);
-  sc.add(new THREE.AmbientLight(0xffffff, 1.0));
-  const key = new THREE.DirectionalLight(0xbfe9ff, 1.8);
-  key.position.set(1, 1.4, 1.2);
-  sc.add(key);
-  const cam = new THREE.PerspectiveCamera(35, 1, 0.1, 100);
-  cam.position.set(0, 0.35, 2.2);
-  cam.lookAt(0, 0, 0);
-  const r = renderer();
-  const sheet = document.createElement('canvas');
-  sheet.width = SPIN_PX * FRAMES;
-  sheet.height = SPIN_PX;
-  const g = sheet.getContext('2d')!;
-  for (let i = 0; i < FRAMES; i++) {
-    holder.rotation.y = (i / FRAMES) * Math.PI * 2;
-    r.render(sc, cam);
-    g.drawImage(r.domElement, i * SPIN_PX, 0);
-  }
-  return sheet.toDataURL('image/png');
-}
-
 const IN = (mm: number) => `${(mm / 25.4).toFixed(2)} in`;
 
 export function buildPgAreaClean(viewer: Viewer, notify: Notify): HTMLElement {
@@ -79,7 +32,15 @@ export function buildPgAreaClean(viewer: Viewer, notify: Notify): HTMLElement {
   title.textContent = 'RELATED MODELS';
   const rows = document.createElement('div');
   rows.className = 'pg-rows';
-  list.append(title, rows);
+  const edit = document.createElement('button');
+  edit.className = 'pg-button';
+  edit.textContent = 'Edit assembly';
+  edit.onclick = () => {
+    const url = new URL(location.href);
+    url.searchParams.delete('pg');
+    location.href = url.href;
+  };
+  list.append(edit, title, rows);
   el.append(list);
 
   function renderScale(): void {
@@ -166,8 +127,14 @@ export function buildPgAreaClean(viewer: Viewer, notify: Notify): HTMLElement {
       row.onclick = async () => {
         try {
           const scene = store.playground.value;
-          const refs = [...(scene?.refs ?? []), { shape: 'model', model_id: m.id, label: m.title }];
-          const next = await api.put<PlaygroundScene>('/api/playground', { ...(scene ?? {}), refs });
+          const primary = viewer.model;
+          if (!primary || (scene?.model_id && scene.model_id !== primary.info.id)) {
+            notify('warn', 'Open Edit assembly and load the primary first.');
+            return;
+          }
+          const position = beside(primary, scene?.refs || [], models, m.analysis?.bbox_mm?.x || 100);
+          const refs = [...(scene?.refs ?? []), { shape: 'model', model_id: m.id, label: m.title, position }];
+          const next = await api.put<PlaygroundScene>('/api/playground', { model_id: primary.info.id, refs });
           store.playground.set(next);
           notify('info', `${m.title} added to the playground as context`);
         } catch (e) {
@@ -175,13 +142,10 @@ export function buildPgAreaClean(viewer: Viewer, notify: Notify): HTMLElement {
         }
       };
       rows.append(row);
-      void spriteSheet(m.id)
-        .then((sheet) => {
-          if (!row.isConnected) return;
-          spin.style.backgroundImage = `url(${sheet})`;
-          spin.classList.add('spinning');
-        })
-        .catch(() => { /* a preview that fails to bake simply stays empty */ });
+      const thumb = new Image(42, 42);
+      thumb.alt = '';
+      thumb.src = authUrl('/api/models/' + encodeURIComponent(m.id) + '/thumb.png');
+      spin.append(thumb);
     }
     if (!picks.length) {
       const empty = document.createElement('div');

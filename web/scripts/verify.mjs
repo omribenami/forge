@@ -82,6 +82,37 @@ function done(name, errors) {
 
 const want = (k) => !ONLY || ONLY.includes(k);
 
+if (want('dismiss')) {
+  await post('/mock/attention', { kind: 'done', title: 'Completed print' });
+  await post('/mock/attention', { kind: 'print_failure', title: 'Failed print' });
+  const ctx = await browser.newContext({ viewport: { width: 480, height: 360 } });
+  const page = await ctx.newPage();
+  await page.goto(BASE + '/?boot=0&quality=low', { waitUntil: 'domcontentloaded' });
+  const tab = await ctx.newPage();
+  await tab.goto(page.url(), { waitUntil: 'domcontentloaded' });
+  const title = '.attention-layer.show .att-title';
+  await tab.locator(title, { hasText: 'Failed print' }).waitFor();
+  await page.getByText('DISMISS HERE').click();
+  await tab.locator(title, { hasText: 'Completed print' }).waitFor();
+  check('dismiss: existing tab advances to next alert', true);
+  await tab.close();
+  await page.reload();
+  await page.locator(title).waitFor();
+  check('dismiss: reload skips dismissed failure', await page.locator(title).textContent() === 'Completed print');
+  await page.getByText('DISMISS HERE').click();
+  const fresh = await ctx.newPage();
+  await fresh.goto(page.url(), { waitUntil: 'domcontentloaded' });
+  await fresh.waitForFunction(() => window.__forge?.store.attention.value.length >= 2);
+  check('dismiss: new tab hides both open alerts', await fresh.locator(title).count() === 0);
+  await post('/mock/attention', { kind: 'done', title: 'New completion' });
+  await fresh.locator(title, { hasText: 'New completion' }).waitFor();
+  check('dismiss: new completion still appears', true);
+  await ctx.close();
+  for (const a of await (await fetch(BASE + '/api/attention')).json()) {
+    if (a.status === 'open') await post('/api/attention/' + a.id + '/answer', { action: 'ignore' });
+  }
+}
+
 // A model link must not be hidden behind historical completion notifications.
 if (want('projector')) {
   await post('/mock/attention', { kind: 'done', title: 'Old completed print' });

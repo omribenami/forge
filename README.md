@@ -26,6 +26,7 @@ over USB, OctoPrint, or **Klipper**, which it can install and set up for you (se
 | **Print** | Upload, start, pause, resume, cancel, babystep, jog, and change temperatures, fan, speed and flow. Forge refuses G-code sliced for the wrong firmware. |
 | **Watch** | Cameras (HTTP snapshot, MJPEG, RTSP, Frigate, USB webcam) plus a vision model. Spaghetti, a part knocked off the bed or a blob pauses the print and **asks you** what to do, with the photo. Every print gets a timelapse. |
 | **Show** | One HUD on every screen, kept in sync. Displays can follow each other, there's a kiosk mode for a wall tablet, and hand-gesture control works through a webcam. |
+| **Quest 3** | [Open the hand workshop](docs/QUEST.md) to pick up individual parts, resize assemblies, snap surfaces together and ask Omarchy about the design. |
 | **Talk** | A REST + WebSocket API. There's a ready integration for a voice assistant ([integrations/omarchy](integrations/omarchy/README.md)) that brings Forge's questions to your phone. |
 
 ### Screenshots
@@ -61,7 +62,13 @@ over USB, OctoPrint, or **Klipper**, which it can install and set up for you (se
 
 Choose **Projector** in the top toolbar to preview Playground, the plate, the selected toolpath, or a running print in a new tab. To drive a second screen, open `/?display=projector` there once, then choose **Send to projector**. This changes the view on every connected projector. Print starts remain separate.
 
-In **Library**, select files from a search result to start a project, upload a ZIP, or paste a model URL. **Project** also builds checklists from library models. Use **Edit parts** to correct quantities and progress. In **Playground → Open workspace**, pick a surface on each part and use **Align faces** to move the selected reference. Check the twist around the joint before relying on the fit.
+In **Library**, select files from a search result to start a project, upload a ZIP, or paste a model URL. **Project** also builds checklists from library models. Use **Edit parts** to correct quantities and progress.
+
+### Checking an assembly
+
+Open **Playground → Open workspace**. Add a library model or a reference shape. Drag a part to move it in the camera plane, switch to **Rotate** to turn it, or drag empty space to orbit. **Front** and **Top** make precise placement easier. Use **×** or Delete to remove a reference, **Hide** for the primary, and **Undo** for recent local edits. These changes are shared across displays and leave the printable files intact.
+
+For a joint, pick one surface on each part and use **Align faces**. Check the twist around the joint. To approach from a distance, select a part, choose a fixed axis and use **Slide to contact**. **Check fit** reports gaps and overlap volumes against visible parts. For open meshes it measures surface distance only. Contact means within 0.005 mm in the mesh. The controller proxy is approximate. Use the actual device model for fit decisions and allow for print tolerances and flex.
 
 ## How it fits together
 

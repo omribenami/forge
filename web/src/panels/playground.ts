@@ -5,6 +5,7 @@ import { api, errText } from '../net/api';
 import { store } from '../store';
 import type { PlaygroundCatalogItem, PlaygroundRef, PlaygroundScene } from '../types';
 import type { Commander } from '../commands';
+import { beside } from '../viewer/refs';
 import type { Viewer } from '../viewer/viewer';
 import { add, armConfirm, clear, h } from '../util';
 import { btn, panel, type PanelRefs } from '../hud/widgets';
@@ -23,13 +24,6 @@ const FALLBACK_CATALOG: PlaygroundCatalogItem[] = [
   { shape: 'controller', label: 'game controller (fit proxy)' },
   { shape: 'model', label: 'library model used as context' },
 ];
-
-/** Where a fresh reference lands: just above the model's centre, in content space (Z up). */
-function spawnPosition(viewer: Viewer): [number, number, number] {
-  const m = viewer.model;
-  if (!m) return [0, 0, 10];
-  return [m.center.x, m.center.y, m.bounds.max.z + 5];
-}
 
 function numInput(value: number, step: number, onCommit: (v: number) => void): HTMLElement {
   const el = h('input', {
@@ -54,6 +48,9 @@ export function buildPlayground(viewer: Viewer, notify: Notify): PanelRefs {
   p.actions.append(btn('OPEN WORKSPACE', () => {
     const url = new URL(location.href);
     url.searchParams.set('playground', '1');
+    for (const key of ['gcode', 'live', 'pg']) url.searchParams.delete(key);
+    const id = store.playground.value?.model_id || viewer.model?.info.id;
+    if (id) url.searchParams.set('model', id);
     location.href = url.toString();
   }, 'small'), clearBtn);
 
@@ -79,6 +76,7 @@ export function buildPlayground(viewer: Viewer, notify: Notify): PanelRefs {
       return false;
     } finally {
       busy = false;
+      renderAll();
     }
   }
 
@@ -87,7 +85,7 @@ export function buildPlayground(viewer: Viewer, notify: Notify): PanelRefs {
   }
 
   async function setRefs(refs: PlaygroundRef[]): Promise<void> {
-    await put({ refs });
+    await put({ model_id: store.playground.value?.model_id || viewer.model?.info.id, refs });
   }
 
   async function bindModel(): Promise<void> {
@@ -111,20 +109,24 @@ export function buildPlayground(viewer: Viewer, notify: Notify): PanelRefs {
   function addRef(item: PlaygroundCatalogItem): void {
     const scene = store.playground.value;
     const m = viewer.model;
+    if (!m || (scene?.model_id && scene.model_id !== m.info.id)) {
+      notify('warn', 'Load and bind the primary model first.');
+      return;
+    }
     if (item.shape === 'model') {
       const models = store.models.value;
       if (!models.length) { notify('warn', 'The library is empty — import a model first.'); return; }
-      const pick = models.find((x) => x.id === m?.info.id) || models[0];
+      const pick = models.find((x) => x.id !== m.info.id) || models[0];
       void setRefs([...refsOf(scene), {
         id: `r${Date.now().toString(36)}`, shape: 'model', visible: true,
-        position: spawnPosition(viewer), rotation: [0, 0, 0], scale: 1,
+        position: beside(m, refsOf(scene), models, pick.analysis?.bbox_mm?.x || 100), rotation: [0, 0, 0], scale: 1,
         model_id: pick.id, label: pick.title || pick.id,
       }]);
       return;
     }
     const ref: PlaygroundRef = {
       id: `r${Date.now().toString(36)}`, shape: item.shape, visible: true,
-      position: spawnPosition(viewer), rotation: [0, 0, 0], scale: 1,
+      position: beside(m, refsOf(scene), store.models.value, item.size?.[0] || (item.radius ? 2 * item.radius : 160)), rotation: [0, 0, 0], scale: 1,
     };
     if (item.size) ref.size = [...item.size] as [number, number, number];
     if (item.radius !== undefined) ref.radius = item.radius;
@@ -221,7 +223,13 @@ export function buildPlayground(viewer: Viewer, notify: Notify): PanelRefs {
           value: m.id, selected: m.id === ref.model_id,
         }, m.title || m.id)),
       );
-      sel.addEventListener('change', () => patchRef(ref.id, { model_id: sel.value }));
+      sel.addEventListener('change', () => {
+        const pick = models.find(m => m.id === sel.value);
+        if (!pick || !viewer.model) return;
+        const others = refsOf(store.playground.value).filter(r => r.id !== ref.id);
+        patchRef(ref.id, { model_id: sel.value, label: pick.title,
+          position: beside(viewer.model, others, models, (pick.analysis?.bbox_mm?.x || 100) * ref.scale) });
+      });
       ed.append(h('div', { class: 'pg-xyz' }, h('span', null, 'MDL'), sel));
     }
 
@@ -242,10 +250,16 @@ export function buildPlayground(viewer: Viewer, notify: Notify): PanelRefs {
   function renderList(): void {
     const scene = store.playground.value;
     const refs = refsOf(scene);
+    const expanded = new Set([...list.querySelectorAll('details[open]')].map(el => el.parentElement?.dataset.id));
     clear(list);
     empty.hidden = refs.length > 0;
     p.status.textContent = refs.length ? `${refs.length}` : '';
-    refs.forEach((ref, i) => list.append(refRow(ref, i)));
+    refs.forEach((ref, i) => {
+      const row = refRow(ref, i);
+      row.dataset.id = ref.id;
+      row.querySelector('details')!.open = expanded.has(ref.id);
+      list.append(row);
+    });
     // a scene bound to another model: references would be hidden by the viewer
     const m = viewer.model;
     if (scene?.model_id && m && scene.model_id !== m.info.id) {
