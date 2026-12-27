@@ -377,8 +377,8 @@ export class Content {
     const keep = isolate && p ? new Set(this.grip === 'Model' ? this.family(p) : [p]) : null;
     for (const part of this.parts) part.visible = !keep || keep.has(part);
   }
-  restyle() {
-    this.style = styles[(styles.indexOf(this.style) + 1) % styles.length];
+  restyle(style: Style = styles[(styles.indexOf(this.style) + 1) % styles.length]) {
+    this.style = style;
     for (const p of this.parts) p.paint.set(this.style);
   }
 
@@ -476,10 +476,11 @@ export class Content {
     });
   }
 
-  fit() {
+  /** Everything in view. `keep`: only move it to the middle, at the size it has. */
+  fit(keep = false) {
     const box = bounds(this.parts.filter(p => p.visible));
     if (box.isEmpty()) return;
-    transform(this.all(), box.getCenter(new V()), new V(), undefined, .34 / Math.max(.00001, box.getSize(new V()).length()));
+    transform(this.all(), box.getCenter(new V()), new V(), undefined, keep ? 1 : .34 / Math.max(.00001, box.getSize(new V()).length()));
   }
   private frameAll() { this.fit(); }
 

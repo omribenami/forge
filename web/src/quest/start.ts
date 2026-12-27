@@ -1,4 +1,4 @@
-import { api, errText } from '../net/api';
+import { api, ApiError, errText, keepToken } from '../net/api';
 import { env } from '../env';
 import { store } from '../store';
 import { h } from '../util';
@@ -9,13 +9,14 @@ import './start.css';
 export async function setup(viewer: Viewer, topbar: HTMLElement) {
   const enter = h('button', { class: 'quest-primary', disabled: true }, 'Enter workshop');
   const status = h('div', { role: 'status' }, 'Checking hand tracking…');
-  const pairing = h('details', null, h('summary', null, 'Omarchy voice  ·  optional'));
+  const summary = h('summary', null, 'Omarchy voice  ·  optional');
+  const pairing = h('details', null, summary);
   const close = h('button', null, 'Back to Forge');
   const dialog = h('dialog', { class: 'quest-setup' },
     h('small', null, 'F O R G E   /   QUEST 3'),
     h('h1', null, 'Hand workshop'),
     h('p', null, 'Pinch a model to pick it up and turn it with your wrist. Pinch with both hands to resize. Throw it away to remove it from the Playground.'),
-    h('p', null, 'Turn an open palm towards your face to summon the controls, then touch them with the other hand. Pull the amber gem to set the bench on your desk.'),
+    h('p', null, 'Open your left palm towards your face for the menu, and touch it with your right hand. Its pin, at the top left, keeps it in place. Pull the amber gem to set the bench on your desk.'),
     pairing, status, h('footer', null, enter, close));
   const launch = h('button', { class: 'btn quest-launch', onclick: () => dialog.showModal() }, 'QUEST 3');
   document.body.append(dialog);
@@ -32,28 +33,50 @@ export async function setup(viewer: Viewer, topbar: HTMLElement) {
 
   let paired = false;
   const voiceInfo = h('p');
-  const field = h('input', { type: 'password', autocomplete: 'off', placeholder: 'Omarchy phone pairing link or token' });
+  const field = h('input', { type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: '6-digit code' });
   const pair = h('button', null, 'Pair');
-  pairing.append(h('p', null, 'During a call, Omarchy receives microphone audio and part details. She can request images of the virtual scene. End the call or exit XR to disconnect.'),
-    voiceInfo, h('div', { class: 'quest-pair' }, field, pair));
+  const entry = h('div', { class: 'quest-pair' }, field, pair);
+  const again = h('button', null, 'Pair again');
+  pairing.append(h('p', null, 'In the workshop, say her name to call Omarchy. The headset listens for it by itself and sends nothing until then. During a call she receives microphone audio and part details, and can look at the virtual scene, never at your room. End the call or exit XR to disconnect.'),
+    voiceInfo, entry, again);
+  const show = () => {
+    summary.textContent = paired ? 'Omarchy voice  ·  paired ✓' : 'Omarchy voice  ·  optional';
+    entry.hidden = paired;
+    again.hidden = !paired;
+  };
+  again.onclick = () => { entry.hidden = false; again.hidden = true; voiceInfo.textContent = 'Type a new 6-digit code from your desktop.'; };
+  show();
   pair.onclick = async () => {
     pair.disabled = true;
     try {
       const raw = field.value.trim();
       field.value = '';
+      if (/^[\d\s]+$/.test(raw)) {
+        const { token } = await api.post<{ token: string }>('/api/quest/join', { code: raw.replace(/\s/g, '') });
+        keepToken(token);
+        location.reload();      // everything reconnects with the token
+        return;
+      }
       const token = raw.includes('?') ? new URL(raw).searchParams.get('token') : raw;
-      if (!token || !/^[a-zA-Z0-9_-]{12,128}$/.test(token)) throw new Error('Paste a fresh pairing link or token');
+      if (!token || !/^[a-zA-Z0-9_-]{12,128}$/.test(token)) throw new Error('Type the 6-digit code from your desktop');
       await api.post('/api/quest/pair', { token });
-      voiceInfo.textContent = 'Paired. Pinch Call Omarchy in the workshop.';
+      voiceInfo.textContent = 'Paired. Say her name in the workshop.';
       paired = true;
+      show();
     } catch (e) { voiceInfo.textContent = errText(e); }
     finally { pair.disabled = false; }
   };
   void api.get<{ enabled: boolean; paired: boolean }>('/api/quest/voice').then(result => {
     paired = result.enabled && result.paired;
-    voiceInfo.textContent = paired ? 'Paired with Omarchy' : result.enabled ? 'Use the pairing link from Omarchy AI on your desktop.'
+    voiceInfo.textContent = paired ? 'No code needed. In the workshop say her name, or choose Scenes, then Omarchy.' : result.enabled ? 'Type the 6-digit code from your desktop.'
       : 'Enable Forge authentication and configure the Omarchy phone bridge first.';
-  }).catch(() => { voiceInfo.textContent = 'Omarchy unavailable. Check Forge authentication.'; });
+    show();
+    pairing.open = result.enabled && !paired;
+  }).catch(e => {
+    const locked = e instanceof ApiError && e.status === 401;
+    voiceInfo.textContent = locked ? 'This headset is new to Forge. Type the 6-digit code from your desktop.' : 'Omarchy unavailable. Check Forge authentication.';
+    pairing.open = locked;
+  });
 
   const supported = (mode: XRSessionMode) => navigator.xr!.isSessionSupported(mode).catch(() => false);
   const mode = await supported('immersive-ar') ? 'immersive-ar' : await supported('immersive-vr') ? 'immersive-vr' : null;

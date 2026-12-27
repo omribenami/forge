@@ -14,6 +14,7 @@ SITE = "https://makerworld.com/en/models"
 
 class MakerWorld:
     name = "makerworld"
+    downloads = False            # only for someone signed in there
 
     def __init__(self, config, client: httpx.AsyncClient):
         self.config = config

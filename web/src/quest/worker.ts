@@ -1,6 +1,6 @@
 import * as T from 'three';
 import type { MeshBVH } from 'three-mesh-bvh';
-import { bake, crossing, geometryOf, mini, type Baked } from './tasks';
+import { bake, crossing, gaps, geometryOf, mini, type Baked } from './tasks';
 import type { Ask } from './heavy';
 
 const shapes = new Map<string, { geometry: T.BufferGeometry; tree: MeshBVH }>();
@@ -27,6 +27,12 @@ self.onmessage = async ({ data }: MessageEvent<Ask>) => {
         return x && y ? [{ a: x.tree, b: y.geometry, relative: new T.Matrix4().fromArray(relative), tag }] : [];
       }));
       post({ key: data.key, out });
+    } else if (data.kind === 'gap') {
+      for (const m of data.fresh) keep(m, false);
+      post({ key: data.key, out: gaps(data.pairs.flatMap(({ a, b, relative, inner, tag }) => {
+        const x = shapes.get(a), y = shapes.get(b);
+        return x && y ? [{ a: x.tree, b: y.geometry, relative: new T.Matrix4().fromArray(relative), inner: new T.Matrix4().fromArray(inner), tag }] : [];
+      }), data.budget) });
     } else for (const id of data.ids) shapes.delete(id);
   } catch (e) { post({ key: data.key, error: String(e) }); }
 };

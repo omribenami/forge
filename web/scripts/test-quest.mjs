@@ -38,7 +38,9 @@ try {
   assert(c.position.distanceTo(new V(.2,0,-.06)) < 1e-5);
   g.hands.set('right', hand(.3));
   g.rebase();
-  g.hands.set('right', hand(.4));
+  // A second hand that only steadies the part does not resize it.
+  for (const x of [.31, .285, .318]) { g.hands.set('right', hand(x)); g.move(); assert.equal(c.scale.x, 1); }
+  g.hands.set('right', hand(.42));
   g.move();
   assert(Math.abs(c.scale.x - 2) < 1e-6);
   const held = c.position.clone();

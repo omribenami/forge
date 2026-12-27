@@ -43,6 +43,7 @@ class AIConfig(BaseModel):
     api_key_env: str = "FORGE_AI_API_KEY"
     text_model: str = "anthropic/claude-sonnet-5.5"
     vision_model: str = "alibaba/qwen3.7-flash"
+    look_model: str = ""                # describes the Quest workshop during a call; empty: vision_model
     timeout_s: float = 90
 
 

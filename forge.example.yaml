@@ -41,6 +41,7 @@ ai:                                 # any OpenAI-compatible chat completions API
   api_key_env: FORGE_AI_API_KEY
   text_model: anthropic/claude-sonnet-5.5     # writes OpenSCAD / Forma, names and explains parts
   vision_model: alibaba/qwen3.7-flash   # judges the camera picture during a print
+  look_model: ""                             # describes the Quest workshop in a voice call; empty: vision_model
   timeout_s: 90
 
 vision:

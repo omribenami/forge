@@ -25,22 +25,23 @@ It uses immersive VR if the browser reports only VR support.
 
 ## Working with your hands
 
-The workshop has no flat panels. A holographic bench floats in front of you with a radial
-**dial** resting on its near edge. Turn an open palm towards your face and the dial jumps to
-that hand; touch it with a finger of the other hand, or point and pinch. Turn the palm away
-and the dial stays exactly where you left it, also on your next visit. You can also pinch the
-amber gem under the dial and drag it. Pinch and carry the **amber gem** beside the bench to set the
-bench on a real desk; the dial and library stay put. **Scenes → Recenter** brings everything back.
+The workshop has no flat panels. A holographic bench floats in front of you. Turn your open
+**left** palm towards your face and a radial **dial** appears at that hand; touch it with a
+finger of the right hand. Close or turn the palm away and the dial is gone. The small **pin** at
+its top left keeps it where it is, without a hand, also on your next visit. A pinned dial can be
+pointed at and pinched, and dragged by the amber gem under it. Touch the pin again to let it go. Pinch and carry the **amber gem** beside the bench to set the
+bench on a real desk; the dial and gallery stay put. **Scenes → Recenter** brings everything back.
 
 | Goal | Gesture or control |
 |---|---|
 | Pick up | Pinch on or near a surface, or point and pinch. Turn your wrist to rotate. **Grab** cycles between single parts, complete models (the Playground default), attached groups and the whole scene. |
-| Resize | Pinch with both hands and change the gap. This is a preview: the callout shows the design size in mm and warns when an object is not at 100%. **True size** (centre of the dial) returns everything to one metre per 1,000 Forge millimetres and keeps the arrangement. |
+| Resize | Pinch the part itself with both hands, then move them clearly apart or together. One hand never resizes, whatever the other one does elsewhere. This is a preview: the callout shows the design size in mm and warns when an object is not at 100%. **True size** (centre of the dial) returns everything to one metre per 1,000 Forge millimetres and keeps the arrangement. |
 | Remove a model | Throw it, or release it in the amber disposal field that opens while you hold something. In the Playground this removes it from Forge at once (the primary model is hidden instead, as elsewhere in Forge). **Undo** restores it. |
 | Assemble | Turn **Magnet** on and carry a part near another. It jumps into place in your hand, turns flush, squares up and lines up with centres and edges. The face it holds on to lights up green. Slide it along the face to adjust, let go to attach. It holds like a weak magnet: pick an attached part up again and pull gently. It stretches, then comes off after about 22 mm, and the rest stays put. Let go earlier and it springs back. Parts of one model go to the position they were designed for when you bring them within 20 mm at roughly the right angle (use **Grab: Part**). Round shapes stick where they touch. **Grab: Group** carries everything that is attached together, and **Object → Detach** separates a part without moving it. A red callout marks surfaces that cross. |
 | Object | Duplicate, Isolate, Lock, Detach, Discard, Its size, Check fit, Next. **Check fit** asks Forge for exact clearance or overlap of the saved layout. |
 | View | Solid, X-ray and Blueprint, Section (pinch empty space and pull to move the cut), Explode, Measure (pinch two surface points), Fit, Reset, Redo, and **Lab**, which replaces the room with a virtual laboratory. |
-| Add models | Touch the round **Library** button on the right side of the dial. A tray opens with your models as 3D miniatures. Pinch one, pull it over the bench and let go: it appears there at its real size (times the current view scale). Let go over the tray to put it back. Models above 250,000 triangles show a picture instead. Drag the amber gem under the tray to move it. |
+| Add models | Touch the round **Library** button on the right side of the dial. Your models float in an arc above the bench. Pinch one (with your fingers, or point and pinch), pull it over the bench and let go: it appears there at its real size (times the current view scale). A short pull puts it back. To see the rest, look at the gallery and wave a hand left or right, from anywhere: the models follow the hand, further for a faster wave. You can also touch the blue arrows at the ends of the arc, or pinch between the models and pull sideways. Drag the amber gem under the arc to move the gallery. Touch **Library** again to close it. Models above 1.5 million triangles show a picture. |
+| Find new models | Ask Omarchy, for example “find me a cable clip”. What the model sites have appears in the gallery as numbered pictures. Pull one onto the bench, or say its number: Forge downloads it into the library. Dimmed ones marked “look only” come from a site that gives files only to people signed in there. **Library** brings your own models back. |
 | Save | **Save** writes the Playground layout to Forge. Forge keeps one placement per model, so parts pulled out of a model stay in the session, and the message says so. A scene changed on another display is never overwritten. |
 | Review a print | **Scenes → Plate** shows the bed and build volume, **Sliced** steps through layers, and **Live** follows the running job with its telemetry and the printer camera. The unprinted remainder appears as an X-ray of the model when it lines up with the G-code. These views never start, pause or stop a print. |
 
@@ -63,27 +64,40 @@ The hand workshop works without them.
    omarchy_ca_file: ~/.config/omarchy-ai/phone_bridge/cert.pem
    ```
 
-4. Generate a fresh pairing link on the desktop with **Pair a phone**, or use the command below to display the temporary link privately. It expires in five minutes.
+   Omarchy issues a new certificate at every start but keeps its key. Forge compares the key, so the copy stays valid.
 
-   ```sh
-   omarchy-ai-settings pair-phone | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])'
-   ```
+4. On the desktop, run `integrations/omarchy/quest-pair`. It shows a 6-digit code that works once, for five minutes.
+   Five wrong guesses cancel it. The code gives the headset both the Forge API token and its own Omarchy pairing.
 
-5. In the **Quest 3** setup dialog, expand **Omarchy voice**, paste the pairing link or token and pinch **Pair**. Enter the workshop and select **Scenes → Omarchy**. Allow microphone access. End the call with **Scenes → End call** or **Exit**.
+5. In the **Quest 3** setup dialog, type the code under **Omarchy voice** and pinch **Pair**. The page reloads. Enter the workshop and select **Scenes → Omarchy**. Allow microphone access. End the call with **Scenes → End call** or **Exit**. A phone pairing link or token from Omarchy also works in this field once the headset has the Forge token.
 
-Try “Look at the part I'm holding. Where could this bracket flex?”, “Rotate the selected part
-30 degrees around the vertical axis”, or “Open the sliced view and show layer 20”.
-Omarchy can see the current selection and poses and request a render from three angles,
-even as you hold the part. Release it before asking her to move it. For a printable revision,
-ask her to edit the library design and load that model in the headset.
+**Say her name.** While you are in the workshop and no call is open, the headset listens for
+Omarchy's own wake word and then starts the call. It uses the models of your Omarchy, runs in
+the headset, and sends no audio anywhere until the word is heard. This needs microphone access.
+It reports scores and timings (never sound) to Forge's log as `headset wake word`: `best` is how close
+the last seconds came, and .25 twice in a row starts the call.
 
-During a call the headset sends audio to the Omarchy bridge and workspace metadata to the
-voice session. The Forge tool can request a snapshot of the virtual objects for Omarchy vision.
-It contains no room image or tracked hands. Your configured Omarchy services process the
-audio and visual questions. Anyone with the Forge API token can also use the Quest command
-endpoint during that call. Only use this on a trusted Forge instance. The Quest endpoint
-controls the preview only. Omarchy's existing tools retain their own permissions and
-confirmation steps for hardware actions.
+In a call from the headset, Omarchy knows you are inside the workshop. "The gallery", "hologram",
+"this part" or "throw it away" mean what is in front of you, and she acts there directly: every
+control of the dial, the gallery, styles, sections, moving, turning, placing a part against
+another, discarding, undo and save. A call for a PC window or another screen is sent back to her
+once, unless you named that screen. This needs an Omarchy version with app calls
+(`src/omarchy_ai/phone/app_call.py`); an older one still answers through the Forge tool.
+
+She is told what you hold, point at, face and have selected, and the scene in measured design
+millimetres: sizes, positions, what each part is for, and the distance between surfaces (touching,
+apart by how much, or crossing). When looks matter she examines a render from your side, from the
+right and from above, with Forge's `ai.vision_model` and those measurements.
+
+Try “What am I holding?”, “Is there a gap between these two?”, “Put the box on top of the
+bracket”, “Make it look like a hologram”, “Open the gallery and find the gearbox”, or “Throw this
+away”. For a printable revision, ask her to edit the library design and bring it in.
+
+During a call the headset sends audio to the Omarchy bridge and the scene description to the
+voice session. Renders of the virtual objects go to Forge's vision model and are not kept. They
+contain no room image or tracked hands. Anyone with the Forge API token can also use the Quest
+command endpoint during that call. Only use this on a trusted Forge instance. The workshop's
+controls start no print: slicing and printer actions stay with the Forge tool and its confirmations.
 
 [Example of the three views sent for inspection](images/quest-inspection.jpg)
 

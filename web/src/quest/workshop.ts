@@ -10,19 +10,21 @@ import { Callout, Contact, laboratory, Portal, Sparks } from './effects';
 import { Guides } from './guides';
 import { Hands, type Host, type Target } from './hands';
 import { clashAway } from './heavy';
-import { cut } from './hologram';
+import { cut, styles, type Style } from './hologram';
 import { link, solve, type Stick } from './magnet';
-import { suspects, transform, Piece, type Side } from './manipulation';
+import { pick, suspects, transform, Piece, type Side } from './manipulation';
 import { Sound } from './sound';
-import { Tray } from './tray';
+import { alike, choose, describe, findModel, findParts, name, relate, say } from './sense';
+import { shelve, SITES, Tray, type Found, type Shelved } from './tray';
 import { Voice, type Request } from './voice';
+import { Wake } from './wake';
 
 const V = T.Vector3;
 const mm = (v: T.Vector3) => v.toArray().map(x => +((x * 1000).toFixed(2)));
 const xyz = ([x,y,z]: number[]) => new V(x, z, -y);
 const clock = (s: number) => Math.floor(s / 3600) + 'h ' + String(Math.floor(s / 60) % 60).padStart(2, '0') + 'm';
 type Menu = 'root' | 'scenes' | 'view' | 'object';
-// Where the user keeps the dial and the tray, relative to the bench.
+// Where the user keeps the dial and the gallery, relative to the bench.
 const KEEP = 'forge.quest.places';
 type Fit = { pairs: { id: string; state: string; gap_mm: number; intersection_mm3: number | null }[] };
 
@@ -33,14 +35,15 @@ export class Workshop implements Host {
   /** Everything that is interface rather than the work itself. */
   private chrome = new T.Group();
   readonly sound = new Sound();
-  readonly dial = new Dial(cue => this.sound.play(cue, this.dial.root.position.x));
+  readonly dial = new Dial(cue => this.sound.play(cue, this.dial.root.position.x), () => this.pin(!this.dial.pinned));
   readonly guides = new Guides();
   readonly tray = new Tray(this.chrome, {
     sound: cue => this.sound.play(cue, this.tray.root.position.x),
     place: (m, at) => this.place(m, at),
     moved: () => { this.shifted = 'tray'; },
   });
-  private carried = false;
+  /** What a search brought, shown in the gallery instead of the library. */
+  private found?: Shelved[];
   private shifted?: 'dial' | 'tray' | 'bench';
   private portal = new Portal();
   private contact = new Contact();
@@ -53,7 +56,19 @@ export class Workshop implements Host {
   private ruler = { points: [] as T.Vector3[], line: new T.Line(new T.BufferGeometry().setFromPoints([new V(), new V()]),
     new T.LineBasicMaterial({ color: 0xffbd65, depthTest: false, transparent: true })), label: new Card(.12, .034, 420, 118) };
   readonly hands = new Hands(this);
-  readonly voice = new Voice(r => this.command(r), message => this.tell(message));
+  readonly voice = new Voice({
+    command: r => this.command(r), order: r => this.order(r), message: text => this.tell(text),
+    joined: () => { this.told = { focus: '', scene: '', at: 0, settled: 0 }; this.sound.play('build'); this.tell('Omarchy is listening'); },
+  });
+  /** Her name, heard while no call is open, starts one. */
+  readonly wake = new Wake(() => { this.sound.play('snap'); this.tell('Calling Omarchy…', 20); void this.voice.toggle(); },
+    () => { if (performance.now() > this.until) this.tell('Listening  /  Say “Omarchy” to call her', 4); });
+  /** The user's right, while they look at the open gallery. */
+  browsing?: T.Vector3;
+  private summoned = 0;
+  /** What the user's face is turned to. */
+  private gaze: { part?: Piece; gallery: boolean; at: number } = { gallery: false, at: 0 };
+  private told = { focus: '', scene: '', at: 0, settled: 0 };
   content = new Content('Model');
   measuring = false;
   private parked?: Content;
@@ -138,7 +153,6 @@ export class Workshop implements Host {
       this.sound.play('build');
       this.sparks.burst(new V(0, -.16, 0), 70, .16, 0x59d8ff, new V(0, .22, 0));
       if (next.warning) this.tell(next.warning);
-      if (this.voice.live) this.voice.context(this.status());
     });
   }
 
@@ -162,12 +176,12 @@ export class Workshop implements Host {
       for (const p of parts) p.position.add(move);
       c.adopt(parts, owner);
       c.focus(parts[0]);
-      if (!at) c.animate(() => c.fit());
+      // Life-size stays life-size: then it only comes to the middle.
+      if (!at && !this.hands.busy) c.animate(() => c.fit(Math.abs(c.view.scale.x - 1) < .002 && existing.isEmpty() === false));
       this.sparks.burst(at || parts[0].position, 40, .14, 0x59d8ff);
       this.touched = performance.now();
       this.sound.play('build');
       this.tell(c.label(parts[0]) + ' added' + (c.stage === 'Playground' ? '  /  Save sends it to Forge' : ''));
-      if (this.voice.live) this.voice.context(this.status());
     });
   }
 
@@ -190,34 +204,87 @@ export class Workshop implements Host {
   }
 
   /** A miniature let go over the bench. Reviewing something else first returns to the Playground. */
-  private async place(m: Model, at: T.Vector3) {
+  private async place(m: Shelved, at: T.Vector3) {
     try {
       if (this.busy) throw new Error('Still loading. Try again in a moment');
       if (!this.content.editable) await this.open('Playground');
-      await this.add(m.id, at);
+      await this.add(m.found ? await this.fetch(m.found) : m.id, at);
     } catch (e) { this.refuse(errText(e)); }
   }
 
-  private toggleLibrary() {
-    this.tray.open = !this.tray.open;
-    if (!this.tray.open) return;
-    this.tell('Pinch a miniature and pull it onto the bench', 6);
-    // Kiosk displays have no desktop library panel to populate this list.
-    this.task(async () => store.models.set(await api.get<Model[]>('/api/models')))();
+  /** Look for models on the model sites and hang them in the gallery, as pictures to choose from. */
+  private async search(query: string) {
+    if (!query.trim()) throw new Error('Need query: what to look for');
+    this.tell('Searching the model sites for ' + query + ' …', 30);
+    const [{ results }] = await Promise.all([api.get<{ results: Omit<Found, 'n'>[] }>('/api/quest/find?q=' + encodeURIComponent(query.trim().slice(0, 200))),
+      this.models().catch(() => {})]);
+    const own = [...new Set(alike(query).map(m => m.title))];
+    const mine = own.length ? `. Already in the user's own library, in case they mean one of those: ${own.slice(0, 6).join('; ')} (add brings it)` : '';
+    if (this.closed) return '';
+    if (!results.length) { this.tell('Nothing found for ' + query); return `nothing was found for "${query}". Try other words, in English` + mine; }
+    const search = Date.now();
+    this.found = results.map((f, i) => shelve({ ...f, n: i + 1 }, search));
+    this.tray.title = `Found: ${query}`;
+    this.tray.rewind();
+    if (!this.tray.open) this.toggleLibrary(true);
+    const free = results.filter(f => f.free).length;
+    this.tell(results.length + ' models found  /  Pull one onto the bench, or tell Omarchy its number', 10);
+    return `${results.length} models float in front of the user as numbered pictures, ${free} of them can be brought in: `
+      + this.found.map(({ found: f }) => `${f!.n}. ${f!.title} (${SITES[f!.source] || f!.source}${f!.free ? '' : ', look only'})`).join('; ') + mine;
   }
+
+  /** The library id of something found, downloading it unless it is there already. */
+  private async fetch(f: Found) {
+    const site = SITES[f.source] || f.source;
+    if (!f.free) throw new Error(`${site} gives files only to people signed in there. Choose one that is not marked "look only"`);
+    const have = store.models.value.find(m => m.source === f.source && m.source_id === f.id);
+    if (have) return have.id;
+    this.tell('Downloading ' + f.title + ' …', 60);
+    const { id } = await api.post<Model>('/api/models/import', { source: f.source, id: f.id });
+    void this.models().catch(() => {});
+    while (this.busy && !this.closed) await new Promise(r => setTimeout(r, 100));
+    return id;
+  }
+
+  private pin(on: boolean) {
+    const { dial } = this;
+    dial.pinned = on;
+    dial.rest.position.copy(dial.root.position);
+    dial.rest.quaternion.copy(dial.root.quaternion);
+    this.tell(on ? 'Menu pinned here  /  Move it by its gem' : 'Menu follows your open left palm');
+    this.keep();
+  }
+
+  /** The user's own models, in place of anything found. */
+  private library() {
+    if (this.found) this.tray.rewind();
+    this.found = undefined;
+    this.tray.title = '';
+    this.toggleLibrary(true);
+  }
+  private toggleLibrary(open = !this.tray.open) {
+    this.tray.open = open;
+    if (!open) { this.found = undefined; this.tray.title = ''; return; }
+    this.tell('Wave to scroll  /  Pinch a model and pull it onto the bench', 6);
+    // Kiosk displays have no desktop library panel to populate this list.
+    this.task(() => this.models())();
+  }
+  private async models() { store.models.set(await api.get<Model[]>('/api/models')); }
 
   private keep() {
     const { rest } = this.dial, { position: p, quaternion: q } = this.tray.root;
     try {
-      localStorage.setItem(KEEP, JSON.stringify([rest.position, rest.quaternion, p, q].map(v => v.toArray())));
+      localStorage.setItem(KEEP, JSON.stringify([...[rest.position, rest.quaternion, p, q].map(v => v.toArray()), 'gallery', this.dial.pinned]));
     } catch { /* private browsing: it lasts for this session */ }
   }
   private recall() {
     try {
-      const [a, b, c, d] = JSON.parse(localStorage.getItem(KEEP) || 'null') as number[][];
+      const [a, b, c, d, kind, pinned] = JSON.parse(localStorage.getItem(KEEP) || 'null') as [number[], number[], number[], number[], string?, boolean?];
       if (![...a, ...b, ...c, ...d].every(Number.isFinite) || new V(...a).length() > 1.5 || new V(...c).length() > 1.5) return;
       this.dial.rest.position.fromArray(a);
       this.dial.rest.quaternion.fromArray(b as [number, number, number, number]);
+      this.dial.pinned = !!pinned;
+      if (!kind) return;      // kept for the flat tray that came before the gallery
       this.tray.root.position.fromArray(c);
       this.tray.root.quaternion.fromArray(d as [number, number, number, number]);
     } catch { /* first visit */ }
@@ -237,9 +304,10 @@ export class Workshop implements Host {
       this.dial.rest.position.add(by);
       this.dial.root.position.add(by);
       this.shifted = 'dial';
+      this.dial.pinned = true;      // put somewhere by hand
     } };
     const target = this.tray.hit(ray, point, true) || moveDial(this.dial.handle(ray, point, true))
-      || this.dial.hit(ray) || moveDial(this.dial.handle(ray, point, false)) || this.tray.hit(ray, point, false);
+      || this.dial.hit(ray) || moveDial(this.dial.handle(ray, point, false));
     if (target) return target;
     const handle = this.guides.handle.position.clone().add(this.guides.ring.position);
     if (point.distanceTo(handle) < .045 || ray.distanceSqToPoint(handle) < .018 ** 2)
@@ -249,9 +317,13 @@ export class Workshop implements Host {
         for (const p of [this.dial.rest.position, this.dial.root.position, this.tray.root.position]) p.sub(by);
         this.shifted = 'bench';
       } };
-    return undefined;
+    // The gallery hangs behind the bench: whatever stands in front of it comes first.
+    const shelf = this.tray.hit(ray, point, false);
+    return shelf && !pick(this.content.parts, point, ray, new V()) ? shelf : undefined;
   }
   poke(side: Side, tip: T.Vector3) { return this.dial.poke(side, tip) || this.tray.poke(side, tip); }
+
+  waved(side: number, speed: number) { this.tray.wave(side, speed); }
 
   mark(point: T.Vector3) {
     // Kept in design space so the figure survives moving and zooming the bench.
@@ -271,7 +343,6 @@ export class Workshop implements Host {
     this.content.checkpoint();
     this.touched = performance.now();
     this.sound.play('grab', piece.position.x);
-    if (this.voice.live) this.voice.context(this.status());
   }
 
   private nameOf(p: Piece) { return this.content.grip === 'Model' ? this.content.label(p) : p.name; }
@@ -306,7 +377,6 @@ export class Workshop implements Host {
       this.sound.play('release', piece.position.x);
     }
     if (c.editable && c.grip !== 'All') void this.inspectClash(parts);
-    if (this.voice.live) this.voice.context(this.status());
   }
 
   private discard(parts: Piece[], speed?: T.Vector3) {
@@ -383,52 +453,283 @@ export class Workshop implements Host {
       : 'Layout saved to Forge', 8);
   }
 
+  // ------------------------------------------------------------------ Omarchy
+  /** What the user is dealing with, most certain first: in hand, pointed at, faced, selected. */
+  private attention(): [string, Piece[]][] {
+    const c = this.content, { held } = this.hands, { left, right } = this.hands.pair;
+    const inHand = c.parts.filter(p => held.has(p)), hover = right.hover || left.hover;
+    const whole = (p: Piece) => c.grip === 'Model' ? c.family(p) : [p];
+    return ([['Holding', inHand], ['Pointing at', hover ? whole(hover) : []], ['Looking at', this.gaze.part && c.parts.includes(this.gaze.part) ? whole(this.gaze.part) : []],
+      ['Selected', c.selected && c.parts.includes(c.selected) ? whole(c.selected) : []]] as [string, Piece[]][]).filter(([, l]) => l.length);
+  }
+  /** Parts by id or name; without one, what the user means by "this". */
+  private meant(query?: string): Piece[] {
+    const c = this.content, that = this.attention().filter(([how]) => how !== 'Looking at' || !c.selected).map(([, l]) => l)[0];
+    if (query && !/^(this|that|it|these|selected)$/i.test(query.trim())) return findParts(c, query);
+    if (!that) throw new Error('Nothing is held, pointed at or selected. Name the part');
+    return that;
+  }
+  /** How large things look next to the real ones, and what has been resized. */
+  private sizeText() {
+    const c = this.content, view = c.target(c.view).scale.x, off = c.parts.filter(p => Math.abs(c.target(p).scale.x / view - 1) > .002);
+    return (Math.abs(view - 1) < .002 ? 'Shown life-size.' : `Shown at ${view.toFixed(2)} times life-size (actual makes it life-size).`)
+      + (off.length ? ` Resized: ${off.slice(0, 4).map(p => `${name(p)} to ${Math.round(c.target(p).scale.x / view * 100)}%`).join(', ')}${off.length > 4 ? ` and ${off.length - 4} more` : ''}.` : '');
+  }
+  private focusText() {
+    const c = this.content, job = store.job.value, list = (l: Piece[]) => l.slice(0, 5).map(name).join(', ') + (l.length > 5 ? ` and ${l.length - 5} more` : '');
+    return [...this.attention().map(([how, l]) => `${how}: ${list(l)}.`),
+      this.found && this.tray.open ? `The gallery shows what was found (${this.tray.title.slice(7)}), in view: ${this.tray.view.map(m => `${m.found?.n}. ${m.title}`).join('; ')}.`
+        + (this.tray.pointed?.found ? ` Pointing at number ${this.tray.pointed.found.n}, "${this.tray.pointed.title}".` : '')
+        : this.tray.open ? `${this.gaze.gallery ? 'Looking at the gallery' : 'The gallery is open'}, showing: ${this.tray.view.map(m => m.title).join(', ') || 'nothing yet'} (${store.models.value.length} models in all).` : 'The gallery is closed.',
+      `Style ${c.style}${this.section !== null ? ', cut open' : ''}${c.spread.size ? ', exploded' : ''}${c.isolated ? ', one part isolated' : ''}, magnet ${this.hands.magnet ? 'on' : 'off'}, a hand picks up: ${c.grip}.`,
+      this.crossing ? `Overlapping now: ${this.crossing.map(name).join(' and ')}.` : '',
+      this.ruler.points.length === 2 ? `The user's ruler reads ${this.distance()}.` : '',
+      c.path ? '' : this.sizeText(), c.dirty ? 'Unsaved changes.' : '', c.path ? `Slice layer ${c.path.layerIndex + 1}.` : '',
+      c.stage === 'Live' && job ? `Print ${job.name}: ${job.state}, ${(job.progress * 100).toFixed(1)}%, layer ${job.layer + 1} of ${job.layer_count}${job.remaining_s ? ', ' + clock(job.remaining_s) + ' left' : ''}.` : ''].filter(Boolean).join(' ');
+  }
+  private async sceneText() {
+    const first = this.attention()[0]?.[1].slice(0, 4) || [];
+    return await describe(this.content, this.hands.busy ? [] : first) + '\nNow: ' + this.focusText();
+  }
+
+  /** Keep her up to date without repeating: the scene when it changes, the user's focus when it settles. */
+  private inform(now: number) {
+    const { told } = this, c = this.content;
+    if (!this.voice.live || this.busy || now < told.at) return;
+    told.at = now + 400;
+    const focus = this.focusText();
+    const scene = this.hands.busy ? told.scene : [c.stage, c.title, c.path?.meta.id, ...c.parts.map(p => { const t = c.target(p);
+      return p.key + p.visible + [...t.position, ...t.quaternion, t.scale.x].map(v => v.toFixed(3)); })].join();
+    if (scene !== told.scene) {
+      told.scene = scene;
+      told.focus = focus;
+      told.at = now + 4000;
+      void this.sceneText().then(text => { if (c === this.content) this.voice.context('scene', text); }).catch(() => { told.scene = ''; });
+    } else if (focus !== told.focus) {
+      // Hands and eyes wander: only what lasts is worth telling.
+      if (!told.settled) { told.settled = now; return; }
+      told.settled = 0;
+      told.focus = focus;
+      told.at = now + 1200;
+      this.voice.context('focus', 'Now: ' + focus);
+    } else told.settled = 0;
+  }
+
+  /** An action asked for by voice, answered in words. Distances are design millimetres. */
+  async order(r: Request): Promise<string> {
+    const c = this.content, now = () => '\nNow: ' + this.focusText();
+    if (r.action === 'status') return this.sceneText();
+    if (r.action === 'look') {
+      if (this.busy) throw new Error('Wait for loading');
+      const jpeg = this.capture(), scene = await this.sceneText();
+      const { seen } = await api.post<{ seen: string }>('/api/quest/look', { jpeg, question: r.question?.slice(0, 600), scene: scene.slice(0, 12000) })
+        .catch(e => ({ seen: 'The picture could not be examined (' + errText(e) + '). Go by the measurements.' }));
+      return 'Seen: ' + seen + '\nMeasured: ' + scene;
+    }
+    if (r.action === 'gap') {
+      const a = this.meant(r.part), rest = r.to ? findParts(c, r.to) : c.parts.filter(p => p.visible && !a.includes(p));
+      const found = (await relate(c, a, rest.filter(p => !a.includes(p)))).sort((x, y) => (x.state === 'overlapping' ? -1 : x.gap) - (y.state === 'overlapping' ? -1 : y.gap));
+      if (!found.length) throw new Error('There is nothing else to measure to');
+      return found.slice(0, 5).map(say).join('.\n') + '.';
+    }
+    const zoom = c.view.scale.x, before = this.note;
+    const reply = await this.command({ ...r, index: r.index === undefined ? undefined : r.action === 'layer' ? r.index - 1 : r.index,
+      delta_mm: r.delta_mm?.map(v => v * zoom) }) as { said?: string };
+    if (r.action === 'exit') return 'Leaving the workshop.';
+    const moved = ['move', 'rotate', 'scale', 'actual', 'its_size', 'put', 'add', 'pick', 'detach', 'reset', 'undo', 'redo', 'playground', 'model'].includes(r.action);
+    const said = reply.said || (this.note !== before && performance.now() < this.until ? this.note : '');
+    return 'Done' + (said ? ': ' + said : '') + (moved ? '.\n' + await this.sceneText() : '.' + now());
+  }
+
   async command(r: Request): Promise<object> {
     const c = this.content;
     if (r.action === 'status') return this.status();
+    if (r.action === 'look' || r.action === 'gap') return { said: await this.order(r) };
+    if (r.action === 'search') return { ...this.status(), said: await this.search(r.query || r.model || '') };
     if (this.busy) throw new Error('Wait for loading');
     if (r.action === 'inspect') {
       this.tell('Omarchy requested a view of the virtual workspace');
       return { ...this.status(), jpeg: this.capture() };
     }
-    if (this.hands.busy) throw new Error('Release the part before editing');
-    const stage = stages.find(s => s.toLowerCase() === r.action);
-    if (stage) await this.open(stage, r.model_id, r.gcode_id);
-    else {
-      const p = r.part_id ? c.parts.find(p => p.key === r.part_id) : c.selected;
-      switch (r.action) {
-        case 'magnet_on': case 'magnet_off': this.magnet(r.action === 'magnet_on'); break;
-        case 'show_all': c.focus(c.selected); break;
-        case 'actual': this.edit(() => c.actual()); break;
-        case 'reset': this.edit(() => c.reset()); break;
-        case 'add':
-          if (!r.model_id) throw new Error('Need model_id');
-          await this.add(r.model_id);
-          break;
-        case 'layer':
-          if (!c.path || c.stage === 'Live' || r.index === undefined) throw new Error('Choose a sliced layer first');
-          c.path.setLayer(r.index);
-          break;
-        default: {
-          if (!p || !c.editable) throw new Error('Choose a model part');
-          if (r.action === 'explode') { this.edit(() => c.explode(true)); break; }
-          if (r.action === 'select' || r.action === 'isolate') { c.focus(p, r.action === 'isolate'); this.touched = performance.now(); break; }
-          c.settle();
-          const center = p.position.clone();
-          let change: () => void;
-          if (r.action === 'move' && r.delta_mm)
-            change = () => transform(p.links, center, center.clone().addScaledVector(xyz(r.delta_mm!), .001));
-          else if (r.action === 'scale' && r.factor) change = () => transform(p.links, center, center, undefined, r.factor);
-          else if (r.action === 'rotate' && r.rotation) {
-            const q = new T.Quaternion().setFromEuler(new T.Euler(...r.rotation.map(T.MathUtils.degToRad) as [number,number,number]));
-            change = () => transform(p.links, center, center, new T.Quaternion(q.x, q.z, -q.y, q.w));
-          } else throw new Error('Missing or invalid preview action parameters');
-          this.edit(() => c.animate(change));
-          c.focus(p);
+    let said = this.arrange(r);
+    if (said === undefined) {
+      // "Throw this away" with the part in hand: she takes it from the hand.
+      if (r.action === 'discard' && this.hands.busy) {
+        const parts = this.meant(r.part || r.part_id);
+        this.hands.cancel();
+        this.discard(parts);
+        return this.status();
+      }
+      if (this.hands.busy && !['add', 'pick'].includes(r.action)) throw new Error('Release the part before editing');
+      said = await this.alter(r);
+    }
+    return { ...this.status(), ...(said ? { said } : {}) };
+  }
+
+  /** What changes only the view or the interface, so it works with a part in hand. Undefined: not one of these. */
+  private arrange(r: Request): string | undefined {
+    const c = this.content, { tray, dial } = this;
+    switch (r.action) {
+      case 'gallery_open': this.library(); return 'the gallery is open';
+      case 'gallery_close': this.toggleLibrary(false); return 'the gallery is closed';
+      case 'gallery_scroll': if (!tray.open) this.toggleLibrary(true); tray.scrollBy(r.by ?? 4); return 'scrolled';
+      case 'gallery_find': {
+        const m = findModel(r.model || r.model_id || r.query || '');
+        if (!tray.open || this.found) this.library();
+        tray.show(m.id);
+        return `"${m.title}" is in view`;
+      }
+      case 'magnet_on': case 'magnet_off': this.magnet(r.action === 'magnet_on'); return '';
+      case 'style': {
+        const wish = (r.value || '').toLowerCase();
+        const style: Style | undefined = /holo|blue|wire/.test(wish) ? 'Blueprint' : /trans|ray/.test(wish) ? 'X-ray' : styles.find(x => x.toLowerCase().replace(/\W/g, '') === wish.replace(/\W/g, ''));
+        if (!style) throw new Error('Styles are ' + styles.join(', '));
+        c.restyle(style);
+        return style + ' style';
+      }
+      case 'section_on': this.section ??= c.selected?.position.z ?? 0; return 'the view is cut open; the user can pull the cut with a pinch in empty space';
+      case 'section_off': this.section = null; return '';
+      case 'ruler_on': this.clearRuler(); this.measuring = true; this.tell('Pinch two surface points', 8); return 'the user now pinches two points';
+      case 'ruler_off': this.clearRuler(); return '';
+      case 'lab_on': case 'lab_off': this.immersed = r.action === 'lab_on'; return '';
+      case 'grab': {
+        const grip = grips.find(g => g.toLowerCase() === (r.value || '').toLowerCase());
+        if (!grip) throw new Error('A hand can pick up ' + grips.join(', '));
+        c.grip = grip;
+        return '';
+      }
+      case 'menu_open':
+        if (!dial.usable) { dial.root.position.copy(dial.dock.position); dial.root.quaternion.copy(dial.dock.quaternion); }
+        this.pin(true);
+        return 'the menu is pinned in front of the user';
+      case 'menu_close': this.pin(false); return 'the menu is hidden; the open left palm shows it';
+      case 'recenter': this.recenter(); return '';
+      case 'show_all': c.focus(c.selected); return '';
+      case 'exit': setTimeout(this.exit, 2500); return '';
+    }
+  }
+
+  private recenter() {
+    this.placed = false;
+    this.dial.rest.position.copy(this.dial.dock.position);
+    this.dial.rest.quaternion.copy(this.dial.dock.quaternion);
+    this.tray.home();
+    this.keep();
+  }
+
+  private named(r: Request) {
+    const parts = r.part_id ? this.content.parts.filter(p => p.key === r.part_id) : this.meant(r.part);
+    if (!parts.length) throw new Error('Choose a model part');
+    return parts;
+  }
+
+  private async alter(r: Request): Promise<string | undefined> {
+    const c = this.content, stage = stages.find(s => s.toLowerCase() === r.action);
+    if (stage) {
+      const wish = r.model || r.query;
+      if (wish) await this.models();
+      await this.open(stage, r.model_id || (wish ? findModel(wish).id : undefined), r.gcode_id);
+      return;
+    }
+    const turnBy = (degrees: number[]) => {
+      const q = new T.Quaternion().setFromEuler(new T.Euler(...degrees.map(T.MathUtils.degToRad) as [number,number,number]));
+      return new T.Quaternion(q.x, q.z, -q.y, q.w);
+    };
+    switch (r.action) {
+      case 'its_size': case 'actual': {
+        // "Its true size" with nothing named means the real thing: life-size, and no part resized.
+        const parts = r.action === 'its_size' && (r.part || r.part_id) ? this.named(r) : undefined;
+        if (!parts) {
+          this.edit(() => c.actual());
+          return 'everything is life-size now, as large as the real things, and every part has its design size';
         }
+        const stuck = parts.find(p => p.frozen);
+        if (stuck) throw new Error(stuck.name + ' is locked in place. Unlock it first');
+        this.edit(() => c.animate(() => { for (const p of parts) { const at = bounds([p]).getCenter(new V()); transform([p], at, at, undefined, c.view.scale.x / p.scale.x); } }));
+        return `${parts.length > 1 ? c.label(parts[0]) : parts[0].name} has its design size again. ${this.sizeText()}`;
+      }
+      case 'reset': this.edit(() => c.reset()); return;
+      case 'fit': c.animate(() => c.fit()); return;
+      case 'zoom': {
+        const factor = r.factor;
+        if (!factor) throw new Error('Need factor');
+        c.animate(() => { const at = bounds(c.parts).getCenter(new V()); transform([c.view, ...c.parts], at, at, undefined, factor); });
+        return;
+      }
+      case 'turn': this.turn(T.MathUtils.degToRad(r.yaw ?? 45)); return;
+      case 'undo': case 'redo': this.step(r.action === 'undo'); return;
+      case 'save': await this.save(); return this.note;
+      case 'check_fit': {
+        const [p] = r.part ? this.meant(r.part) : [];
+        if (p) c.focus(p);
+        await this.checkFit();
+        return this.note;
+      }
+      case 'add': {
+        const wish = r.model || r.query;
+        if (!r.model_id && !wish) throw new Error('Need model: its name');
+        if (wish) await this.models();
+        if (!c.editable) await this.open('Playground');
+        await this.add(r.model_id || findModel(wish!).id);
+        return;
+      }
+      case 'pick': {
+        const list = this.found;
+        if (!list) throw new Error('Nothing has been searched for. Call search first');
+        const m = r.index ? list[r.index - 1] : r.model ? choose(r.model, list, x => x.title, 'found model') : this.tray.pointed;
+        if (!m?.found) throw new Error(r.index ? `There are ${list.length} found models` : 'Which one? Give its number');
+        const id = await this.fetch(m.found);
+        if (!this.content.editable) await this.open('Playground');
+        await this.add(id);
+        return `number ${m.found.n}, ${m.title}, is on the bench`;
+      }
+      case 'layer':
+        if (!c.path || c.stage === 'Live' || r.index === undefined) throw new Error('Choose a sliced layer first');
+        c.path.setLayer(r.index);
+        return;
+    }
+    if (!c.editable) throw new Error('Open Model or Playground first');
+    if (r.action === 'explode' || r.action === 'assemble') { this.edit(() => c.explode(r.action === 'explode')); return; }
+    const named = this.named(r), [p] = named;
+    const label = named.length > 1 ? c.label(p) : p.name;
+    switch (r.action) {
+      case 'select': case 'isolate':
+        if (named.length > 1) c.grip = 'Model';
+        c.focus(p, r.action === 'isolate');
+        this.touched = performance.now();
+        return;
+      case 'lock': case 'unlock': for (const q of named) q.frozen = r.action === 'lock'; return;
+      case 'detach': this.edit(() => c.unlink(named)); return;
+      case 'discard': c.checkpoint(); this.discard(named); return;
+      case 'duplicate': {
+        const { grip } = c;
+        c.grip = named.length > 1 ? 'Model' : 'Part';
+        try { this.edit(() => c.duplicate(p)); } finally { c.grip = grip; }
+        return;
       }
     }
-    return this.status();
+    c.settle();
+    const set = new Set(named.flatMap(q => [...q.links])), centre = bounds(named).getCenter(new V());
+    const stuck = [...set].find(q => q.frozen);
+    if (stuck) throw new Error(stuck.name + ' is locked in place. Unlock it first');
+    let change: () => void;
+    if (r.action === 'move' && r.delta_mm) change = () => transform(set, centre, centre.clone().addScaledVector(xyz(r.delta_mm!), .001));
+    else if (r.action === 'scale' && r.factor) change = () => transform(set, centre, centre, undefined, r.factor);
+    else if (r.action === 'rotate' && r.rotation) change = () => transform(set, centre, centre, turnBy(r.rotation!));
+    else if (r.action === 'put' && r.to) {
+      const other = findParts(c, r.to).filter(q => !named.includes(q));
+      if (!other.length) throw new Error('Put it against another part');
+      for (const q of named) for (const o of other) if (q.links.has(o)) c.separate(named);
+      const mine = bounds(named), target = bounds(other), half = mine.getSize(new V()).add(target.getSize(new V())).multiplyScalar(.5);
+      const [axis, sign] = ({ top: ['y', 1], bottom: ['y', -1], right: ['x', 1], left: ['x', -1], front: ['z', 1], back: ['z', -1] } as Record<string, ['x' | 'y' | 'z', number]>)[r.side || 'top'] || ['y', 0];
+      const end = target.getCenter(new V());
+      end[axis] += sign * half[axis];
+      change = () => transform(named, mine.getCenter(new V()), end);
+    } else throw new Error('Missing or invalid preview action parameters');
+    this.edit(() => c.animate(change));
+    c.focus(p);
+    void this.inspectClash([...set]);
+    return r.action === 'put' ? `${label} is at the ${r.side || 'top'}, flush by outer size; gap measures the real contact` : undefined;
   }
 
   // Render virtual objects only from the headset angle. No framebuffer from the
@@ -510,13 +811,7 @@ export class Workshop implements Host {
         if (this.paired) void this.voice.toggle();
         else this.tell('Omarchy voice is optional and is not paired yet');
       } },
-      { icon: 'frame', label: 'Recenter', act: () => {
-        this.placed = false;
-        this.dial.rest.position.copy(this.dial.dock.position);
-        this.dial.rest.quaternion.copy(this.dial.dock.quaternion);
-        this.tray.home();
-        this.keep();
-      } },
+      { icon: 'frame', label: 'Recenter', act: () => this.recenter() },
       { icon: 'exit', label: 'Exit', warn: true, act: this.exit },
     ], back];
     if (this.menu === 'view') return ['View', [
@@ -590,9 +885,9 @@ export class Workshop implements Host {
     ], size];
   }
 
-  private turn() {
+  private turn(angle = Math.PI / 4) {
     const c = this.content;
-    c.animate(() => transform([c.view, ...c.parts], new V(), new V(), new T.Quaternion().setFromAxisAngle(new V(0,1,0), Math.PI/4)));
+    c.animate(() => transform([c.view, ...c.parts], new V(), new V(), new T.Quaternion().setFromAxisAngle(new V(0,1,0), angle)));
   }
 
   // ------------------------------------------------------------------ readouts
@@ -705,6 +1000,17 @@ export class Workshop implements Host {
     });
   }
 
+  /** Where the user's face points, a few times a second. */
+  private notice({ position: p, orientation: o }: XRRigidTransform, now: number) {
+    const turned = new T.Quaternion().copy(o), back = this.bench.quaternion.clone().invert(), inverse = this.bench.matrixWorld.clone().invert();
+    const ray = new T.Ray(new V().copy(p), new V(0, 0, -1).applyQuaternion(turned)).applyMatrix4(inverse);
+    const shelf = this.tray.root.position.clone().sub(ray.origin);
+    this.browsing = this.tray.open && ray.direction.angleTo(shelf) < .65 ? new V(1, 0, 0).applyQuaternion(turned).applyQuaternion(back) : undefined;
+    if (now < this.gaze.at) return;
+    const part = this.hands.busy || this.busy ? undefined : pick(this.content.parts.filter(q => q.key !== 'plate'), new V(9, 9, 9), ray, new V());
+    this.gaze = { part, gallery: !part && !!this.browsing, at: now + 300 };
+  }
+
   frame(now: number, frame: XRFrame) {
     const space = this.renderer.xr.getReferenceSpace()!;
     const pose = frame.getViewerPose(space);
@@ -729,17 +1035,21 @@ export class Workshop implements Host {
       path.update(dt, now);
     }
     c.tick(dt);
+    this.notice(pose.transform, now);
     this.hands.update(frame, space, this.bench, head, now);
     this.watch();
     this.follow();
 
     const eye = this.bench.worldToLocal(head.clone()), palm = this.hands.palm, { root, rest } = this.dial;
     const facing = (at: T.Vector3) => new T.Quaternion().setFromRotationMatrix(new T.Matrix4().lookAt(eye, at, new V(0,1,0)));
-    if (palm) {
+    const { dial } = this, follow = !!palm && !dial.pinned;
+    if (follow) {
+      if (dial.shown < .05) { root.position.copy(palm.position); root.quaternion.copy(facing(palm.position)); }
       root.position.lerp(palm.position, Math.min(1, dt * 14));
       root.quaternion.slerp(facing(root.position), Math.min(1, dt * 14));
       rest.position.copy(root.position);
       rest.quaternion.copy(root.quaternion);
+      this.summoned = now;
     } else {
       // Whatever is dragged keeps facing the user.
       if (this.shifted === 'dial') rest.quaternion.copy(facing(rest.position));
@@ -747,16 +1057,24 @@ export class Workshop implements Host {
       root.quaternion.slerp(rest.quaternion, Math.min(1, dt * 8));
     }
     if (this.shifted === 'tray') this.tray.root.quaternion.copy(facing(this.tray.root.position));
-    if (this.shifted || (this.carried && !palm)) this.keep();
-    this.carried = !!palm;
+    if (this.shifted) this.keep();
     this.shifted = undefined;
-    root.scale.lerp(new V().setScalar(palm ? .7 : .84), Math.min(1, dt * 8));
-    this.dial.update(now, ...this.items(), { icon: 'library', label: 'Library', on: this.tray.open, act: () => this.toggleLibrary() });
+    // Gone when the palm closes, unless it is pinned. A moment's grace covers a tracking hiccup.
+    const wanted = dial.pinned || follow || now - this.summoned < 350;
+    dial.shown += ((wanted ? 1 : 0) - dial.shown) * Math.min(1, dt * 12);
+    root.visible = dial.shown > .03;
+    root.scale.setScalar(Math.max(.001, (follow ? .7 : .84) * dial.shown));
+    this.dial.update(now, ...this.items(), { icon: 'library', label: 'Library', on: this.tray.open, act: () => this.found ? this.library() : this.toggleLibrary() });
+    if (this.paired && !this.voice.active && this.wake.state === 'off' && now > this.wake.retry) void this.wake.start();
+    else if (this.voice.active && this.wake.state !== 'off') this.wake.stop();
+    else this.wake.check(performance.now());
+    this.inform(now);
 
     const disposable = this.hands.busy && c.editable && c.grip !== 'All';
     this.portal.hot = disposable && this.hands.reach.some(p => this.portal.inside(p));
     this.portal.tick(dt, disposable);
-    this.tray.tick(dt, now, store.models.value);
+    this.tray.tick(dt, now, this.found || store.models.value);
+    this.toast.plane.position.y = this.tray.open ? this.found ? .485 : .425 : .185;      // above the gallery
     this.sparks.tick(dt);
     this.guides.tick(now, this.busy);
     this.guides.select(this.chosen());
@@ -774,6 +1092,7 @@ export class Workshop implements Host {
     this.closed = true;
     cut.value.w = 1e5;
     this.voice.stop();
+    this.wake.dispose();
     for (const o of [this.guides, this.dial, this.hands, this.tray, this.portal, this.contact, this.sparks, this.callout, this.lab,
       this.toast, this.telemetry, this.camera2d, this.ruler.label, this.sound, this.content]) o.dispose();
     this.guides.brackets.geometry.dispose();

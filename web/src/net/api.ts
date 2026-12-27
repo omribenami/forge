@@ -3,12 +3,16 @@
 const KEY = 'forge.token';
 let memToken = '';
 
+export function keepToken(t: string): void {
+  memToken = t;
+  try { localStorage.setItem(KEY, t); } catch { /* private mode: keep it in memory */ }
+}
+
 export function initToken(): void {
   const url = new URL(location.href);
   const t = url.searchParams.get('token');
   if (!t) return;
-  memToken = t;
-  try { localStorage.setItem(KEY, t); } catch { /* private mode: keep it in memory */ }
+  keepToken(t);
   url.searchParams.delete('token');
   history.replaceState(null, '', url.pathname + (url.search ? url.search : '') + url.hash);
 }

@@ -20,6 +20,9 @@ export interface Host {
   content: Content;
   loading: boolean;
   measuring: boolean;
+  /** The user's right, in bench axes, while they look at the open gallery. */
+  browsing?: T.Vector3;
+  waved(side: number, speed: number): void;
   aim(ray: T.Ray, point: T.Vector3): Target | undefined;
   poke(side: Side, tip: T.Vector3): boolean;
   mark(point: T.Vector3): void;
@@ -46,6 +49,10 @@ class Hand {
   /** `p` in the bench frame, `w` on the same axes but fixed to the room (the bench may move). */
   trail: { t: number; p: T.Vector3; w: T.Vector3 }[] = [];
   palm?: { position: T.Vector3; since: number };
+  /** Waving: when the hand last moved fast sideways and which way, and the way it last scrolled. */
+  fast = -1e9;
+  stroke = 0;
+  scrolled = 0;
   readonly surface = new V();
   // A reticle that closes with the pinch.
   readonly ring = new T.Mesh(new T.RingGeometry(.0062, .0078, 32),
@@ -68,8 +75,8 @@ export class Hands {
   /** What the magnet is holding right now. */
   get stick() { return sides.map(s => this.pair[s].grab?.magnet.stick).find(Boolean); }
   get busy() { return !!(this.pair.left.grab || this.pair.right.grab); }
-  /** The open palm holding the dial, if any. */
-  get palm() { return sides.map(s => this.pair[s].palm).find(p => p && this.now - p.since > 420); }
+  /** The open left palm, which carries the dial. */
+  get palm() { const { palm } = this.pair.left; return palm && this.now - palm.since > 300 ? palm : undefined; }
   /** Pieces in hand and whether they could be thrown away. */
   get held() { return new Set(sides.flatMap(s => [...this.pair[s].grab?.parts || []])); }
   get reach() { return sides.filter(s => this.pair[s].grab).map(s => this.pair[s].trail.at(-1)!.p); }
@@ -84,8 +91,11 @@ export class Hands {
     const other = this.pair[side === 'left' ? 'right' : 'left'].grab;
     const target = hand.hover;
     if (host.measuring) { if (target) host.mark(hand.surface.clone()); return; }
-    if (other && (!target || other.parts.has(target))) hand.grab = other;
-    else if (target) {
+    if (other && (!target || other.parts.has(target))) {
+      // Resizing takes both hands on the part. A resting hand that happens to close, or points at it, changes nothing.
+      if (!target || hand.surface.distanceTo(grip.point) > .05) return;
+      hand.grab = other;
+    } else if (target) {
       const set = content.grabSet(target);
       if (!set.size) { host.refuse(target.name + ' is locked in place'); return; }
       content.settle();
@@ -118,7 +128,8 @@ export class Hands {
     grab.hands.delete(side);
     if (grab.hands.size) { grab.rebase(); this.prime(grab); return; }
     // Tracking loss never throws or joins: the part stays where it was last seen.
-    const last = trail.at(-1), first = trail.find(s => last && last.t - s.t < 110);
+    // After a dropped frame only the last sample is that recent: then the one before it counts.
+    const last = trail.at(-1), recent = trail.findIndex(s => last && last.t - s.t < 110), first = trail[Math.max(0, Math.min(recent, trail.length - 2))];
     const speed = tracked && last && first && last.t - first.t > 25
       ? last.w.clone().sub(first.w).multiplyScalar(1000 / (last.t - first.t)) : new V();
     const stick = tracked && !Hands.thrown(speed) && grab.magnet.stick ? grab.magnet.finish(...this.sides(grab)) : undefined;
@@ -187,7 +198,8 @@ export class Hands {
       hand.trail.push({ t: now, p: point.clone(), w: room });
       while (now - hand.trail[0].t > 260) hand.trail.shift();
       const eye = head.clone().applyMatrix4(inverse);
-      this.watchPalm(side, hand, eye, inverse, gap, now, joint);
+      if (side === 'left') this.watchPalm(hand, eye, inverse, gap, now, joint);
+      if (!down && !hand.palm && !hand.grab && !hand.carry && !hand.drag) this.watchWave(hand, now);
 
       const grip = { point, wrist: new T.Quaternion().copy(wrist.orientation).premultiply(rotation) };
       const aim = frame.getPose(source.targetRaySpace, space)?.transform;
@@ -195,7 +207,7 @@ export class Hands {
         new V(0,0,-1).applyQuaternion(new T.Quaternion().copy(aim.orientation))).applyMatrix4(inverse)
         : new T.Ray(point, point.clone().sub(new V().copy(wrist.position).applyMatrix4(inverse)).normalize());
       const free = !hand.palm && !hand.grab && !hand.drag && !hand.carry;
-      const poking = free && !down && this.host.poke(side, tip);
+      const poking = free && !down && now - hand.fast > 200 && this.host.poke(side, tip);
       const target = free && !this.busy && !poking ? this.host.aim(ray, point) : undefined;
       hand.hover = free && !loading && !target && !poking ? pick(content.parts, point, ray, hand.surface) : undefined;
 
@@ -240,15 +252,29 @@ export class Hands {
     }
   }
 
-  // An open hand turned towards the face is asking for the dial.
-  private watchPalm(side: Side, hand: Hand, eye: T.Vector3, inverse: T.Matrix4, gap: number, now: number,
+  // A quick sideways sweep, anywhere in view, turns the gallery. The hand coming back does not turn it back.
+  private watchWave(hand: Hand, now: number) {
+    const right = this.host.browsing, last = hand.trail.at(-1)!, first = hand.trail.find(s => last.t - s.t < 170)!;
+    if (!right || last.t - first.t < 60) return;
+    const span = last.w.clone().sub(first.w), x = span.dot(right), speed = Math.abs(x) / (last.t - first.t) * 1000;
+    if (speed < .7 || Math.abs(x) < .08 || Math.abs(x) < 1.8 * span.addScaledVector(right, -x).length()) return;
+    const way = Math.sign(x), quiet = now - hand.fast;
+    const fresh = way === hand.scrolled ? hand.stroke !== way || quiet > 140 : quiet > 900;
+    hand.stroke = way;
+    hand.fast = now;
+    if (!fresh) return;
+    hand.scrolled = way;
+    this.host.waved(way, speed);
+  }
+
+  // The open left hand turned towards the face is asking for the dial.
+  private watchPalm(hand: Hand, eye: T.Vector3, inverse: T.Matrix4, gap: number, now: number,
                     joint: (name: XRHandJoint) => XRRigidTransform | undefined) {
     const [w, i, p, m] = (['wrist', 'index-finger-metacarpal', 'pinky-finger-phalanx-proximal', 'middle-finger-phalanx-proximal'] as XRHandJoint[])
       .map(name => joint(name)).map(t => t && new V().copy(t.position).applyMatrix4(inverse));
     let open = false;
     if (w && i && p && m && !hand.grab && !hand.drag && !hand.carry) {
-      const normal = i.clone().sub(w).cross(p.clone().sub(w));
-      if (side === 'left') normal.negate();
+      const normal = p.clone().sub(w).cross(i.clone().sub(w));      // out of a left palm
       const at = m.clone().lerp(w, .35), look = eye.clone().sub(at).normalize();
       // Entering takes a deliberate turn. Leaving tolerates some wobble.
       if (normal.lengthSq() > 1e-9) open = gap > .042 && normal.normalize().dot(look) > (hand.palm ? .5 : .8);

@@ -14,3 +14,4 @@
 .quest-setup .quest-primary { background: #78edff; color: #031626; font-weight: 700; }
 .quest-setup button:disabled { opacity: .44; cursor: default; }
 .quest-setup button:enabled:hover { border-color: white; }
+.quest-setup [hidden] { display: none; }

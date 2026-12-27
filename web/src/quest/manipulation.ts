@@ -220,7 +220,9 @@ export class Grab {
       const before = b.point.clone().sub(pivot), after = d.point.clone().sub(end);
       if (before.length() < .025) { this.rebase(); return; }
       if (after.length() < .025) return;
-      factor = T.MathUtils.clamp(after.length() / before.length(), .05, 20);
+      // Steadying a part or passing it on is not resizing: the size holds until the hands clearly part or close.
+      const wide = before.length(), by = after.length() - wide, slack = Math.max(.02, wide * .12);
+      factor = T.MathUtils.clamp(1 + Math.sign(by) * Math.max(0, Math.abs(by) - slack) / wide, .05, 20);
       turn.setFromUnitVectors(before.normalize(), after.normalize());
       pivot.lerp(b.point, .5);
       end.lerp(d.point, .5);

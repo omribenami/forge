@@ -63,8 +63,14 @@ HTTPS Omarchy bridge. All routes below use the `/api/quest` prefix.
 
 - `GET /voice` reports configuration and the presence of a pairing cookie.
 - `POST /pair` exchanges `{token}` with the configured bridge and sets a scoped Secure, HttpOnly cookie.
-- `WS /call` requires the cookie, accepts one WebRTC offer as SDP text and returns an answer as `{sdp}`. Audio flows over WebRTC. One headset call is active per server process.
-- `POST /command` sends an allowlisted preview action over the active call socket with a fresh correlation key. The headset replies with that key and its current workspace state. Only `inspect` includes a base64 JPEG. A second concurrent request returns 409. A missing acknowledgement returns 504 after 15 seconds. Check status before repeating any relative edit. The socket bypasses shared event history.
+- `WS /call` requires the cookie, accepts one WebRTC offer as SDP text and returns an answer as `{sdp}`. Audio flows over WebRTC. One headset call is active per server process. It posts the offer to the bridge's `/api/live/offer`. With it goes `app`: the name, instructions, control schema (`ACTIONS`, `PARAMETERS` in `api/quest.py`) and the tools that act on other screens. The bridge then runs those actions over the call's data channel: `omarchy.tool_call {id, arguments}` to the headset, `omarchy.tool_result {id, ok, message}` back. The headset sends `omarchy.context {part: scene|focus, text}` when either changes. A call within 30 minutes of the last continues its conversation.
+- `POST /invite` `{token}` stores an Omarchy pairing token and returns `{code, expires_s}`: six digits, one use, five minutes, five guesses.
+- `POST /join` `{code}` is the one route here that needs no API token. The right code pairs the headset as `/pair` does and returns `{paired, token}` with the Forge API token.
+- `POST /look {jpeg, question, scene}` describes a render with `ai.vision_model`: `{seen}`. 503 without a model.
+- `GET /find?q=` searches the model sites for the gallery: `{results: [{source, id, title, author, license, free, picture}]}`, what can be imported (`free`) first. `GET /find/{source}/{id}.jpg` is the small picture of a recent result. The headset imports through `POST /models/import`.
+- `POST /wake/report` logs how the headset's detector is doing: numbers only.
+- `GET /wake` and `GET /wake/{melspectrogram|embedding|wake}.onnx` pass on the wake word of the paired Omarchy, for detection in the headset.
+- `POST /command` sends the same actions (and `inspect`) over the active call socket with a fresh correlation key. The headset replies with that key and its current workspace state. Only `inspect` includes a base64 JPEG. A second concurrent request returns 409. A missing acknowledgement returns 504 after 15 seconds (45 for `look`). Check status before repeating any relative edit. The socket bypasses shared event history.
 
 ## Events (WebSocket `GET /api/ws`)
 

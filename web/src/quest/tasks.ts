@@ -111,6 +111,23 @@ export function crossing(pairs: { a: MeshBVH; b: T.BufferGeometry; relative: T.M
   return pairs.find(p => p.a.intersectsGeometry(p.b, p.relative))?.tag ?? -1;
 }
 
+/** Least surface distance per tag, in the first mesh's mm. 0 when the surfaces cross. `inner` is `relative` for a slightly
+ *  smaller first mesh, so that faces lying on each other count as touching (a distance near 0), not crossing.
+ *  Pairs not finished within `budget` ms are left out. */
+export function gaps(pairs: { a: MeshBVH; b: T.BufferGeometry; relative: T.Matrix4; inner: T.Matrix4; tag: number }[], budget = Infinity) {
+  const end = performance.now() + budget;
+  const out: Record<number, { gap: number; cross: boolean }> = {};
+  for (const { a, b, relative, inner, tag } of pairs) {
+    if (performance.now() > end) { if (!out[tag]?.cross) delete out[tag]; continue; }
+    const best = out[tag] ||= { gap: Infinity, cross: false };
+    if (best.cross) continue;
+    if (a.intersectsGeometry(b, inner)) { best.cross = true; best.gap = 0; continue; }
+    const hit = a.closestPointToGeometry(b, relative, {} as never, {} as never, .04, best.gap);
+    if (hit && hit.distance < best.gap) best.gap = hit.distance;
+  }
+  return out;
+}
+
 const GRID = 40;
 /** Vertex clustering: plenty for something the size of a walnut. Input is one triangle soup in mm. */
 export function shrink(soup: Float32Array, box: T.Box3) {

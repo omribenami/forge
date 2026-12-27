@@ -76,6 +76,7 @@ export interface Model {
   title: string;
   source: string;
   source_url?: string;
+  source_id?: string | null;
   author?: string;
   license?: string;
   description?: string;

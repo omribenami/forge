@@ -23,9 +23,17 @@ try {
     ] }) });
   const page = await browser.newPage({ viewport:{width:1280,height:960} });
   const errors = [];
+  let looked;
   page.on('pageerror', e => { console.error(e); errors.push(e.message); });
   page.on('console', m => { if (m.type() === 'error') { console.error(m.text()); errors.push(m.text()); } });
   await page.route('**/api/quest/voice', route => route.fulfill({json:{ enabled:true, paired:true }}));
+  await page.route('**/api/quest/wake', route => route.fulfill({json:{ threshold:.5, files:{} }}));
+  await page.route('**/api/quest/wake/*', route => route.fulfill({body:'x'}));
+  await page.route('**/api/quest/look', async route => { looked = route.request().postDataJSON(); await route.fulfill({json:{ seen:'A gearbox.' }}); });
+  await page.route('**/api/quest/wake/report', route => route.fulfill({status:204}));
+  const sites = [['thingiverse',true],['printables',true],['nasa',true],['makerworld',false]];
+  await page.route('**/api/quest/find?*', route => route.fulfill({json:{ results: Array.from({length:12},(_,i)=>({ source:sites[Math.floor(i/3)][0], id:'10'+i,
+    title:'Charging handle '+(i+1), author:'maker', license:'CC-BY 4.0', free:sites[Math.floor(i/3)][1], picture:`/mock/thumb/${i%6}.jpg` })) }}));
   await page.addInitScript(() => {
     const identity = {x:0,y:0,z:0,w:1};
     window.XRWebGLBinding = undefined;
@@ -35,6 +43,12 @@ try {
       getViewport() { return {x:0,y:0,width:1280,height:960}; }
     };
     const hand = { handedness:'right', hand:{get:name=>name}, targetRaySpace:{} };
+    // The left hand, when a test needs both.
+    window.other = null;
+    const left = { handedness:'left', hand:{get:name=>({ of:'other', name })}, targetRaySpace:{ of:'other' } };
+    // Joints of an open hand whose palm faces the user (at the origin), or its back.
+    const open = { wrist:[0,-.09,0], 'index-finger-metacarpal':[-.02,-.03,0], 'pinky-finger-phalanx-proximal':[.03,0,0], 'middle-finger-phalanx-proximal':[0,0,0] };
+    window.hand = hand;
     const session = new EventTarget();
     const angle = -.45, cos = Math.cos(angle), sin = Math.sin(angle);
     const transform = {position:{x:0,y:0,z:0}, orientation:identity,
@@ -44,14 +58,17 @@ try {
     const frame = {
       session,
       getViewerPose:()=>({transform, views:[{transform, projectionMatrix:[1,0,0,0,0,1.333,0,0,0,0,-1,-1,0,0,-.028,0]}]}),
-      getJointPose: name => window.lost ? null : ({transform:{position:{...point,x:point.x+(name==='thumb-tip' && !window.down ? .05 : 0)},orientation:identity}}),
-      getPose: () => ({transform:{position:aim,orientation:identity}}),
+      getJointPose: name => name.of ? {transform:{position:{...other,x:other.x+(name.name==='thumb-tip' && !other.down ? .05 : 0)},orientation:identity}} : window.lost ? null : ({transform:{position: window.palm && open[name]
+        ? {x:point.x+open[name][0]*palm, y:point.y+open[name][1], z:point.z+open[name][2]}
+        : {...point,x:point.x+(name==='thumb-tip' && !window.down ? .05 : 0)},orientation:identity}}),
+      getPose: space => ({transform:{position:space.of ? other.aim : aim,orientation:identity}}),
     };
-    Object.assign(session, { inputSources:[hand], visibilityState:'visible', environmentBlendMode:'alpha-blend',
+    Object.assign(session, { visibilityState:'visible', environmentBlendMode:'alpha-blend',
       requestReferenceSpace: async () => ({}), updateRenderState() {},
       requestAnimationFrame: cb => requestAnimationFrame(t => { window.framesXR = (window.framesXR||0)+1; cb(t,frame); }),
       cancelAnimationFrame: id => cancelAnimationFrame(id),
       end: async () => session.dispatchEvent(new Event('end')) });
+    Object.defineProperty(session,'inputSources',{get:()=>window.other ? [hand, left] : [hand]});
     Object.defineProperty(navigator,'xr',{value:{isSessionSupported:async()=>true,
       requestSession:async(mode,opts)=>{ window.options = {mode,opts}; return session; }}});
     const Native = WebSocket;
@@ -68,7 +85,9 @@ try {
         // A second browser peer takes the place of Omarchy's Gemini bridge.
         const remote = this.remote = new RTCPeerConnection({iceServers:[]});
         remote.ondatachannel = ({channel}) => {
-          channel.onmessage = e => { window.context = JSON.parse(e.data); };
+          window.omarchy = channel;
+          channel.onmessage = e => { const m = JSON.parse(e.data);
+            if (m.type === 'omarchy.tool_result') window.result = m; else { window.context = m; (window.contexts ||= {})[m.part] = m.text; } };
         };
         remote.ontrack = e => { window.incoming = e.track.kind; };
         await remote.setRemoteDescription({type:'offer',sdp:text});
@@ -113,10 +132,48 @@ try {
   const calm = () => page.waitForTimeout(700);   // let a glide finish
   const scene = async () => (await (await fetch(base+'/api/playground')).json()).scene;
   await page.waitForFunction(()=>window.__quest.content.parts.length > 4);
+  // The menu is hidden until the left palm opens towards the face, leaves with it, and stays once pinned.
+  const dial = () => page.evaluate(()=>{ const d=window.__quest.dial; return { shown:d.shown, visible:d.root.visible, pinned:d.pinned, at:d.root.position.toArray() }; });
+  const use = side => page.evaluate(s=>{ window.hand.handedness = s; }, side);
+  assert.equal((await dial()).visible, false, 'The menu must start hidden');
+  // Seen from the user, palm:1 is a left palm or the back of a right hand, palm:-1 the other way round.
+  for (const [side, palm, what] of [['right',-1,'The right palm'],['right',1,'The back of the right hand'],['left',-1,'The back of the left hand']]) {
+    await use(side); await tick({palm, point:{x:.1,y:-.2,z:-.45}}); await page.waitForTimeout(800);
+    assert.equal((await dial()).visible, false, what + ' must not open the menu');
+  }
+  await tick({palm:1}); await page.waitForTimeout(900);
+  let menu = await dial();
+  assert(menu.shown > .9 && !menu.pinned, 'The left palm must open the menu ' + JSON.stringify(menu));
+  if (process.env.SHOT) await page.screenshot({path:process.env.SHOT.replace('.png','-menu.png')});
+  await tick({palm:0, point:{x:.4,y:-.2,z:-.3}});
+  await page.waitForTimeout(1100);
+  assert.equal((await dial()).visible, false, 'The menu must leave with the palm');
+  await tick({palm:1, point:{x:.1,y:-.2,z:-.45}}); await page.waitForTimeout(900);
+  await page.evaluate(()=>{ const q=window.__quest; q.dial.press(-3); });     // the other hand's finger on the pin
+  await tick({palm:0, point:{x:.4,y:-.2,z:-.3}});
+  await page.waitForTimeout(900);
+  menu = await dial();
+  assert(menu.pinned && menu.shown > .9, 'A pinned menu stays');
+  await tick({palm:1, point:{x:-.2,y:-.1,z:-.5}}); await page.waitForTimeout(700);
+  assert.deepEqual((await dial()).at.map(v=>+v.toFixed(3)), menu.at.map(v=>+v.toFixed(3)), 'The hand must not pull a pinned menu');
+  await tick({palm:0, point:{x:.4,y:-.2,z:-.3}});
+  await use('right'); await page.waitForTimeout(200);
+  assert((await page.evaluate(()=>JSON.parse(localStorage.getItem('forge.quest.places'))))[5] === true);
+  // A pin press lets go again.
+  await press('Pin'); await page.waitForTimeout(900);
+  assert.equal((await dial()).visible, false);
+  await page.evaluate(()=>{ const d=window.__quest.dial; d.rest.position.copy(d.dock.position); d.rest.quaternion.copy(d.dock.quaternion); d.root.position.copy(d.dock.position); d.pinned = true; });
+  await page.waitForTimeout(700);
   await press('Scenes'); await press('Omarchy'); await press('Back');
   await page.waitForFunction(()=>window.context);
   assert.equal(await page.evaluate(()=>incoming),'audio');
   assert.equal(await page.evaluate(()=>context.type),'omarchy.context');
+  // What Omarchy asks for over the call, answered in words.
+  const ask = async (action, extra={}) => {
+    await page.evaluate(r => { window.result = undefined; omarchy.send(JSON.stringify({ type:'omarchy.tool_call', id:'t', arguments:r })); }, {action,...extra});
+    await page.waitForFunction(()=>window.result);
+    return page.evaluate(()=>result);
+  };
   const cmd = async (action,extra={}) => page.evaluate(async r => {
     window.reply = undefined;
     await window.socket.onmessage({data:JSON.stringify(r)});
@@ -150,6 +207,21 @@ try {
   const turned = await cmd('rotate',{rotation:[0,0,30]});
   assert.equal(turned.parts.find(p=>p.id==='block').rotation[2],30);
   await calm();
+  // One hand never resizes. The other one closing somewhere else, even pointing at the part, changes nothing. On the part, it does.
+  const block = () => page.evaluate(()=>{ const q=window.__quest, p=q.content.parts.find(p=>p.key==='block'); return { at:q.bench.localToWorld(p.position.clone()).toArray(), scale:p.scale.x }; });
+  const b0 = await block(), [hx,hy,hz] = b0.at;
+  await tick({point:{x:hx,y:hy,z:hz},aim:{x:1.5,y:1.5,z:0}}); await tick({down:true});
+  assert(await page.evaluate(()=>window.__quest.hands.busy));
+  const both = async (from, to, aim) => { for (const [at,down] of [[from,false],[from,true],[to,true]]) await tick({other:{...at,down,aim}}); };
+  await both({x:hx-.3,y:hy-.2,z:hz+.1},{x:hx-.6,y:hy-.2,z:hz+.1},{x:hx,y:hy,z:0});
+  assert.deepEqual(await page.evaluate(()=>[__quest.hands.tracked, __quest.hands.pair.left.down]), [2, true]);
+  assert.equal((await block()).scale, b0.scale, 'A hand away from the part must not resize it');
+  await tick({other:null});
+  await both({x:hx-.028,y:hy,z:hz},{x:hx-.12,y:hy,z:hz},{x:1.5,y:1.5,z:0});
+  assert((await block()).scale > b0.scale * 1.5, 'Both hands on the part resize it');
+  await tick({other:null}); await tick({down:false}); await tick({point:{x:.4,y:-.2,z:-.3}});
+  assert((await cmd('undo')).parts.length); await calm();
+  assert(Math.abs((await block()).scale - b0.scale) < 1e-6);
   // Save writes design millimetres. Throwing a model away removes it from Forge, and Undo restores it.
   const before = await scene();
   await press('Save');
@@ -173,7 +245,36 @@ try {
   for (let i=0; i<30 && !(await scene()).refs.some(r=>r.id==='block'); i++) await page.waitForTimeout(100);
   assert.deepEqual((await scene()).refs.find(r=>r.id==='block').position, saved.position);
   await calm();
-  // Library: open the tray, tap a miniature (nothing happens), then pull it onto the bench.
+  // Library: open the gallery, tap a model (nothing happens), then pull it onto the bench.
+  const opened = await ask('gallery_open');
+  assert(opened.ok && /showing: /.test(opened.message), opened.message);
+  assert.match((await ask('gallery_find',{model:'no such thing'})).message, /There are: /);
+  assert((await ask('gallery_find',{model:'m_knob0003'})).ok);
+  // Waving: a sweep to the left brings what is on the right, the hand coming back changes nothing.
+  await page.evaluate(()=>{ const q=window.__quest, one=window.__forge.store.models.value; q.many = one;
+    window.__forge.store.models.set(Array.from({length:30},(_,i)=>({...one[i%one.length], id:'x'+i, title:'Model '+i, glb_url:one[i%one.length].glb_url||'/api/models/'+one[i%one.length].id+'/glb'})));
+    q.tray.root.position.set(0,.1,-.3); });
+  await page.waitForTimeout(500);
+  await page.evaluate(()=>{ window.__quest.tray.scrollBy(-99); }); await page.waitForTimeout(500);
+  const sweep = (from, to) => page.evaluate(([a,b])=>new Promise(done=>{ const t0=performance.now();
+    const go = t => { const k=Math.min(1,(t-t0)/230); point.x=a+(b-a)*k; if (k<1) requestAnimationFrame(go); else done(); }; requestAnimationFrame(go); }), [from,to]);
+  const place = () => page.evaluate(()=>window.__quest.tray.goal);
+  await tick({point:{x:.25,y:-.35,z:-.3},aim:{x:1.5,y:1.5,z:0}}); await page.waitForTimeout(400);
+  const first = await place();
+  assert(await page.evaluate(()=>!!window.__quest.browsing), 'The user faces the gallery');
+  // There and back in one go, as a hand does it.
+  await page.evaluate(()=>new Promise(done=>{ const t0=performance.now(); let mid;
+    const go = t => { const k=(t-t0)/230; if (k>=1 && mid===undefined) mid = 1;
+      point.x = k<1 ? .25-.4*k : Math.min(.25,-.15+.4*(k-1)); if (k<2.2) requestAnimationFrame(go); else done(); }; requestAnimationFrame(go); }));
+  const second = await place();
+  assert(second > first + 1, `A wave to the left must scroll on, and the hand coming back must not undo it: ${first} > ${second}`);
+  await page.waitForTimeout(1100);
+  await sweep(.25,.6); const third = await place();
+  assert(third < second - 1, `A wave to the right must scroll back: ${second} > ${third}`);
+  await ask('gallery_close'); await page.waitForTimeout(900);
+  await sweep(.6,.1); assert.equal(await place(), third, 'Nothing scrolls while the gallery is closed');
+  await tick({point:{x:.4,y:-.2,z:-.3}});
+  await page.evaluate(()=>{ const q=window.__quest; window.__forge.store.models.set(q.many); q.tray.home(); });
   await press('Library');
   await page.waitForFunction(()=>[...window.__quest.tray.minis.values()].some(m=>m.model.id==='m_knob0003' && m.state==='ready'));
   await page.waitForTimeout(600);
@@ -183,13 +284,13 @@ try {
   await tick({point:{x:mx,y:my,z:mz},aim:{x:1.5,y:1.5,z:0}});
   await tick({down:true}); await tick({down:false});
   assert.equal((await cmd('status')).count, count, 'A tap must not add');
-  const [bx,by,bz] = await world([.1,.12,0]);
+  const [bx,by,bz] = await world([.1,.06,.02]);
   await tick({down:true}); await tick({point:{x:(mx+bx)/2,y:by,z:mz}}); await tick({point:{x:bx,y:by,z:bz}});
   if (process.env.SHOT) { await page.waitForTimeout(500); await page.screenshot({path:process.env.SHOT}); }
   await page.waitForTimeout(150); await tick({down:false});
   await page.waitForFunction(n=>window.__quest.content.parts.length > n, count);
   const landed = await page.evaluate(()=>{ const c=window.__quest.content, b=c.family(c.parts.at(-1)).map(p=>p.box()).reduce((a,x)=>a.union(x)); return b.min.clone().add(b.max).multiplyScalar(.5).toArray(); });
-  assert(Math.hypot(landed[0]-.1, landed[1]-.12, landed[2]) < .002, 'Landed at ' + landed);
+  assert(Math.hypot(landed[0]-.1, landed[1]-.06, landed[2]-.02) < .002, 'Landed at ' + landed);
   await tick({point:{x:.4,y:-.2,z:-.3}});
   await press('Undo'); await press('Library'); await calm();
   assert.equal((await cmd('status')).count, count);
@@ -246,6 +347,67 @@ try {
   const shot = await cmd('inspect');
   assert(shot.jpeg.length > 9000);
   fs.writeFileSync('/tmp/forge-quest-vision.jpg',Buffer.from(shot.jpeg,'base64'));
+  // By voice: measured facts, names instead of ids, "this", and the whole menu.
+  const scene2 = await ask('status');
+  assert(scene2.ok && /Measured between them:/.test(scene2.message) && /block/.test(scene2.message), scene2.message);
+  console.log(scene2.message.slice(0,1600));
+  assert((await ask('put',{part:'block',to:'p0',side:'right'})).ok);
+  await calm();
+  const flush = await ask('gap',{part:'block',to:'p0'}); console.log(flush.message);
+  assert((await ask('move',{part:'block',delta_mm:[25,0,0]})).ok); await calm();
+  const wide = await ask('gap',{part:'block',to:'p0'}); console.log(wide.message);
+  const mmOf = t => /touching|overlapping/.test(t) ? 0 : +t.match(/([\d.]+) mm apart/)[1];
+  assert(Math.abs(mmOf(wide.message) - mmOf(flush.message) - 25) < 3, 'A 25 mm move must widen the gap by about 25 mm');
+  assert.match(wide.message, /to the left of|to the right of/);
+  assert((await ask('style',{value:'hologram'})).ok);
+  assert.equal(await page.evaluate(()=>window.__quest.content.style),'Blueprint');
+  await ask('style',{value:'solid'});
+  const many = (await cmd('status')).count;
+  assert((await ask('select',{part:'block'})).ok);
+  assert((await ask('discard')).ok);        // "throw this away"
+  assert.equal((await cmd('status')).count, many - 1);
+  assert((await ask('undo')).ok);
+  assert.equal((await cmd('status')).count, many);
+  const sight = await ask('look',{question:'What is it?'});
+  assert(/A gearbox\./.test(sight.message) && looked.jpeg.length > 9000 && /What is it/.test(looked.question) && /mm/.test(looked.scene));
+  assert.equal((await ask('nonsense')).ok, false);
+  // "True size" is life-size with nothing resized, also when she picks the narrower action. One named part leaves the zoom alone.
+  const sizes = () => page.evaluate(()=>{ const c=__quest.content; return { view:c.view.scale.x, off:c.parts.filter(p=>Math.abs(p.scale.x-c.view.scale.x)>1e-6).length }; });
+  const stretch = async () => { assert((await ask('zoom',{factor:1.6})).ok); assert((await ask('scale',{part:'block',factor:2})).ok); await calm(); const s = await sizes(); assert(Math.abs(s.view-1)>.05 && s.off===1, JSON.stringify(s)); return s.view; };
+  const zoomed = await stretch(), one = await ask('its_size',{part:'block'}); await calm();
+  assert(/times life-size/.test(one.message), one.message);
+  assert.deepEqual(await sizes(), { view:zoomed, off:0 });
+  for (const action of ['actual','its_size']) {
+    if (action === 'its_size') await stretch(); else assert((await ask('scale',{part:'block',factor:2})).ok);
+    const real = await ask(action); await calm();
+    assert(real.ok && /Shown life-size\./.test(real.message) && !/Resized:/.test(real.message), real.message);
+    const s = await sizes(); assert(Math.abs(s.view-1)<1e-6 && s.off===0, action + JSON.stringify(s));
+  }
+  assert((await ask('gallery_find',{query:'knob'})).ok, 'A library name in the wrong field still counts');
+  // New models: a search hangs numbered pictures in the gallery. The user pulls one out, or names a number.
+  const had = (await cmd('status')).count;
+  const search = await ask('search',{query:'charging handle'}); console.log(search.message.slice(0,400));
+  assert(search.ok && /12 models/.test(search.message) && /1\. Charging handle 1 \(Thingiverse\)/.test(search.message) && /look only/.test(search.message));
+  await page.waitForFunction(()=>window.__quest.tray.open && [...window.__quest.tray.minis.values()].some(m=>m.model.found && m.picture)); await page.waitForTimeout(1500);
+  if (process.env.SHOT) await page.screenshot({path:process.env.SHOT.replace('.png','-found.png')});
+  const refused = await ask('pick',{index:12});
+  assert(!refused.ok && /signed in/.test(refused.message), refused.message);
+  assert((await ask('pick',{index:2})).ok); await calm();
+  assert(Math.abs((await sizes()).view - 1) < 1e-6, 'Bringing something in keeps the life-size view');
+  assert(/Already in the user's own library.*[Kk]nob/.test((await ask('search',{query:'knob'})).message)); await ask('search',{query:'charging handle'});
+  assert((await cmd('status')).count > had, 'The picked model must be on the bench');
+  await calm();
+  const more = (await cmd('status')).count, spot = await world(await page.evaluate(()=>{ const t=window.__quest.tray; return t.spot(t.view[0].id).toArray(); }));
+  await tick({point:{x:spot[0],y:spot[1],z:spot[2]},aim:{x:1.5,y:1.5,z:0}}); await tick({down:true});
+  const [tx,ty,tz] = await world([.12,.05,.05]);
+  await tick({point:{x:(spot[0]+tx)/2,y:ty,z:tz}}); await tick({point:{x:tx,y:ty,z:tz}}); await page.waitForTimeout(150); await tick({down:false});
+  await page.waitForFunction(n=>window.__quest.content.parts.length > n, more);
+  await tick({point:{x:.4,y:-.2,z:-.3}});
+  assert((await ask('gallery_open')).ok);
+  assert.equal(await page.evaluate(()=>!!window.__quest.tray.view[0].found), false, 'The gallery is the library again');
+  await ask('gallery_close');
+  await page.waitForFunction(()=>window.contexts?.scene && window.contexts?.focus);
+  console.log(await page.evaluate(()=>contexts.focus));
   // Selection survives a visit to the other stages.
   await page.evaluate(()=>{ const c=window.__quest.content; c.focus(c.parts.find(p=>p.key==='block')); });
   assert.equal((await cmd('plate')).stage,'Plate');
