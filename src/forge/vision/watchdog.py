@@ -3,15 +3,18 @@
 While a job prints (from layer `first_check_after_layers` on), it looks through the active camera
 every `interval_s` (and on demand) and lets the judge compare the frame with the EXPECTED shape.
 Policy for a "failure" verdict (the camera judge misreads often enough that it never stops a print itself):
-- confidence >= pause_threshold (the alert threshold, 95% by default): open a print_failure attention
-  request with the photo and the reason, and let the user decide: stop (pause), cancel, or false alarm.
-  The print keeps going meanwhile;
-- a problem the camera can see on the plate (spaghetti, pieces broken off, a blob, a layer shift; not an
-  absence such as an "empty" plate, which dark night frames fake) is asked about below that threshold too:
-  at once from SEEN_ASK_CONFIDENCE, else once two checks in a row report it (from SEEN_SUSPECT_CONFIDENCE).
-  The first such sighting brings the next look forward to RECHECK_S;
-- lower confidence: only a `notice` event;
-- an issue kind the user called a false alarm (or ignored) is not raised again for 10 minutes.
+- one picture never raises an alert: the model is as confident when it is wrong as when it is right, and
+  the toolhead hides the part in most frames. A suspicion brings the next look forward to RECHECK_S;
+- a problem the camera can see on the plate (spaghetti, pieces broken off, a blob, a layer shift) needs
+  SEEN_LOOKS checks in a row (from SEEN_SUSPECT_CONFIDENCE, warnings included);
+- anything else, above all a part that seems to be missing, needs ABSENT_LOOKS failures in a row, each with
+  confidence >= pause_threshold (or the judge's cap for such claims). The bed and the toolhead have moved by then;
+- a look that cannot tell ("unknown": the part is hidden) ends a streak of "missing", which needs plain views,
+  but only skips a turn for a problem that was seen; any other look ends both;
+- then it opens a print_failure attention request with the photo and the reason and lets the user decide:
+  stop (pause), cancel, or false alarm. The print keeps going meanwhile;
+- an issue kind the user called a false alarm (or ignored) is not raised again for 10 minutes; the kinds
+  that mean "the part is missing" count as one.
 "warning" verdicts become `notice` events. The watchdog never pauses or cancels a job by itself.
 Each alert, with its pictures, and the user's decision go into the dataset (vision/dataset.py).
 
@@ -39,7 +42,7 @@ from ..store import new_id, read_json, write_json
 from .cameras import Camera, CameraRegistry, SnapshotStore
 from .context import current_job, gcode_layers, gcode_meta, toolpath_path
 from .dataset import Dataset
-from .judge import ISSUE_KINDS, KIND_LABELS, FrameStats, FrameTracker, Judge, frame_stats, result
+from .judge import ABSENCE, ABSENCE_CAP, ISSUE_KINDS, KIND_LABELS, FrameStats, FrameTracker, Judge, frame_stats, result
 from .render import ExpectedRenderer
 from .timelapse import Timelapse
 
@@ -52,7 +55,8 @@ HISTORY_KEEP = 300
 HISTORY_MAX_BYTES = 5 * 1024 * 1024
 SEEN_KINDS = frozenset({"spaghetti", "broken_off", "blob", "layer_shift"})
 SEEN_SUSPECT_CONFIDENCE = 0.4
-SEEN_ASK_CONFIDENCE = 0.75
+SEEN_LOOKS = 2
+ABSENT_LOOKS = 3
 RECHECK_S = 20.0
 
 
@@ -182,6 +186,9 @@ class Watchdog:
     def suppress(self, kinds: Any, seconds: float = 600.0) -> None:
         """Do not act on these issue kinds for a while (the user answered "ignore")."""
         until = time.time() + seconds
+        kinds = set(kinds)
+        if kinds & ABSENCE:
+            kinds |= ABSENCE
         for kind in kinds:
             if kind in ISSUE_KINDS:
                 self._suppressed[kind] = max(self._suppressed.get(kind, 0.0), until)
@@ -273,7 +280,7 @@ class Watchdog:
         context, expected = await self._context(job, cam)
         verdict = await self.judge.assess(frame, context=context, previous=self._prev_frame, expected=expected,
                                           stats=stats, track=track)
-        check.update({k: verdict[k] for k in ("verdict", "confidence", "issues", "summary", "source", "observations")})
+        check.update({k: verdict[k] for k in ("verdict", "confidence", "issues", "summary", "source", "observations", "part_area")})
         if track.get("frozen"):
             self._notice_once(f"frozen:{cam.id}", "warn", "Vision: the camera picture stopped changing; the feed may be frozen.")
         printing = job is not None and job.get("state") == "printing"
@@ -291,7 +298,8 @@ class Watchdog:
                                "bed_mm": [bed.x, bed.y, bed.z], "plate_crop": getattr(cam.cfg, "plate_crop", None)}
         prev = self._prev_check
         if prev is not None:
-            ctx.update(prev_age_s=time.time() - prev["at"], prev_verdict=prev["verdict"], prev_summary=prev["summary"])
+            # not what that check concluded: a wrong verdict would talk the judge into repeating it
+            ctx.update(prev_age_s=time.time() - prev["at"])
         if job is None:
             return ctx, None
         ctx.update(printing=job.get("state") == "printing", state=job.get("state"), name=job.get("name"),
@@ -318,10 +326,11 @@ class Watchdog:
         verdict, conf = check["verdict"], check["confidence"]
         kinds = {i["kind"] for i in check["issues"]} or {"other"}
         seen = kinds & SEEN_KINDS if verdict in ("warning", "failure") and conf >= SEEN_SUSPECT_CONFIDENCE else set()
-        self._strikes = self._strikes + 1 if seen else 0
-        ask = (verdict == "failure" and conf >= s.pause_threshold) or bool(
-            seen and ((verdict == "failure" and conf >= SEEN_ASK_CONFIDENCE) or self._strikes >= 2))
-        if ask:
+        absent = not seen and verdict == "failure" and conf >= min(s.pause_threshold, ABSENCE_CAP)
+        self._absent_strikes = self._absent_strikes + 1 if absent else 0
+        if verdict != "unknown":
+            self._strikes = self._strikes + 1 if seen else 0
+        if (seen and self._strikes >= SEEN_LOOKS) or (absent and self._absent_strikes >= ABSENT_LOOKS):
             active = {k for k in kinds if self._suppressed.get(k, 0.0) <= time.time()}
             if not active:
                 check["summary"] = (check["summary"] + " (not acted on: called a false alarm recently)").strip()
@@ -330,8 +339,8 @@ class Watchdog:
             return await self._ask(check, frame, job, active, expected, context)
         if verdict in ("warning", "failure"):
             self._notice_once("warn:" + ",".join(sorted(kinds)), "warn",
-                              f"Vision: {check['summary']} ({conf:.0%}; not asked below {s.pause_threshold:.0%})")
-        self._schedule(min(RECHECK_S, s.interval_s) if seen else s.interval_s)
+                              f"Vision: {check['summary']} ({conf:.0%}; not confirmed by another look yet)")
+        self._schedule(min(RECHECK_S, s.interval_s) if seen or absent else s.interval_s)
         return "none"
 
     async def _ask(self, check: dict, frame: bytes, job: dict, kinds: set[str], expected: bytes | None,
@@ -387,7 +396,7 @@ class Watchdog:
         self._tracker = FrameTracker()
         self._prev_frame: bytes | None = None
         self._prev_check: dict | None = None
-        self._strikes = 0
+        self._strikes = self._absent_strikes = 0
         self._next_due: float | None = None
         self._tl_layer: Any = None
         self._tl_busy = False
@@ -401,7 +410,7 @@ class Watchdog:
             self._job_state = state
             if state == "printing" and prev in ("paused", "pausing", "resuming"):
                 # resumed: start the strike count over and give it a full interval
-                self._strikes = 0
+                self._strikes = self._absent_strikes = 0
                 self._next_due = time.monotonic() + self.settings.interval_s
 
     def _schedule(self, seconds: float) -> None:

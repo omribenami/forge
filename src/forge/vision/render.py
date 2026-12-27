@@ -419,7 +419,7 @@ class ExpectedRenderer:
                 band = valid & (zmm >= cur_z - 1.5 * max(lh, 0.05))
                 col[band] = np.array([240, 118, 34.0]) * shade[band]
             sup = valid & (typ == TYPE_SUPPORT)
-            col[sup] = np.array([150, 150, 156.0]) * shade[sup]
+            col[sup] = np.array([40, 150, 120.0]) * shade[sup]   # green: grey would read as "not printed yet"
             rgba[valid, :3] = np.clip(col[valid], 0, 255).astype(np.uint8)
             rgba[valid, 3] = 255
         _paste_canvas(img, rgba)
@@ -427,7 +427,7 @@ class ExpectedRenderer:
         head = f"EXPECTED NOW  layer {info['layer']}/{info['layer_count'] or '?'}  z {info['z']:.1f} of {info['max_z']:.1f} mm"
         draw.text((8, 6), head, fill=(30, 30, 36), font=f)
         x, y = 8, raster.size[1] - 20
-        for color, text in (((34, 70, 140), "printed"), ((240, 118, 34), "current layer"),
+        for color, text in (((34, 70, 140), "printed"), ((240, 118, 34), "current layer"), ((36, 136, 108), "supports"),
                             ((196, 200, 210), "not printed yet")):
             draw.rectangle([x, y + 3, x + 10, y + 13], fill=color)
             draw.text((x + 14, y), text, fill=(40, 40, 48), font=f)

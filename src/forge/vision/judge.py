@@ -24,6 +24,7 @@ VERDICTS = ("ok", "warning", "failure", "unknown")
 ISSUE_KINDS = ("spaghetti", "detached", "broken_off", "layer_shift", "blob", "warping", "stringing", "under_extrusion",
                "no_extrusion", "bed_empty", "obstruction", "other")
 SEVERE = frozenset({"spaghetti", "detached", "broken_off", "layer_shift", "blob", "no_extrusion", "bed_empty"})
+ABSENCE = frozenset({"detached", "no_extrusion", "bed_empty"})   # claims that rest on not seeing the part
 MILD = frozenset({"stringing", "warping", "under_extrusion"})
 KIND_LABELS = {
     "spaghetti": "spaghetti", "detached": "part came loose", "broken_off": "pieces broke off the part",
@@ -33,6 +34,7 @@ KIND_LABELS = {
     "obstruction": "view blocked", "other": "problem",
 }
 
+ABSENCE_CAP = 0.9           # "the part is gone" is never certain from one picture
 POOR_IMAGE_CAP = 0.7        # a failure seen in a poor image needs a second look before a pause
 EARLY_BED_EMPTY_CAP = 0.6   # the first millimetre is often invisible from a distance
 CURRENT_MAX_SIDE = 1280
@@ -55,23 +57,30 @@ SYSTEM_PROMPT = """You are the failure watchdog of an FDM 3D printer. A camera w
 What you get:
 - CURRENT: the camera frame taken just now. Only this image (and its CLOSE-UP) shows the real state.
 - CLOSE-UP (when available): the plate area of CURRENT at full resolution, to see small details such as loose pieces or thin strands.
-- EXPECTED (when available): a computer rendering of what should be on the plate at this moment, made from the G-code. Blue = printed so far (lighter is higher), orange = the layer being printed now, light grey = not printed yet, thin grid lines = the plate around the part. It is drawn from a similar but not identical angle, without lens distortion, and its colours are not the filament's. Compare footprint shape, size and position on the plate and rough height, never pixel detail or colour.
+- EXPECTED (when available): a computer rendering of what should be on the plate at this moment, made from the G-code. Blue = printed so far (lighter is higher), orange = the layer being printed now, green = supports printed so far, light grey = not printed yet, thin grid lines = the plate around the part. It may be drawn from another side of the plate than the camera's (turned by up to half a turn), without lens distortion, zoomed in on the part, and its colours are not the filament's. Use it to know what shapes to look for (how many bodies, supports, skirt), never to conclude that something is missing because it is not where the drawing has it.
 - PREVIOUS (when available): the frame of the previous check, to see change over time.
 
 How to look:
 - Only the build plate and what is on it matter. Ignore everything off the plate: the desk, tools, cables, spools, toys, loose filament scraps lying next to the printer, the printer frame, and their shadows. Anything lying ON the plate does matter.
-- The toolhead (nozzle, heater block, fan duct) moves around and can hide part of the print. On bed-slinger printers the whole plate moves front/back between frames. Moving parts, motion blur, glare, reflections and the plate's textured or speckled surface are normal.
+- First find the toolhead (nozzle, heater block, big round fan duct, cables) and what it covers. While printing the nozzle is ON the part, so the toolhead usually hides the newest and tallest section, often the whole part, and its shadow darkens the plate around it. What you cannot see behind the toolhead is hidden, not missing.
+- On bed-slinger printers the whole plate slides between frames and carries the part under the toolhead, behind the gantry or out of the picture. An empty stretch of plate next to the toolhead says nothing about the part.
+- Moving parts, motion blur, glare, reflections and the plate's textured or speckled surface are normal.
 - Wide-angle and fisheye lenses bend straight edges and stretch things near the frame border.
 - From a camera high above the plate heights are hard to see: there, judge by the outline and footprint from above. Spaghetti then shows as tangled strands spreading over the plate or around the part; a detached part as one shifted, rotated or tipped over compared with EXPECTED, or stuck to the nozzle.
 
 Report "failure" only when you clearly see one of these:
-- spaghetti: loose, tangled strands or a nest of filament on the plate or around/above the part
-- detached: the part has come off the plate: shifted, rotated, tipped over or knocked away compared with EXPECTED, or carried along on the nozzle
-- broken_off: solid printed pieces lying loose on the plate apart from the part (chunks, angled bits, fragments of walls, pegs or supports, usually the filament's colour), or a feature of EXPECTED snapped off the part. Pieces that were not there in PREVIOUS are a strong sign: the nozzle is knocking parts of the print over. Do not explain such pieces away as scraps, purge or debris. Solid chunks next to the part are a failure, not a warning; new ones since PREVIOUS that you can see clearly are unmistakable (confidence above 0.9). A tiny fleck that looks the same in every frame is not
+- spaghetti: loose, tangled strands or a nest of filament on the plate or around/above the part. You must make out separate thin loops or strands
+- detached: you SEE the part itself lying tipped over, knocked away from its skirt or brim, or carried along on the nozzle
+- broken_off: solid printed pieces lying loose on the plate apart from the part (chunks, angled bits, fragments of walls, pegs or supports, usually the filament's colour). Supports or features you cannot find are not "broken off": you must see the pieces. Pieces that were not there in PREVIOUS are a strong sign: the nozzle is knocking parts of the print over. Do not explain such pieces away as scraps, purge or debris. Solid chunks next to the part are a failure, not a warning; new ones since PREVIOUS that you can see clearly are unmistakable (confidence above 0.9). A tiny fleck that looks the same in every frame is not
 - layer_shift: the upper part is offset sideways from the lower part (a clear step in the walls)
 - blob: a large lump of plastic engulfing the nozzle or heater block
-- no_extrusion: the job advanced several layers but the part has not grown (compare PREVIOUS and EXPECTED)
-- bed_empty: nothing on the plate although EXPECTED shows several millimetres already printed
+- no_extrusion: the spot where the part belongs is in plain view, uncovered, and the part there has clearly not grown for many layers
+- bed_empty: the whole plate is in plain view, the toolhead covers none of the spot where the part belongs, and nothing is there although EXPECTED shows several millimetres printed
+
+Early signs count: a curl or loop of thin filament lying on the plate away from the skirt, loops hanging off the print, or supports knocked over or leaning at random are at least a "warning" with kind "spaghetti" or "broken_off", also when PREVIOUS already showed them.
+In black-and-white night pictures white plastic glows and loses its detail: a bright, lumpy or crumpled-looking mass standing inside its skirt is the part with its supports, not spaghetti, a blob or a wreck.
+
+A part you do not see is not a failure by itself. "detached", "no_extrusion" and "bed_empty" must never rest on something being absent, smaller or incomplete while the toolhead, its shadow, glare or the picture's edge covers that spot: then answer "ok" when what you do see looks normal (a skirt line, a corner of the part or supports peeking out from behind the toolhead is normal), or "unknown" when you see nothing of the print. Seeing only some of the expected bodies is normal too.
 
 These are normal and never failures: thin strings or wisps between features (stringing), a skirt, brim, purge or prime line near the plate edge (thin lines, there since the start), a raft, supports (thin walls, zig-zags, tree-like branches), infill visible through the open top of the part, first layers that are barely visible, small zits or blobs on the surface, a part that still looks small early in the print.
 
@@ -81,11 +90,15 @@ Answer "ok" when the picture is usable and nothing is wrong.
 When no job is running there is nothing to pause: an empty plate or a finished part is "ok"; leftovers or debris on the plate are a "warning".
 
 Pausing a good print ruins its surface and costs the user time, so be conservative. Confidence is how sure you are of your verdict: for "failure" go above 0.8 only when it is unmistakable, and use 0.5-0.8 when it is likely but could be a normal feature, a shadow or a camera artefact.
-Fill "observations" first: what you see on the plate and how it compares with EXPECTED and PREVIOUS. Keep "summary" to one short sentence a user can act on, and each issue's text short."""
+Fill "toolhead" first: where it is and what it covers. Then "part_area", the spot on the plate where the part belongs: "clear" only when nothing covers any of it, "partly_hidden", "hidden", or "out_of_view". Then "observations": what you see on the plate and how it compares with EXPECTED and PREVIOUS. Keep "summary" to one short sentence a user can act on, and each issue's text short."""
+
+PART_AREAS = ("clear", "partly_hidden", "hidden", "out_of_view")
 
 RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "toolhead": {"type": "string", "description": "Where the toolhead is and what it covers."},
+        "part_area": {"type": "string", "enum": list(PART_AREAS)},
         "observations": {"type": "string", "description": "What is on the plate; comparison with EXPECTED and PREVIOUS."},
         "image_quality": {"type": "string", "enum": ["good", "poor", "unusable"]},
         "plate_visible": {"type": "boolean"},
@@ -97,7 +110,7 @@ RESPONSE_SCHEMA: dict[str, Any] = {
             "required": ["kind", "text"]}},
         "summary": {"type": "string"},
     },
-    "required": ["observations", "image_quality", "verdict", "confidence", "issues", "summary"],
+    "required": ["toolhead", "part_area", "observations", "image_quality", "verdict", "confidence", "issues", "summary"],
 }
 
 
@@ -162,9 +175,9 @@ class FrameTracker:
 
 
 def result(verdict: str, confidence: float = 0.0, issues: list[dict] | None = None, summary: str = "",
-           source: str = "local", observations: str = "") -> dict:
+           source: str = "local", observations: str = "", part_area: str | None = None) -> dict:
     return {"verdict": verdict, "confidence": round(float(confidence), 3), "issues": issues or [],
-            "summary": summary, "source": source, "observations": observations}
+            "summary": summary, "source": source, "observations": observations, "part_area": part_area}
 
 
 def local_assessment(stats: FrameStats, track: dict | None = None) -> dict | None:
@@ -209,6 +222,7 @@ def normalize(raw: Any, context: dict | None = None) -> dict:
     issues = issues[:6]
     summary = str(raw.get("summary") or "").strip()[:400]
     quality = raw.get("image_quality")
+    part_area = raw.get("part_area") if raw.get("part_area") in PART_AREAS else None
     if quality == "unusable" or raw.get("plate_visible") is False:
         verdict = "unknown"
     if verdict == "failure":
@@ -219,14 +233,21 @@ def normalize(raw: Any, context: dict | None = None) -> dict:
         if not kinds & SEVERE and kinds <= MILD | {"obstruction"}:
             # stringing, warping, under-extrusion or a blocked view alone never pause a print
             verdict = "unknown" if kinds == {"obstruction"} else "warning"
+        elif kinds & SEVERE and kinds & SEVERE <= ABSENCE and part_area != "clear":
+            # the toolhead stands on the part while it prints: "not seen" is no evidence of "gone"
+            verdict, conf = "unknown", 0.0
+            summary = "The toolhead hides the part, so this picture cannot tell whether it is all right."
+            issues = [{"kind": "obstruction", "text": "The part is hidden from the camera."}]
         else:
+            if kinds & SEVERE and kinds & SEVERE <= ABSENCE:
+                conf = min(conf, ABSENCE_CAP)
             if quality == "poor":
                 conf = min(conf, POOR_IMAGE_CAP)
             z = ctx.get("z")
             if kinds & SEVERE == {"bed_empty"} and isinstance(z, (int, float)) and z < 1.0:
                 conf = min(conf, EARLY_BED_EMPTY_CAP)
     return result(verdict, conf, issues, summary or _default_summary(verdict), "ai",
-                  str(raw.get("observations") or "").strip()[:800])
+                  str(raw.get("observations") or "").strip()[:800], part_area)
 
 
 def _default_summary(verdict: str) -> str:
@@ -365,6 +386,5 @@ class Judge:
         if previous:
             images.append(_fit_jpeg(previous, PREVIOUS_MAX_SIDE, 80))
             age = _duration(ctx.get("prev_age_s"))
-            said = f'; that check said {ctx["prev_verdict"]}: "{ctx.get("prev_summary", "")}"' if ctx.get("prev_verdict") else ""
-            labels.append(f"PREVIOUS ({age + ' ago' if age else 'earlier'}{said})")
+            labels.append(f"PREVIOUS ({age + ' ago' if age else 'earlier'})")
         return images, labels
