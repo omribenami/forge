@@ -1,5 +1,5 @@
-"""Model sources: search Printables / Thingiverse / MyMiniFactory and download from them or from
-any URL (direct STL/3MF/OBJ, or a zip of them).
+"""Model sources: search Printables / Thingiverse / MyMiniFactory / MakerWorld / NASA /
+Smithsonian and download from them (MakerWorld: search only) or from any URL (direct STL/3MF/OBJ, or a zip of them).
 
 `search()` queries the configured sources concurrently with a per-source timeout and never fails
 as a whole because one source failed; sources without credentials are skipped.
@@ -17,18 +17,24 @@ import httpx
 from ..errors import InvalidRequest, Unavailable
 from .base import (MAX_DOWNLOAD, USER_AGENT, Fetched, SourceError, download, extract_models, is_model_name,
                    pick)
+from .makerworld import MakerWorld
 from .myminifactory import MyMiniFactory
+from .nasa import Nasa
 from .printables import Printables
+from .smithsonian import Smithsonian
 from .thingiverse import Thingiverse
 
 log = logging.getLogger(__name__)
 
-NAMES = ("printables", "thingiverse", "myminifactory")
+NAMES = ("printables", "thingiverse", "myminifactory", "makerworld", "nasa", "smithsonian")
 _PAGE_URLS = (
     ("printables", re.compile(r"^https?://(?:www\.)?printables\.com/(?:[a-z]{2}/)?model/(\d+)", re.I)),
     ("thingiverse", re.compile(r"^https?://(?:www\.)?thingiverse\.com/thing:(\d+)", re.I)),
     ("myminifactory", re.compile(r"^https?://(?:www\.)?myminifactory\.com/object/(?:[\w-]*-)?(\d+)", re.I)),
+    ("makerworld", re.compile(r"^https?://(?:www\.)?makerworld\.com/(?:[a-z]{2}(?:-[a-z]{2})?/)?models/(\d+)", re.I)),
 )
+# "nasa:1a2b3c4d5e6f": a search result where only a URL is taken.
+_REFERENCE = re.compile(rf"^({'|'.join(NAMES)}):([\w-]{{1,64}})$")
 
 __all__ = ["Sources", "Fetched", "SourceError", "NAMES", "extract_models", "unpack"]
 
@@ -55,7 +61,8 @@ class Sources:
         client = self.client
         if self._sources is None:
             self._sources = {s.name: s for s in (Printables(self.config, client), Thingiverse(self.config, client),
-                                                 MyMiniFactory(self.config, client))}
+                                                 MyMiniFactory(self.config, client), MakerWorld(self.config, client),
+                                                 Nasa(self.config, client), Smithsonian(self.config, client))}
         return self._sources
 
     def get(self, name: str):
@@ -89,7 +96,8 @@ class Sources:
 
         async def one(s):
             try:
-                return await asyncio.wait_for(s.search(q, limit), self.timeout_s)
+                # A slow site named by itself gets the full time; here it must not hold up the others.
+                return await asyncio.wait_for(s.search(q, limit), min(self.timeout_s, getattr(s, "patience_s", 60)))
             except Exception as exc:  # noqa: BLE001 - one source failing never fails the search
                 log.warning("search on %s failed: %s", s.name, exc)
                 return []
@@ -120,6 +128,8 @@ class Sources:
                        others=inner + [n for n in names if n != name])
 
     def page_source(self, url: str) -> tuple[str, str] | None:
+        if m := _REFERENCE.match(url.strip()):
+            return m.group(1), m.group(2)
         for name, rx in _PAGE_URLS:
             m = rx.match(url.strip())
             if m:

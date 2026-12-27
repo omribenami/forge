@@ -90,7 +90,7 @@ function buildController(mat: THREE.Material): THREE.Group {
 }
 
 /** Primitive geometry for one ref, centred on the ref's origin (content space, Z up). */
-function buildPrimitive(ref: PlaygroundRef, mat: THREE.Material): THREE.Object3D {
+export function buildPrimitive(ref: PlaygroundRef, mat: THREE.Material): THREE.Object3D {
   const shape = ref.shape;
   if (shape === 'controller') return buildController(mat);
   if (shape === 'cylinder') {
@@ -137,10 +137,9 @@ export class RefsView {
   readonly root = new THREE.Group();
   private mountedOn: ModelView | null = null;
   private lastJson = '';
-  /** Bumped on every rebuild so stale async model loads are dropped. */
-  private token = 0;
-  private geometryKey = '';
   onLoaded: (() => void) | null = null;
+  onError: ((label: string) => void) | null = null;
+  onProgress: (() => void) | null = null;
 
   constructor() {
     this.root.name = 'playground-refs';
@@ -148,84 +147,97 @@ export class RefsView {
 
   get count(): number { return this.root.children.length; }
 
-  /** Apply a scene to the viewer. `mv` is the loaded model (null clears everything). */
   sync(scene: PlaygroundScene | null, mv: ModelView | null): void {
-    const usable = !!scene && !!mv && (!scene.model_id || scene.model_id === mv.info.id)
-      && Array.isArray(scene.refs) && scene.refs.length > 0;
-    const json = usable ? JSON.stringify(scene!.refs) : '';
-    if (!usable) {
+    if (!scene?.refs.length || !mv || (scene.model_id && scene.model_id !== mv.info.id)) {
       this.unmount();
       return;
     }
+    const json = JSON.stringify(scene.refs);
     if (this.mountedOn === mv && json === this.lastJson) return;
-    // Moving a part must not download and rebuild every mesh in the assembly.
-    const geometryKey = JSON.stringify(scene!.refs.map(({ position, rotation, scale, visible, ...geometry }) => geometry));
-    if (this.mountedOn === mv && geometryKey === this.geometryKey) {
-      scene!.refs.forEach((ref, i) => {
-        const group = this.root.children[i];
-        group.position.fromArray(ref.position);
-        group.rotation.set(...ref.rotation.map(THREE.MathUtils.degToRad) as [number, number, number]);
-        group.scale.setScalar(ref.scale);
-        group.visible = ref.visible !== false;
-      });
-    } else {
-      this.rebuild(mv!, scene!.refs);
-      this.geometryKey = geometryKey;
+    if (this.mountedOn !== mv) {
+      this.unmount();
+      this.mountedOn = mv;
+      mv.root.add(this.root);
     }
+    // Keep loaded and in-flight meshes alive when siblings change.
+    const old = new Map(this.root.children.map(g => [g.name, g]));
+    for (const [i, ref] of scene.refs.entries()) {
+      const name = 'ref-' + ref.id;
+      const tint = ref.color || REF_PALETTE[i % REF_PALETTE.length];
+      const key = JSON.stringify([ref.shape, ref.model_id, ref.size, ref.radius, ref.height]);
+      const prior = old.get(name);
+      const reuse = prior?.userData.key === key && !prior.userData.retry;
+      const group = reuse ? prior! : new THREE.Group();
+      group.name = name;
+      group.userData.key = key;
+      group.position.fromArray(ref.position);
+      group.rotation.set(...ref.rotation.map(THREE.MathUtils.degToRad) as [number, number, number]);
+      group.scale.setScalar(ref.scale);
+      group.visible = ref.visible !== false;
+      this.root.add(group);
+      const color = new THREE.Color(tint);
+      if (reuse) {
+        old.delete(name);
+        if (group.userData.tint !== tint) group.traverse(o => {
+          if (!(o instanceof THREE.Mesh || o instanceof THREE.LineSegments)) return;
+          const mat = o.material;
+          mat.uniforms?.uColor?.value.copy(color);
+          mat.color?.copy(color);
+          mat.emissive?.copy(color);
+        });
+        group.userData.tint = tint;
+        continue;
+      }
+      group.userData.tint = tint;
+      if (ref.shape === 'model') {
+        void this.loadContextModel(ref, group);
+      } else {
+        const prim = buildPrimitive(ref, refMaterial('#' + color.getHexString()));
+        if ((prim as THREE.Mesh).isMesh) addEdges(prim, color, ref);
+        noPick(prim);
+        group.add(prim);
+      }
+    }
+    for (const group of old.values()) this.dispose(group);
     this.lastJson = json;
   }
 
-  private rebuild(mv: ModelView, refs: PlaygroundRef[]): void {
-    this.unmount();
-    this.mountedOn = mv;
-    const token = ++this.token;
-    for (const [i, ref] of refs.entries()) {
-      if (this.mountedOn !== mv || token !== this.token) return;
-      const group = new THREE.Group();
-      group.name = `ref-${ref.id}`;
-      group.position.set(ref.position[0], ref.position[1], ref.position[2]);
-      group.rotation.set(
-        THREE.MathUtils.degToRad(ref.rotation[0]),
-        THREE.MathUtils.degToRad(ref.rotation[1]),
-        THREE.MathUtils.degToRad(ref.rotation[2]),
-      );
-      group.scale.setScalar(ref.scale > 0 ? ref.scale : 1);
-      group.visible = ref.visible !== false;
-      // every element gets its own colour (a `color` on the ref wins over the palette)
-      const color = new THREE.Color(ref.color && /^#[0-9a-f]{6}$/i.test(ref.color)
-        ? ref.color : REF_PALETTE[i % REF_PALETTE.length]);
-      if (ref.shape === 'model') {
-        this.root.add(group);
-        void this.loadContextModel(ref, group, color, token);
-        continue;
-      }
-      const mat = refMaterial(`#${color.getHexString()}`);
-      const prim = buildPrimitive(ref, mat);
-      if ((prim as THREE.Mesh).isMesh) addEdges(prim, color, ref);
-      noPick(prim);
-      group.add(prim);
-      this.root.add(group);
-    }
-    mv.root.add(this.root);
+  retry(id: string, scene: PlaygroundScene, mv: ModelView): void {
+    const group = this.root.getObjectByName('ref-' + id);
+    if (!group?.userData.failed) return;
+    group.userData.retry = true;
+    this.lastJson = '';
+    this.sync(scene, mv);
+    this.onProgress?.();
   }
 
   /** A library model as context: fetched, centred on its own bounds, ghosted in the ref tint. */
-  private async loadContextModel(ref: PlaygroundRef, group: THREE.Group, color: THREE.Color, token: number): Promise<void> {
+  private async loadContextModel(ref: PlaygroundRef, group: THREE.Object3D): Promise<void> {
     const id = ref.model_id;
     if (!id) return;
     try {
       const info = await api.get<Model>(`/api/models/${encodeURIComponent(id)}`);
       const buf = await api.binary(info.glb_url || `/api/models/${encodeURIComponent(id)}/glb`);
-      if (token !== this.token || this.mountedOn === null) return;
+      if (group.parent !== this.root) return;
       const gltf = await new GLTFLoader().parseAsync(buf, '');
-      if (token !== this.token) return;
+      if (group.parent !== this.root) { this.dispose(gltf.scene); return; }
       const scene = gltf.scene;
-      const box = new THREE.Box3().setFromObject(scene);
+      const box = new THREE.Box3().setFromObject(scene, true);
+      if (box.isEmpty() || !Number.isFinite(box.min.length() + box.max.length())) {
+        this.dispose(scene);
+        throw new Error('Invalid geometry');
+      }
       const center = box.getCenter(new THREE.Vector3());
-      const mat = refMaterial(`#${color.getHexString()}`);
+      const mat = refMaterial(group.userData.tint);
       scene.traverse((o) => {
         const m = o as THREE.Mesh;
-        if (m.isMesh) m.material = mat;
+        if (m.isMesh) {
+          if (!m.geometry.hasAttribute('normal')) {
+            if (m.geometry.index && m.geometry.index.count < 300000) m.geometry = m.geometry.toNonIndexed();
+            m.geometry.computeVertexNormals();
+          }
+          m.material = mat;
+        }
       });
       const inner = new THREE.Group();
       inner.position.copy(center).negate();
@@ -234,22 +246,51 @@ export class RefsView {
       group.add(inner);
       this.onLoaded?.();
     } catch {
-      // a context model that failed to load simply is not drawn
+      if (group.parent === this.root) {
+        group.userData.failed = true;
+        this.onError?.(ref.label || id);
+      }
+    } finally {
+      if (group.parent === this.root) this.onProgress?.();
     }
   }
 
   unmount(): void {
-    this.token++;
     this.mountedOn = null;
     this.lastJson = '';
     this.root.removeFromParent();
-    this.root.traverse((o) => {
+    for (const group of [...this.root.children]) this.dispose(group);
+  }
+
+  private dispose(group: THREE.Object3D): void {
+    group.removeFromParent();
+    group.traverse((o) => {
       const m = o as THREE.Mesh;
       if (m.geometry) m.geometry.dispose();
       const mat = m.material as THREE.Material | THREE.Material[] | undefined;
       if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
       else if (mat) mat.dispose();
     });
-    this.root.clear();
   }
+}
+
+/** Park a new part to the right of the visible assembly in source millimetres. */
+export function beside(view: ModelView, refs: PlaygroundRef[], models: Model[], width: number | PlaygroundRef): [number, number, number] {
+  view.assembly.updateMatrix();
+  const box = view.bounds.clone().applyMatrix4(view.assembly.matrix);
+  const center = box.getCenter(new THREE.Vector3());
+  let edge = box.max.x;
+  function halfWidth(ref: PlaygroundRef) {
+    const dims = models.find(m => m.id === ref.model_id)?.analysis?.bbox_mm;
+    const size = dims ? [dims.x, dims.y, dims.z] : ref.size || (ref.shape === 'controller'
+      ? [160, 160, 60] : ref.radius ? [ref.radius * 2, ref.radius * 2, ref.height ?? ref.radius * 2] : [100, 100, 100]);
+    const bounds = new THREE.Box3().setFromCenterAndSize(new THREE.Vector3(), new THREE.Vector3().fromArray(size));
+    const rotation = new THREE.Euler(...ref.rotation.map(THREE.MathUtils.degToRad) as [number, number, number]);
+    bounds.applyMatrix4(new THREE.Matrix4().makeRotationFromEuler(rotation));
+    return bounds.max.x * ref.scale;
+  }
+  for (const ref of refs) {
+    if (ref.visible) edge = Math.max(edge, ref.position[0] + halfWidth(ref));
+  }
+  return [edge + (typeof width === 'number' ? width / 2 : halfWidth(width)) + 10, center.y, center.z];
 }

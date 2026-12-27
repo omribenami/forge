@@ -193,9 +193,10 @@ class FakeMoonraker:
         if path == "/printer/objects/list":
             return reply({"result": {"objects": ["webhooks", "extruder", "heater_bed", "print_stats",
                                                  "virtual_sdcard", "toolhead", "fan", "gcode_move",
-                                                 "gcode_macro PRINT_START", *self.sensors]}})
+                                                 "motion_report", "gcode_macro PRINT_START", *self.sensors]}})
         if path == "/printer/objects/query":
             assert {"extruder", "heater_bed", "print_stats", "virtual_sdcard"} <= set(body["objects"])
+            assert body["objects"]["motion_report"] == ["live_position"]
             assert set(self.sensors) <= set(body["objects"])
             return reply({"result": {"eventtime": 1.0, "status": {**self.sensors,
                 "extruder": {"temperature": 214.6, "target": 215.0},
@@ -205,7 +206,9 @@ class FakeMoonraker:
                                 "info": {"current_layer": self.layer, "total_layer": 2}},
                 "virtual_sdcard": {"progress": self.progress, "file_position": self.file_position},
                 "toolhead": {"position": [1.0, 2.0, 3.0, 4.0]},
-                "gcode_move": {"gcode_position": [10.0, 20.0, 0.4, 5.0], "speed_factor": 1.2, "extrude_factor": 0.95},
+                "motion_report": {"live_position": [9.5, 12, 0.52, 500]},
+                "gcode_move": {"position": [12, 19, 0.4, 505],
+                               "gcode_position": [10.0, 20.0, 0.4, 5.0], "speed_factor": 1.2, "extrude_factor": 0.95},
                 "fan": {"speed": 0.5},
                 "webhooks": {"state": self.klippy, "state_message": "Printer is ready" if self.klippy == "ready"
                              else "MCU 'mcu' shutdown: Thermal runaway"}}}})
@@ -264,10 +267,13 @@ async def test_moonraker_connect_poll_and_commands(tmp_path):
         host.layer, host.progress = 2, 0.5
         await backend.poll()
         assert st.state == "printing" and st.remote_job.layer == 1 and st.remote_job.progress == 0.5
+        assert backend._poll_delay() == 0.1
+        assert st.position == {"x": 7.5, "y": 13, "z": 0.4, "e": 5.0}
         await backend.pause_print()
         await until(lambda: host.print_state == "paused")
         await backend.poll()
         assert st.state == "paused"
+        assert backend._poll_delay() == backend.poll_interval
         await backend.emergency_stop()
         assert host.calls[-1][1] == "/printer/emergency_stop" and st.state == "error"
         await backend.poll()

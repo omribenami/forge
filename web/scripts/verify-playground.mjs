@@ -106,10 +106,68 @@ try {
   await page.reload();
   await page.waitForFunction(() => window.__forge?.viewer.model?.assembly.scale.x === 1.25);
   assert.equal(await page.locator('.pg-part').count(), 2);
+  console.log('Checking drag, rotate, inline removal and undo');
+  await page.evaluate(() => window.__forge.viewer.setAutoRotate(false));
+  await page.getByRole('button', {name:'FRONT', exact:true}).click();
+  await page.locator('.pg-shapes').selectOption('controller');
+  await page.waitForFunction(() => window.__forge.viewer.refs.count === 2);
+  await page.waitForTimeout(1800);
+  const drag = async () => {
+    const [x, y] = await page.evaluate(() => {
+      const v = window.__forge.viewer;
+      const p = v.refs.root.children[1].getWorldPosition(v.camera.position.clone()).project(v.camera);
+      const c = v.canvasRect;
+      return [c.x+(p.x+1)*c.w/2, c.y+(1-p.y)*c.h/2];
+    });
+    await page.mouse.move(x,y);
+    await page.mouse.down();
+    await page.mouse.move(x-32,y-20,{steps:5});
+    await page.mouse.up();
+  };
+  const startX = await page.evaluate(() => window.__forge.store.playground.value.refs[1].position[0]);
+  await drag();
+  await page.waitForFunction(x => window.__forge.store.playground.value.refs[1].position[0] < x, startX, {timeout:5000});
+  await page.getByRole('button',{name:'Rotate',exact:true}).click();
+  await drag();
+  await page.waitForFunction(() => window.__forge.store.playground.value.refs[1].rotation[2] !== 0, null, {timeout:5000});
+  await page.getByRole('button',{name:'Remove Controller proxy'}).click();
+  await page.waitForFunction(() => window.__forge.viewer.refs.count === 1);
+  await page.getByRole('button',{name:'Undo',exact:true}).click();
+  await page.waitForFunction(() => window.__forge.viewer.refs.count === 2);
+  await page.locator('.pg-part').last().click();
+  await page.keyboard.press('Delete');
+  await page.waitForFunction(() => window.__forge.viewer.refs.count === 1);
   await page.setViewportSize({ width: 412, height: 915 });
   await page.waitForTimeout(1500);
   await page.screenshot({ path: out + '/phone.png' });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  // A bad GLB must leave the other meshes available and the failed row removable.
+  await page.route('**/api/models/*/glb*', route => route.abort());
+  await page.locator('.pg-card').first().click();
+  await page.getByText('LOAD FAILED', {exact:true}).waitFor({timeout:6000});
+  assert(await page.evaluate(() => {
+    const v = window.__forge.viewer;
+    return v.model.root.visible && v.refs.root.children[0].children.length > 0;
+  }));
+  await page.unroute('**/api/models/*/glb*');
+  await page.getByRole('button', {name:'Retry',exact:true}).click();
+  await page.waitForFunction(() => window.__forge.viewer.refs.root.children[1]?.children.length > 0);
+  await page.locator('.pg-entry').last().locator('button[aria-label]').click();
+  await page.waitForFunction(() => window.__forge.viewer.refs.count === 1);
+  // A large second model used to exceed the fixed far clipping plane.
+  const scene = (await (await fetch(base+'/api/playground')).json()).scene;
+  scene.refs[0].scale = 400;
+  scene.refs[0].position = [12000,0,0];
+  await fetch(base+'/api/playground', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(scene)});
+  await page.waitForFunction(() => window.__forge.viewer.refs.root.children[0].scale.x === 400);
+  await page.waitForTimeout(1400);
+  assert(await page.evaluate(() => {
+    const v = window.__forge.viewer;
+    return [v.model.assembly, v.refs.root.children[0]].every(g => {
+      const p = g.getWorldPosition(v.camera.position.clone()).project(v.camera);
+      return g.visible && g.children.length && Math.max(Math.abs(p.x),Math.abs(p.y),Math.abs(p.z)) < 1;
+    });
+  }));
   assert.deepEqual(errors, []);
   console.log('PASS: primary and reference transforms, add/duplicate/remove, reload, rulers, viewport bounds, phone layout; no page errors');
   console.log(out);

@@ -176,8 +176,9 @@ class TokenAuth:
 def _protected(scope: Scope) -> bool:
     """Whether a request needs the API token. Open: everything outside /api (the HUD shell),
     GET /api/health, GET /api/snapshots/... (photos linked from notifications; the names cannot be
-    guessed) and POST /api/attention/{id}/answer carrying its request's own ?key= (notification
-    buttons; the vision router checks that key)."""
+    guessed), POST /api/attention/{id}/answer carrying its request's own ?key= (notification
+    buttons; the vision router checks that key) and POST /api/quest/join (a headset trading its
+    one-time code; the quest router checks it)."""
     path = scope.get("path", "")
     if path != "/api" and not path.startswith("/api/"):
         return False
@@ -185,6 +186,8 @@ def _protected(scope: Scope) -> bool:
         return True
     method = scope.get("method")
     if method in ("GET", "HEAD") and (path == "/api/health" or path.startswith("/api/snapshots/")):
+        return False
+    if method == "POST" and path == "/api/quest/join":
         return False
     if method == "POST" and _ANSWER_PATH.fullmatch(path):
         return not parse_qs(scope.get("query_string", b"").decode("latin-1")).get("key")

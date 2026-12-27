@@ -14,8 +14,8 @@ const ACCEPT = '.stl,.3mf,.obj,.step,.stp,.zip,.gcode';
 
 export function buildLibrary(shell: Shell, cmd: Commander, notify: Notify): PanelRefs {
   const p = panel('library', '03', 'LIBRARY', 'library');
-  const q = h('input', { class: 'inp search', type: 'search', placeholder: 'SEARCH PRINTABLES · THINGIVERSE · MYMINIFACTORY', enterkeyhint: 'search' });
-  const source = h('select', { class: 'inp' }, ...['all', 'printables', 'thingiverse', 'myminifactory'].map((s) => h('option', { value: s }, s.toUpperCase())));
+  const q = h('input', { class: 'inp search', type: 'search', placeholder: 'SEARCH ALL MODEL SITES', enterkeyhint: 'search' });
+  const source = h('select', { class: 'inp' }, ...['all', 'printables', 'thingiverse', 'myminifactory', 'makerworld', 'nasa', 'smithsonian'].map((s) => h('option', { value: s }, s.toUpperCase())));
   const results = h('div', { class: 'cards' });
   const detail = h('div', { class: 'hit-detail' });
   const status = h('div', { class: 'lib-status' });

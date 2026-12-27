@@ -49,6 +49,7 @@ class AI:
         model: str | None = None,
         max_tokens: int = 4000,
         temperature: float = 0.2,
+        think: bool = True,
     ) -> Any:
         key = self._key
         if not key:
@@ -72,6 +73,8 @@ class AI:
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        if not think:               # someone is waiting: a reasoning model takes ten times as long
+            body["reasoning"] = {"enabled": False}
         try:
             async with httpx.AsyncClient(timeout=cfg.timeout_s) as client:
                 r = await client.post(cfg.base_url.rstrip("/") + "/chat/completions", json=body,

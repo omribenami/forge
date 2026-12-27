@@ -17,7 +17,7 @@ def test_show_resolves_named_model_before_opening_phone(tool):
     with patch.dict(show.__globals__, {"show_phone": Mock(return_value="shown")}):
         result = show(api, {"target": "phone", "query": "Pikachu Low Poly"}, {"forge_url": "http://forge.test:8484"})
     assert "model=m_one" in result["link"]
-    api.post.assert_called_once_with("/viewer/command", {"cmd": "load_model", "args": {"model_id": "m_one"}, "target": "all"})
+    api.post.assert_not_called()      # a phone preview is private: the other displays stay as they are
 
 
 def test_missing_named_model_does_not_open_empty_hud(tool):

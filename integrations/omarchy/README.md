@@ -8,6 +8,7 @@ Forge's public API (`docs/ARCHITECTURE.md`).
 | File | What it is |
 |---|---|
 | `tool.json`, `run`, `test`, `fit_blender.py` | the `forge` user tool (Python 3, standard library only) |
+| `quest-pair` | shows the 6-digit code that pairs a Quest headset (`docs/QUEST.md`) |
 | `config.example.json` | its settings: copy to `config.json` next to `run` |
 | `SKILL.md` | the `3d-printing` skill: the workflows the assistant follows |
 | `bridge/` | `forge-omarchy-bridge`, its systemd user unit, example config and test |

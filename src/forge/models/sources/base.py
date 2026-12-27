@@ -54,6 +54,11 @@ def html_to_text(text: str | None, limit: int = 4000) -> str:
     return text.strip()[:limit]
 
 
+def words(text: str) -> set[str]:
+    """Lower-case words without a plural s: for sources whose own search matches too loosely."""
+    return {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z0-9]+", text.lower())}
+
+
 def is_model_name(name: str) -> bool:
     return name.lower().endswith(MODEL_EXTS)
 

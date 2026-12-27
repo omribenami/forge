@@ -60,11 +60,13 @@ async def test_status_and_settings(api):
 
 
 async def test_check_pause_attention_and_answer(api):
-    check = (await api.post("/api/vision/check")).json()
+    first = (await api.post("/api/vision/check")).json()
+    assert first["verdict"] == "failure" and first["action_taken"] == "none"
+    check = (await api.post("/api/vision/check")).json()   # the second look confirms it
     assert check["verdict"] == "failure" and check["action_taken"] == "asked"
     assert {"id", "at", "job_id", "camera_id", "snapshot_url", "confidence", "issues", "summary"} <= check.keys()
     history = (await api.get("/api/vision/checks", params={"job_id": "j_test1"})).json()
-    assert [c["id"] for c in history] == [check["id"]]
+    assert [c["id"] for c in history] == [first["id"], check["id"]]
     snap = await api.get(check["snapshot_url"])
     assert snap.status_code == 200 and snap.content == jpeg(3)
     [att] = (await api.get("/api/attention", params={"status": "open"})).json()

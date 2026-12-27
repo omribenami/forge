@@ -1213,12 +1213,38 @@ def inspect_view(api, args):
     pixels = shot.pop("jpeg")
     scene = shot.pop("scene")
     summary = {"focus": shot, "scene": playground_brief(scene)}
+    layout = "Current 3D viewport above, front, right and top from left to right below." if views else "Current 3D viewport."
+    result = judge_render(args, pixels, summary, layout)
+    if api.get("/playground", timeout=5)["scene"] != scene:
+        raise Fail("Assembly changed during inspection. Request a fresh view")
+    return result
+
+
+def op_quest(api, args, cfg):
+    action = args.get("quest_action") or "status"
+    body = {"action": action, **{k: args[k] for k in ("model_id", "gcode_id", "delta_mm") if k in args}}
+    options = args.get("args") or {}
+    for key in ("part_id", "factor", "index"):
+        if key in options:
+            body[key] = options[key]
+    if action == "rotate":
+        body["rotation"] = [options.get(k, 0) for k in ("pitch", "roll", "yaw")]
+    shot = api.post("/quest/command", body, timeout=18)
+    pixels = shot.pop("jpeg", None)
+    if action != "inspect":
+        return shot
+    if not pixels:
+        raise Fail("Quest did not return an image")
+    return judge_render(args, pixels, shot, "Quest virtual workspace at capture time. Headset angle above, right and top below. Orange brackets mark the selection. "
+                        "Poses are local preview values. Do not infer clearance from the image.")
+
+
+def judge_render(args, pixels, summary, layout):
     entry = Path(shutil.which("omarchy-ai") or Path.home() / ".local/bin/omarchy-ai")
     python = entry.resolve().with_name("python3")
     if not python.exists():
         raise Fail("Omarchy vision environment unavailable")
     question = args.get("visual_question") or "Which parts are visible? Are mating surfaces aligned, separated or apparently overlapping?"
-    layout = "Current 3D viewport above, front, right and top from left to right below." if views else "Current 3D viewport."
     with tempfile.TemporaryDirectory(prefix="forge-view-") as folder:
         path = Path(folder) / "view.jpg"
         path.write_bytes(base64.b64decode(pixels, validate=True))
@@ -1236,8 +1262,6 @@ print(look(Path(sys.argv[1]), sys.argv[2], load_config(), subject="Forge assembl
     result = proc.stdout.strip()
     if proc.returncode or not result or result.startswith("error:"):
         raise Fail("Vision unavailable. Appearance unverified")
-    if api.get("/playground", timeout=5)["scene"] != scene:
-        raise Fail("Assembly changed during inspection. Request a fresh view")
     if "What broad kind of scene" in result:
         result = result.split("What broad kind of scene")[0].partition("\n")[2].strip()
     return {"visual_observations": result[:1500] or "No relevant judgments. Ask a specific visual question.", **summary}
@@ -1307,6 +1331,28 @@ def op_playground(api: Forge, args: dict, cfg: dict):
     """Compose the loaded model with reference objects and preview the fit. get reads the scene and the
     shape catalog; set merge-updates it; clear empties it; `target` also opens that display in the
     playground area (the composed scene alone, no HUD chrome). Every change shows on all displays."""
+    if args.get("part_action"):
+        action = args["part_action"]
+        if any(args.get(k) for k in ("model_ids", "clear", "view", "mate_points", "delta_mm",
+                                     "distance_mm", "check_fit", "inspect_mesh")) or args.get("scene") is not None:
+            raise Fail("Use part_action separately from other playground operations")
+        ident = need(args, "ref_id")
+        if action != "slide" and args.get("direction"):
+            raise Fail("Only slide accepts direction")
+        if action == "remove":
+            saved = api.post("/playground/remove", {"ref_id": ident})
+            return {"removed": ident, "scene": playground_brief(saved)}
+        if action not in ("measure", "slide"):
+            raise Fail("Choose measure, slide or remove")
+        body = {"ref_id": ident}
+        if action == "slide":
+            direction = need(args, "direction")
+            body["direction"] = {"forward": "front", "backward": "back"}.get(direction, direction)
+        report = api.post("/playground/contact", body, timeout=90)
+        report["scene"] = playground_brief(report["scene"])
+        report["limits"] = ("Visible rigid parts only. Null volume means surface distance only, overlap unknown. "
+                            "Controller proxies approximate. Contact does not verify manufacturing tolerances.")
+        return report
     if "model_ids" in args:
         return compose_models(api, args, cfg)
     if args.get("mate_points") or args.get("view"):
@@ -2082,7 +2128,7 @@ OPERATIONS = {
     "models": op_models, "model": op_model, "export_stl": op_export_stl, "analyze": op_analyze, "transform": op_transform, "undo": op_undo,
     "explain": op_explain, "profiles": op_profiles, "slice": op_slice, "gcodes": op_gcodes,
     "print": op_print, "pause": op_pause, "resume": op_resume, "cancel": op_cancel, "set": op_set,
-    "snapshot": op_snapshot, "check": op_check, "viewer": op_viewer, "playground": op_playground,
+    "snapshot": op_snapshot, "check": op_check, "viewer": op_viewer, "playground": op_playground, "quest": op_quest,
     "show": op_show, "hide": op_hide, "projection": op_projection,
     "project_start": op_project_start, "projects": op_projects, "project": op_project,
     "project_update": op_project_update,

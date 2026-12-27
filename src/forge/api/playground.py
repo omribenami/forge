@@ -141,3 +141,43 @@ async def mate(request: Request, body: Mate):
     ref["rotation"] = (delta * old).as_euler("XYZ", degrees=True).tolist()
     ref["position"] = (fixed.point_mm + delta.apply(np.array(ref["position"]) - source.point_mm)).tolist()
     return await hub.set_scene({"refs": scene["refs"]})
+
+
+class Part(BaseModel):
+    ref_id: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/playground/remove")
+async def remove(request: Request, body: Part):
+    hub = services(request).playground
+    refs = hub.snapshot()["refs"]
+    if not any(r["id"] == body.ref_id for r in refs):
+        raise HTTPException(404, "Choose an existing reference ID. The primary can be hidden")
+    return await hub.set_scene({"refs": [r for r in refs if r["id"] != body.ref_id]})
+
+
+class Contact(Part):
+    direction: Literal["left", "right", "front", "back", "up", "down"] | None = None
+
+
+@router.post("/playground/contact")
+async def contact(request: Request, body: Contact):
+    """Measure visible solids or slide the selected part to first contact."""
+    from ..assembly import contact as solve
+    from .models import errors
+
+    hub = services(request).playground
+    scene = hub.snapshot()
+    with errors():
+        report = await asyncio.to_thread(solve, scene, hub.services.library, body.ref_id, body.direction)
+    if hub.snapshot() != scene:
+        raise HTTPException(409, "Assembly changed during measurement. Check again")
+    if body.direction and report["travel_mm"]:
+        if body.ref_id == "base":
+            scene = await hub.set_scene({"model_transform": {**scene.get("model_transform", {}),
+                                                             "position": report["position"]}})
+        else:
+            ref = next(r for r in scene["refs"] if r["id"] == body.ref_id)
+            ref["position"] = report["position"]
+            scene = await hub.set_scene({"refs": scene["refs"]})
+    return {**report, "scene": scene}

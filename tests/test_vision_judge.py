@@ -63,10 +63,18 @@ async def test_prompt_carries_images_context_and_schema():
     assert len(images) == 3
     assert max(Image.open(io.BytesIO(images[0])).size) == 1280   # downscaled for the model
     user = call["user"]
-    for text in ("1 CURRENT", "2 EXPECTED (layer 31 of 120)", "3 PREVIOUS (60 s ago", 'Job "benchy"',
+    for text in ("1 CURRENT", "2 EXPECTED (layer 31 of 120)", "3 PREVIOUS (60 s ago)", 'Job "benchy"',
                  "layer 31 of 120", "z 6.20 mm", "finished height 48.0 mm", "60 x 31 mm footprint",
                  "near the centre of the plate", "looking down at the plate", "BIQU B1"):
         assert text in user, text
+
+
+async def test_the_previous_verdict_is_not_repeated_to_the_judge():
+    # 2026-12-26: one wrong "failure" was handed on from check to check and "confirmed" for hours
+    ai = StubAI(failure(0.9))
+    ctx = {**CTX, "prev_verdict": "failure", "prev_summary": "The plate is empty."}
+    await Judge(lambda: ai).assess(jpeg(5), context=ctx, previous=jpeg(6))
+    assert "PREVIOUS (60 s ago)" in ai.calls[0]["user"] and "The plate is empty" not in ai.calls[0]["user"]
 
 
 async def test_idle_prompt_says_no_job():
@@ -89,7 +97,11 @@ def test_system_prompt_is_conservative_and_view_aware():
     ({**failure(0.95), "image_quality": "poor"}, "failure", 0.7, ["spaghetti"]),
     ({**failure(0.95), "image_quality": "unusable"}, "unknown", 0.95, ["spaghetti"]),
     ({**failure(0.95), "plate_visible": False}, "unknown", 0.95, ["spaghetti"]),
-    ({**failure(0.95, "bed_empty")}, "failure", 0.95, ["bed_empty"]),
+    ({**failure(0.95, "bed_empty"), "part_area": "clear"}, "failure", 0.9, ["bed_empty"]),   # never certain
+    ({**failure(0.95, "bed_empty")}, "unknown", 0.0, ["obstruction"]),
+    ({**failure(0.95, "detached"), "part_area": "partly_hidden"}, "unknown", 0.0, ["obstruction"]),
+    ({**failure(0.95, "no_extrusion"), "part_area": "hidden"}, "unknown", 0.0, ["obstruction"]),
+    ({**failure(0.95), "part_area": "partly_hidden"}, "failure", 0.95, ["spaghetti"]),   # seen, not inferred
     ({"verdict": "failure", "confidence": 0.9, "issues": [], "summary": "melted"}, "failure", 0.9, ["other"]),
     ({"verdict": "failure", "confidence": "high", "issues": [{"kind": "lava", "text": "x"}]}, "failure", 0.0, ["other"]),
     ({"verdict": "explode", "confidence": 7}, "unknown", 1.0, []),
@@ -104,7 +116,7 @@ def test_normalize(raw, verdict, conf, kinds):
 
 
 def test_early_bed_empty_is_capped_below_an_instant_pause():
-    assert normalize(failure(0.95, "bed_empty"), {"z": 0.4})["confidence"] == 0.6
+    assert normalize({**failure(0.95, "bed_empty"), "part_area": "clear"}, {"z": 0.4})["confidence"] == 0.6
     assert normalize("not json", {})["verdict"] == "unknown"
 
 

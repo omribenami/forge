@@ -94,6 +94,10 @@ export class Viewer {
       this.rig.defaultPitch = env.onPlate ? 42 : env.playground ? 32 : 16;
       this.rig.pitch = this.rig.tPitch = this.rig.defaultPitch;
     }
+    if (env.playground && !env.projector) {
+      this.rig.yaw = this.rig.tYaw = this.rig.defaultYaw = 12;
+      this.rig.pitch = this.rig.tPitch = this.rig.defaultPitch = 24;
+    }
     this.stage = new Stage({ projector: env.projector, particles: 600 });
     if (env.onPlate) {
       this.stage.base.visible = true;
@@ -121,7 +125,23 @@ export class Viewer {
     this.frameContent();
     this.rig.dist = this.rig.tDist;
     store.printer.on(() => this.updateRange());
-    store.playground.on(() => this.syncRefs());
+    this.refs.onLoaded = () => {
+      if (!this.pathVisible()) this.showAll();
+    };
+    this.refs.onError = label => this.notify('error', 'Could not load ' + label);
+    store.playground.on((scene, previous) => {
+      this.syncRefs();
+      if (!this.model || this.pathVisible() || (!scene && !previous)) return;
+      if (scene?.model_id && scene.model_id !== this.model.info.id && previous?.model_id !== this.model.info.id) return;
+      const layout = (s: typeof scene) => JSON.stringify([s?.model_id, s?.model_transform?.visible,
+        s?.refs.map(r => [r.id, r.visible, r.size, r.radius, r.height])]);
+      if (layout(scene) !== layout(previous)) this.showAll();
+      else if (env.playground) {
+        const sphere = this.contentBounds(false).getBoundingSphere(new THREE.Sphere());
+        if (this.fitDistance(sphere.radius + sphere.center.distanceTo(this.fitCenter)) > this.rig.fitDist * 1.15)
+          this.frameContent();
+      }
+    });
     requestAnimationFrame(this.loop);
   }
 
@@ -179,6 +199,7 @@ export class Viewer {
   }
 
   resize(): void {
+    if (this.renderer.xr.isPresenting) return;
     const r = this.container.getBoundingClientRect();
     const w = Math.max(1, Math.round(r.width)), h = Math.max(1, Math.round(r.height));
     this.canvasRect = { x: r.left, y: r.top, w, h };
@@ -270,6 +291,15 @@ export class Viewer {
       }
     }
     this.rig.frameTo(sph.center, this.fitDistance(sph.radius), { fit: true });
+    if (env.playground || this.refs.count) {
+      this.camera.far = Math.max(300, this.rig.fitDist * 6);
+      this.camera.updateProjectionMatrix();
+      // Logarithmic dolly and linear pan can travel through a large assembly.
+      if (this.rig.fitDist > 3 * this.rig.dist || this.rig.dist > 3 * this.rig.fitDist) {
+        this.rig.target.copy(sph.center);
+        this.rig.dist = this.rig.tDist;
+      }
+    }
     if (env.onPlate) {
       this.rig.target.copy(sph.center);
       this.rig.dist = this.rig.fitDist;
@@ -557,8 +587,7 @@ export class Viewer {
       tp.stopLive();
       tp.setLayer(tp.layers.length - 1);
     } else {
-      tp.setLiveProgress(job.line, job.z, performance.now());
-      tp.setNozzle(store.printer.value?.position ?? null);
+      tp.setLiveProgress(job.line, job.z, performance.now(), store.printer.value?.position);
     }
     this.emitSoon();
   }
@@ -855,7 +884,7 @@ export class Viewer {
 
   private loop = (now: number): void => {
     requestAnimationFrame(this.loop);
-    if (this.lost) return;
+    if (this.lost || this.renderer.xr.isPresenting) return;
     if (now - this.lastRender < 1000 / this.fpsCap - 4) return;
     const dt = Math.min(0.1, Math.max(0, (now - this.last) / 1000));
     this.last = now;

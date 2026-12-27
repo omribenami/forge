@@ -35,6 +35,7 @@ log = logging.getLogger(__name__)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SOURCE_LABELS = {"printables": "Printables", "thingiverse": "Thingiverse", "myminifactory": "MyMiniFactory",
+                 "makerworld": "MakerWorld", "nasa": "NASA 3D Resources", "smithsonian": "Smithsonian 3D",
                  "url": "a URL", "upload": "an upload", "generated": "a prompt"}
 MAX_OPS = 25
 

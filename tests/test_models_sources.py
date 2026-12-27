@@ -12,7 +12,7 @@ import pytest
 
 from forge.config import Config
 from forge.models.errors import InvalidRequest, NotFound, Unavailable
-from forge.models.sources import Sources, base
+from forge.models.sources import SourceError, Sources, base
 from forge.models.sources.printables import thumb
 
 # shapes recorded from api.printables.com/graphql/ (trimmed)
@@ -141,10 +141,11 @@ async def test_search_all_merges_and_survives_failures(tmp_path):
 async def test_unconfigured_sources_are_skipped(tmp_path):
     calls: list = []
     src = Sources(config(tmp_path), transport=httpx.MockTransport(router(calls)))
-    assert src.available() == {"printables": True, "thingiverse": False, "myminifactory": False}
+    assert src.available() == {"printables": True, "thingiverse": False, "myminifactory": False,
+                               "makerworld": True, "nasa": True, "smithsonian": True}
     hits = await src.search("benchy")
     assert {h["source"] for h in hits} == {"printables"}
-    assert all(c.url.host == "api.printables.com" for c in calls)
+    assert not {"api.thingiverse.com", "www.myminifactory.com"} & {c.url.host for c in calls}
     with pytest.raises(Unavailable):
         await src.search("benchy", "thingiverse")
     with pytest.raises(InvalidRequest):
@@ -232,3 +233,58 @@ def test_pick_and_thumbs():
     assert thumb("media/prints/1/images/2/photo.PNG") == \
         "https://media.printables.com/media/prints/1/images/2/thumbs/inside/320x240/png/photo.webp"
     assert base.safe_member_name("a/../b.stl") is None and base.safe_member_name("./x/y.stl") == "y.stl"
+
+
+PACKAGE = "341c96cd-f967-4540-8ed1-d3fc56d31f12"
+
+
+def open_sites(request: httpx.Request) -> httpx.Response:
+    host, path = request.url.host, request.url.path
+    if host == "makerworld.com":
+        design = {"id": 660899, "title": "Cable holder", "designCreator": {"name": "maker"}, "likeCount": 5,
+                  "downloadCount": 9, "license": "BY-NC", "cover": "https://cdn.example.test/c.jpg", "summary": "<p>Holds it</p>"}
+        if path.endswith("/design2"):
+            return httpx.Response(200, json={"hits": [design, {"id": 2, "title": "x", "nsfw": True}]})
+        profile = {"title": "0.2mm", "extention": {"modelInfo": {"f3mf": {"size": 7}}}}
+        return httpx.Response(200, json={**design, "instances": [profile]})
+    if host == "api.github.com":
+        paths = ("3D Printing/Moon Rovers/rover.stl", "3D Printing/Moon Rovers/rover.png", "README.md")
+        return httpx.Response(200, json={"tree": [{"path": p, "size": 684} for p in paths]})
+    if host == "raw.githubusercontent.com":
+        assert request.url.raw_path.endswith(b"/3D%20Printing/Moon%20Rovers/rover.stl")
+        return httpx.Response(200, content=CUBE_STL)
+    if host == "3d-api.si.edu" and path.endswith("/search"):
+        def row(title, package, kind, model, quality, name, size=684):
+            return {"title": title, "content": {"model_url": f"3d_package:{package}", "file_type": kind, "model_type": model,
+                                                "quality": quality, "file_size": size, "uri": f"https://3d-api.si.edu/{name}"}}
+        return httpx.Response(200, json={"rows": [
+            row("Woolly mammoth", PACKAGE, "zip", "obj", "Full_resolution", "big.zip", 646029560),
+            row("Woolly mammoth", PACKAGE, "stl", "stl", "Water_tight", "mammoth.stl"),
+            row("Woolly mammoth", PACKAGE, "glb", "glb", "Thumb", "thumb.glb"),
+            row("Plow", PACKAGE[:-1] + "3", "stl", "stl", "Water_tight", "plow.stl")]})
+    if host == "3d-api.si.edu":
+        return httpx.Response(200, content=CUBE_STL)
+    return httpx.Response(404)
+
+
+async def test_the_open_sites_need_no_key(tmp_path):
+    src = Sources(config(tmp_path), transport=httpx.MockTransport(open_sites))
+    [found] = await src.search("cable holder", "makerworld")
+    assert (found["id"], found["url"]) == ("660899", "https://makerworld.com/en/models/660899")
+    assert (await src.detail("makerworld", "660899"))["files"][0]["name"] == "0.2mm.3mf"
+    with pytest.raises(SourceError, match="refused the download.*signed in"):
+        await src.fetch_url("https://makerworld.com/en/models/660899-cable-holder", tmp_path / "mw")
+
+    [rover] = await src.search("moon rover", "nasa")
+    assert rover["title"] == "Moon Rovers" and rover["thumbnail"].endswith("rover.png")
+    assert await src.search("cable holder", "nasa") == []
+    got = await src.fetch_url(f"nasa:{rover['id']}", tmp_path / "nasa")
+    assert got.path.read_bytes() == CUBE_STL and got.info["source"] == "nasa"
+
+    [mammoth] = await src.search("woolly mammoths", "smithsonian")  # not the plow
+    assert [f["name"] for f in (await src.detail("smithsonian", PACKAGE))["files"]] == ["mammoth.stl"]
+    got = await src.fetch("smithsonian", mammoth["id"], None, tmp_path / "si")
+    assert got.filename == "mammoth.stl" and got.info["title"] == "Woolly mammoth"
+    with pytest.raises(NotFound):
+        await src.detail("smithsonian", "nothing")
+    await src.aclose()

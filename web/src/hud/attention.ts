@@ -60,6 +60,8 @@ export function cue(kind: 'alarm' | 'warn' | 'done' | 'blip'): void {
 
 // ------------------------------------------------------------------ overlay
 
+const dismissalPrefix = 'forge.attention.dismissed.';
+
 export class AttentionOverlay {
   private open: Attention[] = [];
   private dismissed = new Set<string>();
@@ -67,28 +69,40 @@ export class AttentionOverlay {
 
   constructor(private layer: HTMLElement, private notify: (lvl: 'info' | 'warn' | 'error', t: string) => void) {
     layer.append(h('div', { class: 'att-bg' }), h('div', { class: 'att-stripes top' }), h('div', { class: 'att-stripes bottom' }), this.card);
-    store.attention.on((list) => {
-      this.open = list.filter((a) => a.status === 'open' && !this.dismissed.has(a.id));
-      this.render();
+    store.attention.on((list) => this.refresh(list));
+    window.addEventListener('storage', (event) => {
+      if (event.key?.startsWith(dismissalPrefix)) this.refresh(store.attention.value);
     });
+  }
+
+  private isDismissed(id: string): boolean {
+    if (this.dismissed.has(id)) return true;
+    try { return localStorage.getItem(dismissalPrefix + id) === '1'; }
+    catch { return false; }
+  }
+
+  private refresh(list: Attention[]): void {
+    this.open = list.filter((a) => a.status === 'open' && !this.isDismissed(a.id));
+    this.render();
   }
 
   /** A requested model takes precedence over existing notices on this display only. */
   dismissExisting(list: Attention[]): void {
     for (const a of list) this.dismissed.add(a.id);
-    this.open = this.open.filter((a) => !this.dismissed.has(a.id));
-    this.render();
+    this.refresh(store.attention.value);
   }
 
   /** attention.new from the server. */
   push(a: Attention): void {
     const list = store.attention.value.filter((x) => x.id !== a.id);
     store.attention.set([a, ...list]);
+    if (this.isDismissed(a.id)) return;
     cue(a.kind === 'done' ? 'done' : a.kind === 'print_failure' ? 'alarm' : 'warn');
   }
 
   /** attention.answered from the server. */
   answered(a: Attention): void {
+    try { localStorage.removeItem(dismissalPrefix + a.id); } catch { /* storage unavailable */ }
     store.attention.set(store.attention.value.map((x) => (x.id === a.id ? a : x)));
   }
 
@@ -121,8 +135,12 @@ export class AttentionOverlay {
       });
       opts.append(b);
     }
-    const later = h('button', { class: 'btn ghost', type: 'button', title: 'Hide here; it stays open for the other displays' }, 'DISMISS HERE');
-    later.addEventListener('click', () => { this.dismissed.add(a.id); this.open.shift(); this.render(); });
+    const later = h('button', { class: 'btn ghost', type: 'button', title: 'Hide in this browser across tabs and reloads' }, 'DISMISS HERE');
+    later.addEventListener('click', () => {
+      this.dismissed.add(a.id);
+      try { localStorage.setItem(dismissalPrefix + a.id, '1'); } catch { /* keep in memory */ }
+      this.refresh(store.attention.value);
+    });
     opts.append(later);
     const snap = a.snapshot_url
       ? h('div', { class: 'att-snap' }, h('img', { src: authUrl(a.snapshot_url), alt: 'camera snapshot' }), h('i', { class: 'scan' }), h('span', { class: 'cam-tag' }, '● CAM'))

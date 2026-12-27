@@ -41,6 +41,10 @@ def build(tmp_path, *replies, job=None, **vision):
     return SimpleNamespace(cfg=cfg, bus=bus, rec=rec, ai=ai, svc=svc, wd=wd, board=board, jobs=svc.jobs)
 
 
+def gone(conf: float = 0.95, kind: str = "bed_empty", area: str = "clear") -> dict:
+    return {**failure(conf, kind), "part_area": area}
+
+
 async def wait_for(predicate, timeout=5.0):
     deadline = time.monotonic() + timeout
     while not predicate():
@@ -49,7 +53,8 @@ async def wait_for(predicate, timeout=5.0):
 
 
 async def test_confident_failure_asks_and_keeps_printing(tmp_path):
-    r = build(tmp_path, failure(0.96))
+    r = build(tmp_path, failure(0.96), failure(0.96))
+    assert (await r.wd.check_now())["action_taken"] == "none"             # one picture is never enough
     check = await r.wd.check_now()
     assert (check["verdict"], check["action_taken"]) == ("failure", "asked")
     assert r.jobs.names() == [] and r.jobs.job["state"] == "printing"     # never paused by the camera
@@ -63,18 +68,39 @@ async def test_confident_failure_asks_and_keeps_printing(tmp_path):
     assert (sample / "frame.jpg").read_bytes() and (sample / "sample.json").is_file()
     assert not (sample / "decision.json").exists()
     types = r.rec.types()
-    assert types.index("attention.new") < types.index("vision.check")
+    second_check = len(types) - 1 - types[::-1].index("vision.check")
+    assert types.index("vision.check") < types.index("attention.new") < second_check
     assert any(n["level"] == "error" for n in r.rec.of("notice"))
     await r.board.drain()
 
 
-async def test_below_the_threshold_only_notifies(tmp_path):
-    # 2026-12-08: a night IR frame with the toolhead over the part read as "plate empty" at 0.8
-    r = build(tmp_path, OK, failure(0.8, "detached"), failure(0.94, "bed_empty"), OK)
-    for _ in range(4):
-        assert (await r.wd.check_now())["action_taken"] == "none"
-    assert r.jobs.names() == [] and r.board.list() == []
-    assert any("not asked below 95%" in n["text"] for n in r.rec.of("notice"))
+async def test_a_part_hidden_by_the_toolhead_is_not_missing(tmp_path):
+    # 41 of the first 43 alerts were false, nearly all of them the toolhead standing in front of the part
+    r = build(tmp_path, *[gone(0.95, k, a) for k in ("detached", "bed_empty", "no_extrusion")
+                          for a in ("hidden", "partly_hidden")])
+    for _ in range(6):
+        check = await r.wd.check_now()
+        assert (check["verdict"], check["action_taken"]) == ("unknown", "none")
+    assert check["part_area"] == "partly_hidden" and r.board.list() == []
+
+
+async def test_a_missing_part_needs_three_plain_views_in_a_row(tmp_path):
+    hidden = gone(area="hidden")
+    r = build(tmp_path, gone(), gone(), OK, gone(), gone(), hidden, gone(), gone(0.95, "detached"), gone())
+    actions = []
+    for _ in range(9):
+        actions.append((await r.wd.check_now())["action_taken"])
+        if len(actions) == 1:
+            assert 0 < r.wd._next_due - time.monotonic() <= 20.5
+    assert actions == ["none"] * 8 + ["asked"]
+    assert any("not confirmed" in n["text"] for n in r.rec.of("notice"))
+    await r.board.drain()
+
+
+async def test_a_look_that_cannot_tell_keeps_a_seen_problem_alive(tmp_path):
+    r = build(tmp_path, failure(0.9), gone(area="hidden"), failure(0.9))
+    assert [(await r.wd.check_now())["action_taken"] for _ in range(3)] == ["none", "none", "asked"]
+    await r.board.drain()
 
 
 def broken(verdict: str, conf: float) -> dict:
@@ -95,13 +121,6 @@ async def test_a_seen_problem_is_asked_about_on_two_looks_in_a_row(tmp_path):
     await r.board.drain()
 
 
-async def test_a_clear_seen_problem_is_asked_about_at_once(tmp_path):
-    r = build(tmp_path, failure(0.8))
-    assert (await r.wd.check_now())["action_taken"] == "asked"
-    assert r.jobs.names() == []
-    await r.board.drain()
-
-
 async def test_a_sighting_not_repeated_is_dropped(tmp_path):
     r = build(tmp_path, broken("warning", 0.55), OK, broken("warning", 0.5), failure(0.9, "bed_empty"))
     for _ in range(4):
@@ -110,7 +129,8 @@ async def test_a_sighting_not_repeated_is_dropped(tmp_path):
 
 
 async def test_stop_pauses_and_labels_the_sample(tmp_path):
-    r = build(tmp_path, failure(0.97))
+    r = build(tmp_path, failure(0.97), failure(0.97))
+    await r.wd.check_now()
     check = await r.wd.check_now()
     [att] = r.board.list("open")
     await r.board.answer(att["id"], "pause", by="phone")
@@ -133,7 +153,8 @@ async def test_low_confidence_failure_and_warning_only_notify(tmp_path):
 
 
 async def test_false_alarm_keeps_printing_suppresses_and_labels(tmp_path):
-    r = build(tmp_path, failure(0.95), failure(0.95), failure(0.95, "detached"))
+    r = build(tmp_path, *[failure(0.95)] * 3, *[failure(0.95, "blob")] * 2)
+    await r.wd.check_now()
     first = await r.wd.check_now()
     [att] = r.board.list("open")
     answered = await r.board.answer(att["id"], "false_alarm", by="phone")
@@ -150,10 +171,17 @@ async def test_false_alarm_keeps_printing_suppresses_and_labels(tmp_path):
 
 
 async def test_suppression_expires(tmp_path):
-    r = build(tmp_path, failure(0.95))
+    r = build(tmp_path, failure(0.95), failure(0.95))
     r.wd.suppress(["spaghetti"], seconds=-1)
+    await r.wd.check_now()
     assert (await r.wd.check_now())["action_taken"] == "asked"
     await r.board.drain()
+
+
+async def test_a_false_alarm_about_a_missing_part_covers_every_wording_of_it(tmp_path):
+    r = build(tmp_path)
+    r.wd.suppress(["detached"])
+    assert set(r.wd.status()["suppressed"]) == {"detached", "bed_empty", "no_extrusion"}
 
 
 async def test_the_watchdog_never_pauses_or_cancels(tmp_path):

@@ -190,7 +190,11 @@ class PlaygroundHub:
             raise PlaygroundError("refs must be a list of reference objects")
         if len(value) > MAX_REFS:
             raise PlaygroundError(f"at most {MAX_REFS} reference objects")
-        return [await self._ref(raw, i) for i, raw in enumerate(value)]
+        refs = [await self._ref(raw, i) for i, raw in enumerate(value)]
+        ids = {r["id"] for r in refs}
+        if len(ids) != len(refs) or "base" in ids or any(len(i) > 100 for i in ids):
+            raise PlaygroundError("Reference IDs must be unique, at most 100 characters and cannot be base")
+        return refs
 
     async def _ref(self, raw: Any, index: int) -> dict[str, Any]:
         if not isinstance(raw, dict):
@@ -212,6 +216,8 @@ class PlaygroundHub:
         defaults = SHAPES[shape]
         if "size" in defaults:
             ref["size"] = _vec3(raw.get("size"), f"refs[{index}].size", tuple(defaults["size"]))
+            if min(ref["size"]) <= 0:
+                raise PlaygroundError("Size must be positive")
         if "radius" in defaults:
             ref["radius"] = _positive(raw.get("radius", defaults["radius"]), "radius", defaults["radius"])
         if "height" in defaults:

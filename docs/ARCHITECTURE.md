@@ -52,6 +52,26 @@ If `config.api_token` is set, every `/api` request except `GET /api/health` must
 `Authorization: Bearer <token>` or `?token=<token>` (the HUD gets it from its URL once and keeps it
 in localStorage). Unset = open on the LAN.
 
+## Quest 3
+
+The [Quest workshop](QUEST.md) uses the normal HUD store and reads model and toolpath
+assets over the existing API. Each immersive session owns its part poses and magnetic links.
+Save writes whole-model placement through `PUT /playground`. Discarding a model calls
+`POST /playground/remove` (or hides the primary) at once, and undo puts it back.
+The optional Gemini Live integration requires Forge token authentication and a configured
+HTTPS Omarchy bridge. All routes below use the `/api/quest` prefix.
+
+- `GET /voice` reports configuration and the presence of a pairing cookie.
+- `POST /pair` exchanges `{token}` with the configured bridge and sets a scoped Secure, HttpOnly cookie.
+- `WS /call` requires the cookie, accepts one WebRTC offer as SDP text and returns an answer as `{sdp}`. Audio flows over WebRTC. One headset call is active per server process. It posts the offer to the bridge's `/api/live/offer`. With it goes `app`: the name, instructions, control schema (`ACTIONS`, `PARAMETERS` in `api/quest.py`) and the tools that act on other screens. The bridge then runs those actions over the call's data channel: `omarchy.tool_call {id, arguments}` to the headset, `omarchy.tool_result {id, ok, message}` back. The headset sends `omarchy.context {part: scene|focus, text}` when either changes. A call within 30 minutes of the last continues its conversation.
+- `POST /invite` `{token}` stores an Omarchy pairing token and returns `{code, expires_s}`: six digits, one use, five minutes, five guesses.
+- `POST /join` `{code}` is the one route here that needs no API token. The right code pairs the headset as `/pair` does and returns `{paired, token}` with the Forge API token.
+- `POST /look {jpeg, question, scene}` describes a render with `ai.vision_model`: `{seen}`. 503 without a model.
+- `GET /find?q=` searches the model sites for the gallery: `{results: [{source, id, title, author, license, free, picture}]}`, what can be imported (`free`) first. `GET /find/{source}/{id}.jpg` is the small picture of a recent result. The headset imports through `POST /models/import`.
+- `POST /wake/report` logs how the headset's detector is doing: numbers only.
+- `GET /wake` and `GET /wake/{melspectrogram|embedding|wake}.onnx` pass on the wake word of the paired Omarchy, for detection in the headset.
+- `POST /command` sends the same actions (and `inspect`) over the active call socket with a fresh correlation key. The headset replies with that key and its current workspace state. Only `inspect` includes a base64 JPEG. A second concurrent request returns 409. A missing acknowledgement returns 504 after 15 seconds (45 for `look`). Check status before repeating any relative edit. The socket bypasses shared event history.
+
 ## Events (WebSocket `GET /api/ws`)
 
 Server → client frames: `{"type": str, "data": {...}, "ts": float}`. On connect the server sends
@@ -64,7 +84,7 @@ Client → server: `{"type":"hello","display":"pc|tablet|phone|projector|<name>"
 
 | type | data |
 |---|---|
-| `printer.state` | PrinterState (≤ 2 Hz, and on every change of `state`) |
+| `printer.state` | PrinterState (≤ 10 Hz while printing, otherwise ≤ 2 Hz, and on every change of `state`) |
 | `printer.log` | `{"dir":"tx"|"rx","line":str}` (only when a terminal client asked: throttled) |
 | `job.update` | JobState |
 | `job.finished` | JobState (state done/cancelled/failed) |
@@ -100,7 +120,7 @@ JobState {
   started_at, finished_at | null, paused_reason: str | null, filament_used_mm
 }
 Model {
-  id, title, source: "printables"|"thingiverse"|"myminifactory"|"url"|"upload"|"generated",
+  id, title, source: "printables"|"thingiverse"|"myminifactory"|"makerworld"|"nasa"|"smithsonian"|"url"|"upload"|"generated",
   source_url, author, license, description, created_at,
   version: int, versions: [{n, op_summary, created_at}],
   files: [{name, kind:"stl"|"3mf"|"obj"|"step"|"scad"}],
@@ -125,7 +145,8 @@ VisionCheck {
   id, at, job_id | null, camera_id, snapshot_url,
   verdict: "ok"|"warning"|"failure"|"unknown", confidence: 0..1,
   issues: [{kind:"spaghetti"|"detached"|"broken_off"|"layer_shift"|"blob"|"warping"|"stringing"|"under_extrusion"|"no_extrusion"|"bed_empty"|"obstruction"|"other", text}],
-  summary: str, action_taken: "none"|"paused"|"asked"
+  summary: str, action_taken: "none"|"paused"|"asked",
+  part_area: "clear"|"partly_hidden"|"hidden"|"out_of_view"|null   # how much of the part's spot the camera saw
 }
 VisionStatus { enabled, camera_id, interval_s, pause_threshold, warn_threshold, last: VisionCheck | null }
 Attention {
@@ -156,7 +177,7 @@ Printer (server+printer owner):
 - `POST /jobs/current/pause` `{reason?}`, `POST /jobs/current/resume`, `POST /jobs/current/cancel` `{reason?}`
 
 Models (models owner):
-- `GET /models/search?q=&source=all|printables|thingiverse|myminifactory&limit=20` → `[SearchHit{source, id, title, author, thumbnail, url, likes, downloads, license, summary}]`
+- `GET /models/search?q=&source=all|printables|thingiverse|myminifactory|makerworld|nasa|smithsonian&limit=20` → `[SearchHit{source, id, title, author, thumbnail, url, likes, downloads, license, summary}]`
 - `GET /models/search/{source}/{id}` → detail with `files:[{index,name,size}]` and images
 - `POST /models/import` `{source, id, file_index?}` or `{url}` → Model
 - `POST /models/upload` (multipart `file`) → Model
@@ -194,6 +215,10 @@ Vision (vision owner):
 - `GET /attention` → [Attention]; `POST /attention/{id}/answer` `{action, note?, by?}` → Attention
   (resume → jobs.resume, cancel → jobs.cancel, ignore → resume and suppress the same issue kind for 10 min)
 - `GET /timelapse/{job_id}.mp4`
+
+Playground stores the assembly in printer mm, Z up. `GET /playground` returns scene, catalog and recent focus. `PUT /playground` merges fields and `DELETE /playground` clears the scene. `POST /playground/remove` takes a unique reference `ref_id`. Changes broadcast as `playground.state`.
+
+`POST /playground/contact` takes a scene `ref_id` (or `base`) and returns per-visible-part state, gap_mm, intersection_mm3 (null for open meshes, where only surface distance is known), proxies and scene. Optional direction (left/right, front/back, down/up) commits a rigid translation along the corresponding signed axis to first contact within 0.005 mm. Rotations are intrinsic XYZ degrees. The primary uses the source origin and references are centred on their bounds. Hidden parts are excluded. Unverified solids, failed sweeps and concurrent scene changes leave placement untouched.
 
 Viewer (server owner): `GET /viewer/state`; `POST /viewer/command` ViewerCommand → ViewerState; `GET /viewer/displays`.
 Commands (`cmd` → `args`): `load_model{model_id}`, `load_gcode{gcode_id}`, `live{}` (follow the active job),
@@ -255,7 +280,7 @@ models area) + `api/projects.py`; stored in `data/state/projects.json`.
 
 ```
 Project {
-  id ("p_..."), title, source: "printables"|"thingiverse"|"myminifactory"|"library", source_id | null, source_url,
+  id ("p_..."), title, source: "printables"|"thingiverse"|"myminifactory"|"makerworld"|"nasa"|"smithsonian"|"library", source_id | null, source_url,
   created_at, updated_at, notes, description (the designer's summary),
   items: [Item],
   # derived on every read:

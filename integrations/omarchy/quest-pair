@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Show a 6-digit code that pairs a Quest headset with Forge and Omarchy voice (docs/QUEST.md).
+
+Run on the Omarchy desktop. Options are passed on to `omarchy-ai-settings pair-phone`. Uses the
+settings of the installed forge tool. The tokens behind the code are never printed."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+
+def main() -> str:
+    cfg = json.loads(Path("~/.config/omarchy-ai/tools/forge/config.json").expanduser().read_text())
+    settings = shutil.which("omarchy-ai-settings")
+    if not settings and (cli := shutil.which("omarchy-ai")):        # a source install links only some commands
+        settings = str(Path(cli).resolve().with_name("omarchy-ai-settings"))
+    if not settings:
+        return "omarchy-ai-settings not found"
+    done = subprocess.run([settings, "pair-phone", *sys.argv[1:]], capture_output=True, text=True, timeout=30)
+    try:
+        pairing = json.loads(done.stdout)
+    except ValueError:
+        return "Omarchy did not issue a pairing token"
+    if "token" not in pairing and "url" not in pairing:
+        return str(pairing.get("error", "Omarchy did not issue a pairing token"))
+    token = pairing.get("token") or pairing["url"].split("token=")[1]
+    keyring = [x for pair in cfg.get("token_keyring", {}).items() for x in pair]
+    key = os.environ.get("FORGE_API_TOKEN") or subprocess.run(
+        ["secret-tool", "lookup", *keyring], capture_output=True, text=True, timeout=10).stdout.strip()
+    request = urllib.request.Request(cfg["forge_url"].rstrip("/") + "/api/quest/invite",
+                                     json.dumps({"token": token}).encode(),
+                                     {"Content-Type": "application/json", "Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as reply:
+            code = json.load(reply)["code"]
+    except urllib.error.HTTPError as e:
+        return f"Forge refused ({e.code}): " + json.loads(e.read() or b"{}").get("detail", "")
+    print(f"Code for the headset, valid for 5 minutes:  {code[:3]} {code[3:]}")
+    return ""
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

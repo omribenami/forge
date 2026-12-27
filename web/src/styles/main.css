@@ -1238,3 +1238,48 @@ body.dragging-file .drop-hint { display: flex; }
 .review-stage span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .forge.review-mode .specs, .forge.review-mode .pj-line, .forge.review-mode .kiosk-status,
 .forge.review-mode .vb-dock, .forge.review-mode .topbar { display: none !important; }
+
+/* Assembly editing stays available with the numeric inspector closed. */
+.pg-area .pg-used { gap: 6px; margin: 12px 0 16px; }
+.pg-entry { display: flex; align-items: center; min-width: 0; }
+.pg-entry .pg-part { flex: 1; min-width: 0; }
+.pg-area .pg-entry > .pg-button { color: #f4b599; font-size: 13px; min-width: 34px; }
+.pg-area .pg-entry > .pg-button[aria-label] { font-size: 20px; padding: 4px; }
+.pg-area .pg-edit-tools { display: flex; gap: 5px; }
+.pg-area .pg-edit-tools button { flex: 1; font-size: 12px; }
+.pg-area .pg-edit-tools [aria-pressed=true] { background: #133241; border-color: #99eaff; }
+.pg-fit:not(:empty) { display: grid; grid-template-columns: 40% 1fr; gap: 6px; margin-top: 12px; }
+.pg-fit .pg-button { font-size: 11px; padding: 6px 2px; }
+.pg-fit .pg-button:first-child { grid-column: 1 / -1; background: #12322f; color: #9ff8d1; }
+.pg-result { color: #a7ede6; font: 12px/1.5 var(--f-mono); overflow-wrap: anywhere; }
+.pg-result:not(:empty) { margin: 10px 0; }
+.pg-result .overlap { color: #ffa489; }
+.pg-saving .pg-fit, .pg-saving .pg-used { pointer-events: none; opacity: .6; }
+.projection:not(.editing) .pg-entry > .pg-button { display: none; }
+@media (max-width: 699px) {
+  .pg-area:not(.projection) .pg-sidebar { grid-template-columns: 38% minmax(0, 1fr); grid-template-rows: 100%; }
+  .pg-area .pg-used { margin: 0; }
+  .pg-controls { overflow-y: auto; }
+  .pg-area .pg-entry .pg-part { display: block; padding: 4px; }
+  .pg-entry .pg-part span { display: block; }
+  .pg-area .pg-edit-tools button { padding: 6px 2px; }
+}
+@media (min-width: 700px) {
+  .pg-area:not(.projection) .pg-sidebar {
+    display: flex; flex-direction: column; top: 86px; overflow: hidden;
+  }
+  .pg-area:not(.projection) .pg-used {
+    flex: none; max-height: 36%; overflow-y: auto; scrollbar-width: thin;
+  }
+  .pg-area:not(.projection) .pg-controls { overflow-y: auto; scrollbar-width: thin; }
+}
+.pg-area .pg-edit-tools button { padding-inline: 3px; }
+.pg-area button:disabled { opacity: .45; cursor: default; }
+.pg-area .pg-gallery-head .pg-shapes { width: 120px; margin-left: auto; }
+.pg-area select.inp option { background: #07131c; }
+@media (max-width: 699px) {
+  .pg-area .pg-gallery-head { gap: 6px; }
+  .pg-area .pg-gallery-head .pg-shapes { width: 83px; }
+  .pg-area .pg-gallery-head input.inp { width: 30%; }
+  .pg-area .pg-gallery-head h2 { letter-spacing: .08em; font-size: 9px; }
+}
