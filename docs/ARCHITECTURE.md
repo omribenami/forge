@@ -114,7 +114,7 @@ JobState {
   started_at, finished_at | null, paused_reason: str | null, filament_used_mm
 }
 Model {
-  id, title, source: "printables"|"thingiverse"|"myminifactory"|"url"|"upload"|"generated",
+  id, title, source: "printables"|"thingiverse"|"myminifactory"|"makerworld"|"nasa"|"smithsonian"|"url"|"upload"|"generated",
   source_url, author, license, description, created_at,
   version: int, versions: [{n, op_summary, created_at}],
   files: [{name, kind:"stl"|"3mf"|"obj"|"step"|"scad"}],
@@ -170,7 +170,7 @@ Printer (server+printer owner):
 - `POST /jobs/current/pause` `{reason?}`, `POST /jobs/current/resume`, `POST /jobs/current/cancel` `{reason?}`
 
 Models (models owner):
-- `GET /models/search?q=&source=all|printables|thingiverse|myminifactory&limit=20` → `[SearchHit{source, id, title, author, thumbnail, url, likes, downloads, license, summary}]`
+- `GET /models/search?q=&source=all|printables|thingiverse|myminifactory|makerworld|nasa|smithsonian&limit=20` → `[SearchHit{source, id, title, author, thumbnail, url, likes, downloads, license, summary}]`
 - `GET /models/search/{source}/{id}` → detail with `files:[{index,name,size}]` and images
 - `POST /models/import` `{source, id, file_index?}` or `{url}` → Model
 - `POST /models/upload` (multipart `file`) → Model
@@ -273,7 +273,7 @@ models area) + `api/projects.py`; stored in `data/state/projects.json`.
 
 ```
 Project {
-  id ("p_..."), title, source: "printables"|"thingiverse"|"myminifactory"|"library", source_id | null, source_url,
+  id ("p_..."), title, source: "printables"|"thingiverse"|"myminifactory"|"makerworld"|"nasa"|"smithsonian"|"library", source_id | null, source_url,
   created_at, updated_at, notes, description (the designer's summary),
   items: [Item],
   # derived on every read:

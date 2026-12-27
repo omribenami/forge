@@ -57,7 +57,10 @@
           "all",
           "printables",
           "thingiverse",
-          "myminifactory"
+          "myminifactory",
+          "makerworld",
+          "nasa",
+          "smithsonian"
         ],
         "description": "For search (default all), details, import and project_start: the site of the result."
       },

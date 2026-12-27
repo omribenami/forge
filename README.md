@@ -18,7 +18,7 @@ over USB, OctoPrint, or **Klipper**, which it can install and set up for you (se
 
 | | |
 |---|---|
-| **Find** | Search Printables, Thingiverse and MyMiniFactory from one box, then import with one click. |
+| **Find** | Search Printables, Thingiverse, MyMiniFactory, MakerWorld, NASA and the Smithsonian from one box, then import with one click (MakerWorld files need a browser). |
 | **Design** | Describe a part ("a wall hook for a 30 mm broom handle, 4 mm screw holes"). The AI writes the CAD (Forma or OpenSCAD) and Forge renders it. You can also upload STL or 3MF files. |
 | **Understand** | Every model is split into parts, and each part is explained: what it does and how to print it. You can explode, section, isolate and X-ray the model. |
 | **Modify** | Scale, rotate, mirror, or cut the model to fit the bed, with undo. Every change is kept as a version. |
