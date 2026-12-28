@@ -156,15 +156,16 @@ ACTIONS = {
     "explode": "pull the parts apart to see inside", "assemble": "put an exploded view back together",
     "section_on": "cut the view open", "section_off": "close the cut", "ruler_on": "let hands measure two points",
     "ruler_off": "put the ruler away", "lab_on": "a dark laboratory around the user", "lab_off": "their real room again",
-    "magnet_on": "parts stick when close", "magnet_off": "they do not",
-    "physics_on": "real physics to try things out: weight, falling, magnets in their pockets holding on to steel, gears and fidgets that spin, joints that bend",
-    "physics_try": "a physics setting or test, turns physics on by itself; value = drop, drop high, pull (how much force it holds), tilt (when it slides or tips), "
-                   "clamp, slow, normal speed, restart, magnets on, magnets off, joints on, joints off, earth, mars, moon, zero g, "
+    "magnet_on": "parts stick when close; while physics is on: magnets back into their pockets", "magnet_off": "they do not; while physics is on: magnets out",
+    "physics_on": "real physics to try things out: weight, falling, magnets in their pockets holding on to steel, gears and fidgets that spin, joints that bend. It stays on through edits, so ask for it once",
+    "physics_try": "a physics setting or test, turns physics on by itself; value = drop, drop high (1 m), drop 2 m (any height up to 5 m), "
+                   "pull (how much force it holds), tilt (when it slides or tips): these answer with the result, so tell it. steel above, steel below, no steel, steel auto: "
+                   "the plate magnets hold on to. floor down 100, floor up 50: move the transparent ground, mm. clamp (hold the part named in `part` still, again to free it), slow, normal speed, restart, magnets on, magnets off, joints on, joints off, earth, mars, moon, zero g, "
                    "or what a part is made of: pla, petg, abs, tpu, rubber, wood, steel, ferrite, n35, n42, n52",
     "physics_off": "stop it, everything returns to its place",
     "grab": "what a hand picks up; value = part, model, group or all",
     "zoom": "show everything larger or smaller by factor; no part changes size", "actual": "true size, real size, original size, life-size: everything as large as the real thing, and any resized part back to its design size",
-    "fit": "frame everything", "turn": "turn the whole scene by yaw degrees", "recenter": "bring the bench in front of the user",
+    "fit": "frame everything", "turn": "turn the whole scene by yaw degrees", "recenter": "bring the bench in front of the user, and in physics everything that fell or flew off back onto it (\"bring it back to me\"); never add a second copy for that",
     "undo": "undo", "redo": "redo", "reset": "back to the loaded layout", "save": "save the layout to Forge",
     "menu_open": "show the hand menu and pin it", "menu_close": "hide it", "exit": "leave the workshop",
 }

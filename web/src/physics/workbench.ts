@@ -18,16 +18,24 @@ export type Thing = {
 };
 export type Setup = { things: Thing[]; magnets: boolean; gravity: number;
   /** let the pieces of a model move in its joints; otherwise each model is one solid thing */
-  moving: boolean };
+  moving: boolean;
+  /** steel to hold on to: where the magnets face when nothing else is steel, over everything, under it, or none */
+  plate?: 'auto' | 'above' | 'below' | 'none';
+  /** ground, mm above where it would be; never above the lowest part */
+  floor?: number };
 /** What a test found. */
 export type Report = { test: 'drop' | 'pull' | 'tilt'; done: boolean; id: string;
   /** newtons, degrees or joules */
-  value: number; how?: 'slides' | 'tips' | 'holds'; load?: number | null };
+  value: number; how?: 'slides' | 'tips' | 'holds'; load?: number | null;
+  /** it came apart */
+  broke?: boolean };
 export type Plate = { position: number[]; quaternion: Turn; size: [number, number, number] };
 /** What was found and added, for display. Magnet positions are in the frame of their thing. */
 export type Built = {
   magnets: { id: string; group: number; position: number[]; quaternion: Turn; size: [number, number, number]; round: boolean }[];
-  plate?: Plate; floor: number; gears: { id: string; pieces: number[]; teeth: { sun: number; planet: number; ring: number } }[];
+  plate?: Plate; floor: number;
+  /** the highest the ground can be, and where it is by itself */
+  low: number; base: number; gears: { id: string; pieces: number[]; teeth: { sun: number; planet: number; ring: number } }[];
   /** pieces that move on their own; each group is one solid */
   links: { id: string; groups: number[][]; kinds: string[] }[];
   joints: { id: string; joints: Joint[] }[];
@@ -38,6 +46,8 @@ export type State = {
   id: string; position: number[]; quaternion: Turn;
   /** motion of each gear or link group inside its thing, as 4×4 matrices */
   inner?: number[][]; rpm: number;
+  /** `inner` now has one matrix for every single piece */
+  loose?: boolean;
   /** hardest hit, J, and as a share of what the print should take */
   hitJ: number; load: number | null;
   grams: number;
@@ -54,6 +64,7 @@ export type Act =
   | { do: 'gravity'; g: number }
   | { do: 'clamp'; id: string; piece: number; on: boolean }
   | { do: 'pace'; pace: number }
+  | { do: 'floor'; mm: number }
   | { do: 'drop'; mm: number }
   | { do: 'pull'; id: string; piece: number }
   | { do: 'tilt' }
@@ -85,8 +96,8 @@ export class Workbench {
   private things: { thing: Thing; groups: { id: string; pieces: number[] }[]; off?: THREE.Vector3; magnets: string[]; pieces: number[]; holding: boolean; on: string[] }[];
   private next = 0;
 
-  constructor(R: typeof RAPIER, { things, magnets, gravity, moving }: Setup) {
-    const parts: SimPart[] = [], built: Built = this.built = { magnets: [], floor: 0, gears: [], links: [], joints: [], crossing: [] }, links: Link[] = [];
+  constructor(R: typeof RAPIER, { things, magnets, gravity, moving, plate = 'auto', floor = 0 }: Setup) {
+    const parts: SimPart[] = [], built: Built = this.built = { magnets: [], floor: 0, low: 0, base: 0, gears: [], links: [], joints: [], crossing: [] }, links: Link[] = [];
     this.g = gravity;
     const box = new THREE.Box3(), found: { thing: Thing; pocket: Pocket }[] = [];
     this.things = things.map((thing) => {
@@ -128,7 +139,8 @@ export class Workbench {
       return { thing, groups, off, magnets: mine, pieces: gears?.members.map((m) => m.index) || [], holding: false, on: [] };
     });
     // Magnets need something to hold on to. Without steel in the scene, a plate waits where they face.
-    const hanging = found.length > 0 && !things.some((t) => MATERIALS[t.physics.material]?.iron);
+    built.low = box.min.z;
+    const hanging = plate === 'auto' && found.length > 0 && !things.some((t) => MATERIALS[t.physics.material]?.iron);
     if (hanging) {
       const { thing, pocket } = found[0], q = quat(thing.quaternion).multiply(pocket.quaternion), mine = found.filter((f) => f.thing === thing);
       // Seen from the magnets: x and y across the plate, z back into the model.
@@ -156,8 +168,23 @@ export class Workbench {
       // Room below for whatever hangs there.
       if (out.z > 0.5) box.min.z -= 90;
     }
-    built.floor = box.min.z;
+    if (plate === 'above' || plate === 'below') {
+      const up = plate === 'above', faces = found.some(({ thing, pocket }) => pocket.open.clone().applyQuaternion(quat(thing.quaternion)).z * (up ? 1 : -1) > 0.7);
+      const size: [number, number, number] = [box.max.x - box.min.x + 80, box.max.y - box.min.y + 80, PLATE], at = box.getCenter(new V());
+      // Within reach of magnets that face it; otherwise with room to bring a model up to it by hand.
+      at.z = up ? box.max.z + (faces ? 0 : 80) + PLATE / 2 : box.min.z - PLATE / 2;
+      built.plate = { position: at.toArray(), quaternion: [0, 0, 0, 1], size };
+      const geo = new THREE.BoxGeometry(...size);
+      parts.push({ id: FLOOR, position: at, quaternion: new Q(), shape: { kind: 'box', size: [...size] },
+        solids: [{ vertices: new Float32Array(geo.attributes.position.array), indices: new Uint32Array(geo.index!.array) }],
+        physics: { material: 'steel', held: true, glued_to: null, flip: false } });
+      if (up && faces) box.min.z -= 90;
+      if (!up) { box.min.z -= PLATE; built.low -= PLATE; }
+    }
+    built.base = box.min.z;
+    built.floor = Math.min(built.low, built.base + floor);
     this.sim = new Sim(R, parts, built.floor, 160, 40, links);
+    this.sim.fragile = true;
     this.sim.gravity(gravity, 0);
     built.crossing = this.sim.overlaps.filter((pair) => !pair.some((id) => id.includes('#'))) as [string, string][];
   }
@@ -182,7 +209,8 @@ export class Workbench {
     else if (a.do === 'release') sim.release(a.hand);
     else if (a.do === 'touch') sim.touch(a.hand, a.point && vec(a.point), a.seconds);
     else if (a.do === 'gravity') sim.gravity(this.g = a.g, 0);
-    else if (a.do === 'clamp') sim.clamp(this.solid(a.id, a.piece), a.on);
+    else if (a.do === 'clamp') sim.clamp(this.solid(a.id, a.piece), a.on, this.things.some((t) => t.thing.id === a.id && t.pieces.includes(a.piece)));
+    else if (a.do === 'floor') sim.level(this.built.floor = Math.min(this.built.low, a.mm));
     else if (a.do === 'pace') this.pace = a.pace;
     else {
       const start = (test: Report['test'], id = '') => { this.test = { report: { test, done: false, id, value: 0 }, from: sim.time, deg: 0 }; };
@@ -218,7 +246,7 @@ export class Workbench {
     if (r.test === 'drop') {
       for (const { g, t } of all) {
         const s = sim.reading(g.id)!;
-        if (s.hitJ > r.value) { r.value = s.hitJ; r.id = t.thing.id; r.load = s.load; }
+        if (s.hitJ > r.value) { r.value = s.hitJ; r.id = t.thing.id; r.load = s.load; r.broke = !!sim.pieces(g.id); }
       }
       r.done = passed > 0.6 && (passed > 4 || !all.some(({ g }) => sim.reading(g.id)!.moving));
       return;
@@ -273,7 +301,12 @@ export class Workbench {
         const inverse = new THREE.Matrix4().compose(p, q, new V(1, 1, 1)).invert(), at = new V(), turn = new Q();
         inner = groups.map((o) => { sim.pose(o.id, at, turn); return inverse.clone().multiply(new THREE.Matrix4().compose(at, turn, new V(1, 1, 1))).toArray(); });
       }
-      return { id: thing.id, position: p.toArray(), quaternion: q.toArray() as Turn, inner, rpm: g?.rpm || 0, hitJ: worst.hitJ, load: worst.load,
+      const parted = groups.map((o) => sim.pieces(o.id)), loose = parted.some(Boolean);
+      if (loose) {
+        const all = groups.map((_, i) => (groups.length > 1 ? new THREE.Matrix4().fromArray(inner![i]) : new THREE.Matrix4()));
+        inner = thing.solids.map((_, i) => { const k = groups.findIndex((o) => o.pieces.includes(i)), own = parted[k]; return (own ? all[k].clone().multiply(own[groups[k].pieces.indexOf(i)]) : all[k]).toArray(); });
+      }
+      return { id: thing.id, loose, position: p.toArray(), quaternion: q.toArray() as Turn, inner, rpm: g?.rpm || 0, hitJ: worst.hitJ, load: worst.load,
         grams: all.reduce((s, r) => s + r.grams, 0) + magnets.reduce((s, id) => s + sim.reading(id)!.grams, 0),
         magnetN: magnets.reduce((s, id) => s + sim.reading(id)!.magnetN, 0), holding, moving: all.some((r) => r.moving), on: on.map((id) => (id === FLOOR ? 'steel' : id)) };
     });

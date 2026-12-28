@@ -159,11 +159,52 @@ try {
   console.log('arm hangs', down.toArray().map((v) => v.toFixed(2)).join()); assert(down.y < -.97, 'the free arm hangs straight down');
   assert(Math.abs(new T.Vector3().applyMatrix4(swung).length()) < .5, 'the pin holds it');
   near(bench.state()[0].grams, 10, .001, 'links share the weight, g');
+  // A joint stops at its limits, and what is held does not fly off when the fingers open and the tracking jumps.
+  const bars = [0, 1, 2, 3].map((i) => ({ id: 'b' + i, position: new T.Vector3(i * 30, 0, 200), quaternion: new T.Quaternion(), shape: { kind: 'box', size: [28, 10, 8] },
+    solids: [solid(new T.BoxGeometry(28, 10, 8))], physics: { material: 'pla', held: false, glued_to: null, flip: false } }));
+  const tail = new Sim(RAPIER, bars, 0, 160, 40, [0, 1, 2].map((i) => ({ a: 'b' + i, b: 'b' + (i + 1), kind: 'hinge', at: new T.Vector3(15, 0, 0), axis: new T.Vector3(0, 1, 0), limits: [-.35, .35] })));
+  const pose = (id) => { const p = new T.Vector3(), q = new T.Quaternion(); tail.pose(id, p, q); return { p, q }; };
+  const still = new T.Quaternion(); let bend = 0, stir = 0;
+  tail.grab('b0', new T.Vector3(0, 0, 200), 'left', still);
+  for (let i = 0; i < 480; i++) {
+    tail.pullTo(new T.Vector3(0, 0, 200), 'left', still);
+    const was = pose('b3').p; tail.step();
+    for (let k = 0; k < 3; k++) bend = Math.max(bend, pose('b' + k).q.angleTo(pose('b' + (k + 1)).q));
+    if (i > 320) stir = Math.max(stir, pose('b3').p.distanceTo(was) / tail.dt);
+  }
+  console.log('tail bends', T.MathUtils.radToDeg(bend).toFixed(0) + '°', 'stirs', stir.toFixed(1), 'mm/s in a still hand');
+  assert(bend < .45, 'hinges stop at 20 degrees'); assert(stir < 5, 'hangs still');
+  for (let i = 0; i < 4; i++) { tail.pullTo(new T.Vector3(0, 300, 200), 'left', still); tail.step(); }
+  const left = pose('b0').p; tail.release('left');
+  for (let i = 0; i < 480; i++) tail.step();
+  const went = Math.hypot(pose('b0').p.x - left.x, pose('b0').p.y - left.y);
+  console.log('let go during a tracking jump: went', went.toFixed(0), 'mm'); assert(went < 120, 'drops where it was let go');
   // Tests that end by themselves.
   const cube = (material) => new Workbench(RAPIER, { things: [{ id: 'c', position: [0, 0, 15], quaternion: [0, 0, 0, 1], solids: [solid(new T.BoxGeometry(30, 30, 30))], physics: { material, held: false, glued_to: null, flip: false } }], magnets: true, gravity: 1, moving: true });
   const c = cube('pla'); c.act({ do: 'tilt' }); live(5, c);
   console.log('tilt', JSON.stringify(c.report)); assert(c.report.done && c.report.how === 'slides'); near(c.report.value, 21.8, .08, 'slides at, degrees');
   c.act({ do: 'drop', mm: 250 }); live(5, c);
   near(c.report.value, .0335 * 9.81 * .25, .3, 'drop, J'); assert(c.report.done && c.report.load > 0);
+  // The ground moves, and carries what lies on it.
+  const high = () => c.state()[0].position[2];
+  c.act({ do: 'reset' }); live(1, c); c.act({ do: 'floor', mm: -100 }); live(2, c); near(high(), -85, .01, 'on lower ground, mm');
+  c.act({ do: 'floor', mm: -40 }); live(1, c); near(high(), -25, .02, 'carried up, mm');
+  c.act({ do: 'floor', mm: 50 }); live(1, c); near(high(), 15, .04, 'never above the lowest part, mm');
+  // Falls are not slowed: three times the height, three times the energy.
+  const falls = [1000, 3000].map((mm) => { c.act({ do: 'reset' }); c.act({ do: 'drop', mm }); live(5, c); return c.report.value; });
+  near(falls[1] / falls[0], 3, .2, 'energy of 3 m against 1 m');
+  // Several pieces come apart when hit too hard, stay on the ground, and are whole again after a restart.
+  const pair = (mm) => { const b = new Workbench(RAPIER, { things: [{ id: 'p', grams: 2000, position: [0, 0, 20], quaternion: [0, 0, 0, 1], solids: [solid(new T.BoxGeometry(40, 40, 40)), solid(new T.BoxGeometry(20, 20, 20).translate(30, 0, 0))],
+    physics: { material: 'pla', held: false, glued_to: null, flip: false } }], magnets: true, gravity: 1, moving: false }); b.act({ do: 'drop', mm }); live(4, b); return b; };
+  const soft = pair(20), hard = pair(2000), [broken] = hard.state();
+  console.log('2 cm', JSON.stringify(soft.report), '2 m', JSON.stringify(hard.report));
+  assert(!soft.report.broke && !soft.state()[0].loose); assert(hard.report.broke && hard.report.done && broken.loose && broken.inner.length === 2);
+  const spot = (m) => new T.Vector3().setFromMatrixPosition(new T.Matrix4().compose(new T.Vector3(...broken.position), new T.Quaternion(...broken.quaternion), new T.Vector3(1, 1, 1)).multiply(new T.Matrix4().fromArray(m)));
+  for (const m of broken.inner) assert(spot(m).length() < 600, 'pieces stay near');
+  hard.act({ do: 'reset' }); live(1, hard); assert(!hard.state()[0].loose); near(hard.state()[0].position[2], 20, .02, 'whole again, mm');
+  // Steel where it is asked for.
+  const plated = (plate) => new Workbench(RAPIER, { things: [{ id: 'c', position: [0, 0, 15], quaternion: [0, 0, 0, 1], solids: [solid(new T.BoxGeometry(30, 30, 30))], physics: { material: 'pla', held: false, glued_to: null, flip: false } }], magnets: true, gravity: 1, moving: true, plate });
+  assert(!plated('auto').built.plate && !plated('none').built.plate); assert(plated('above').built.plate.position[2] > 100);
+  const under = plated('below'); live(1, under); assert.deepEqual(under.state()[0].on, ['steel']);
   console.log('PASS: physics');
 } finally { await server.close(); }

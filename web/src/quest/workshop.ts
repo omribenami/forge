@@ -25,7 +25,7 @@ const V = T.Vector3;
 const mm = (v: T.Vector3) => v.toArray().map(x => +((x * 1000).toFixed(2)));
 const xyz = ([x,y,z]: number[]) => new V(x, z, -y);
 const clock = (s: number) => Math.floor(s / 3600) + 'h ' + String(Math.floor(s / 60) % 60).padStart(2, '0') + 'm';
-type Menu = 'root' | 'scenes' | 'view' | 'object' | 'tests' | 'material';
+type Menu = 'root' | 'scenes' | 'view' | 'object' | 'tests' | 'material' | 'surfaces';
 const gravities: [string, number][] = [['Earth', 1], ['Mars', .38], ['Moon', .165], ['Zero g', 0]];
 // Where the user keeps the dial and the gallery, relative to the bench.
 const KEEP = 'forge.quest.places';
@@ -76,7 +76,12 @@ export class Workshop implements Host {
   measuring = false;
   /** Running while the physics mode is on. The layout comes back when it ends. */
   physics?: Physics;
-  private world: World = { magnets: true, moving: true, gravity: 1, materials: new Map() };
+  private world: World = { magnets: true, moving: true, gravity: 1, materials: new Map(), plate: 'auto', floor: 0 };
+  /** An edit needs the layout, so physics pauses for it and goes on by itself afterwards, from this moment. */
+  private again = 0;
+  /** What the running test found, in words. */
+  private verdict?: { found: Promise<string>; tell: (what: string) => void };
+  private added?: { id: string; at: number; done: Promise<void> };
   private heard = 0;
   private parked?: Content;
   private busy = false;
@@ -131,7 +136,7 @@ export class Workshop implements Host {
 
   async open(stage: Stage, id?: string, gcode?: string) {
     await this.run(async () => {
-      this.leavePhysics();
+      this.pausePhysics();
       const current = this.content;
       const from = this.parked || current;
       // Plate, slices and Model show what is selected, else the primary.
@@ -167,7 +172,7 @@ export class Workshop implements Host {
   private async add(id: string, at?: T.Vector3) {
     const c = this.content;
     if (!c.editable) throw new Error('Open Model or Playground first');
-    this.leavePhysics();
+    this.pausePhysics();
     await this.run(async () => {
       const { parts, owner } = await loadParts(id, { id: 'q' + Date.now().toString(36) });
       if (this.closed || c !== this.content) { for (const p of parts) p.dispose(); return; }
@@ -309,6 +314,7 @@ export class Workshop implements Host {
     this.clearRuler();
     this.crossing = undefined;
     if (c.spread.size) c.explode(false);
+    this.again = 0;
     const p = this.physics = new Physics(c, this.world);
     this.tell('Preparing physics…', 60);
     p.onerror = why => { if (this.physics === p) { this.leavePhysics(); this.refuse('Physics stopped: ' + why); } };
@@ -324,7 +330,7 @@ export class Workshop implements Host {
       this.sparks.burst(at, kind === 'snap' ? 34 : 10, .16, kind === 'snap' ? 0x6dffd0 : 0xffbd65);
     };
     p.onreport = r => {
-      const name = c.owners.get(r.id)?.title || r.id, share = r.load == null ? '' : r.load > 1 ? ', more than it should take. It may crack' : `, ${(r.load * 100).toFixed(0)}% of what it should take`;
+      const heard = this.verdict, name = c.owners.get(r.id)?.title || r.id, share = r.load == null ? '' : r.load > 1 ? ', more than it should take. It may crack' : `, ${(r.load * 100).toFixed(0)}% of what it should take`;
       this.touched = performance.now();
       if (!r.done) {
         if (r.test === 'tilt') this.tell(`Leaning the ground  /  ${r.value.toFixed(0)}°`, 3);
@@ -332,9 +338,10 @@ export class Workshop implements Host {
         return;
       }
       this.sound.play('snap');
-      this.tell(r.test === 'tilt' ? r.how === 'holds' ? 'Nothing moves  /  Even at 80°' : `${name} ${r.how}  /  At ${r.value.toFixed(0)}°`
+      this.tell(r.broke ? `${name} comes apart  /  ${r.value.toFixed(1)} J, more than it should take. Restart mends it` : r.test === 'tilt' ? r.how === 'holds' ? 'Nothing moves  /  Even at 80°' : `${name} ${r.how}  /  At ${r.value.toFixed(0)}°`
         : r.test === 'pull' ? r.how === 'holds' ? `${name} holds  /  Over ${r.value.toFixed(0)} N` : r.value < .5 ? `${name} is loose  /  Nothing holds it but its weight` : `${name} lets go  /  At about ${r.value.toFixed(r.value < 10 ? 1 : 0)} N, ${(r.value / 9.81).toFixed(r.value < 98 ? 1 : 0)} kg`
-          : r.value < .001 ? 'A soft landing  /  No hit worth measuring' : `Hardest hit: ${name}  /  ${r.value.toFixed(2)} J${share}`, 12);
+          : r.value < .001 ? 'A soft landing  /  No hit worth measuring' : `Hardest hit: ${name}  /  ${r.value.toFixed(2)} J${share}`, 15);
+      heard?.tell(this.note);
     };
     p.onready = () => {
       const { gears, links, magnets, crossing } = p.built!, name = (id: string) => c.owners.get(id)?.title || id;
@@ -342,7 +349,7 @@ export class Workshop implements Host {
       this.touched = performance.now();
       this.tell(crossing.length ? `${name(crossing[0][0])} and ${name(crossing[0][1])} overlap  /  They will push apart`
         : gears.length ? 'Physics on  /  Flick a gear with a fingertip, or pinch and swipe it'
-          : magnets.length ? `Physics on  /  ${magnets.length} magnets ${magnets[0].size.join(' × ')} mm in ${name(magnets[0].id)}. Pull it off the steel`
+          : magnets.length ? `Physics on  /  ${magnets.length} magnets ${magnets[0].size.join(' × ')} mm put into the pockets of ${name(magnets[0].id)}`
             : links.length ? `Physics on  /  ${name(links[0].id)} moves in ${links[0].kinds.length} joint${links[0].kinds.length === 1 ? '' : 's'}. Pick it up by one part`
               : 'Physics on  /  Pick up, drop and throw', 9);
     };
@@ -352,8 +359,27 @@ export class Workshop implements Host {
     if (!p) return;
     this.hands.cancel();
     this.physics = undefined;
-    if (['tests', 'material'].includes(this.menu)) this.menu = 'root';
+    this.verdict?.tell('');
+    this.verdict = undefined;
+    if (['tests', 'material', 'surfaces'].includes(this.menu)) this.menu = 'root';
     p.dispose();
+  }
+  private pausePhysics() {
+    if (this.physics) this.again = performance.now() + 700;
+    this.leavePhysics();
+  }
+  /** For good: the next run starts with magnets in place again. */
+  private stopPhysics() {
+    this.again = 0;
+    this.world.magnets = true;
+    this.leavePhysics();
+  }
+  private resume(now: number) {
+    if (!this.again || this.closed) return;
+    if (this.busy || this.hands.busy) { this.again = Math.max(this.again, now + 700); return; }
+    if (now < this.again) return;
+    this.again = 0;
+    if (this.content.editable && this.content.parts.length) this.task(async () => this.enterPhysics())();
   }
   /** One setting or test by name, for the dial and for Omarchy. */
   private tryOut(what: string, piece?: Piece): string {
@@ -371,19 +397,46 @@ export class Workshop implements Host {
       this.enterPhysics();
       return `${this.content.label(p)} is now ${MATERIALS[stuff].label}`;
     }
+    const surface = ({ 'steel above': 'above', 'steel below': 'below', 'no steel': 'none', 'steel auto': 'auto' } as const)[wish];
+    if (surface) {
+      world.plate = surface;
+      this.enterPhysics();
+      return surface === 'none' ? 'no steel plate' : surface === 'auto' ? 'the steel plate is where the magnets face' : `a steel plate is ${surface} the models`;
+    }
+    const level = /^floor (up|down)(?: (\d+))?/.exec(wish);
+    if (level) {
+      const by = Math.min(2000, +(level[2] || 50)) * (level[1] === 'up' ? 1 : -1), was = on.built?.floor;
+      on.moveFloor(by);
+      const stuck = by > 0 && on.built && on.built.floor === was;
+      this.tell(stuck ? 'The ground is as high as it goes  /  It touches the lowest part' : `Ground ${by > 0 ? 'up' : 'down'}  /  ${Math.abs(by)} mm`);
+      return stuck ? 'the ground cannot go higher: it touches the lowest part' : `the ground is ${Math.abs(by)} mm ${by > 0 ? 'higher' : 'lower'}`;
+    }
     this.hands.cancel();
+    const test = () => { this.verdict?.tell(''); let tell = (_: string) => {}; this.verdict = { found: new Promise(r => { tell = r; }), tell }; };
+    const fall = /^drop(?: high|(?: from)? (\d+(?:\.\d+)?) ?(m|cm)?)?$/.exec(wish);
+    if (fall) {
+      const cm = Math.min(500, fall[1] ? +fall[1] * (fall[2] === 'm' ? 100 : 1) : wish === 'drop high' ? 100 : 25), far = cm < 100 ? cm + ' cm' : cm / 100 + ' m';
+      test();
+      on.drop(cm * 10);
+      this.tell('Dropped from ' + far);
+      return 'dropped from ' + far;
+    }
     switch (wish) {
       case 'restart': on.restart(); this.tell('Back to the start'); return 'everything is back at the start';
-      case 'drop': on.drop(250); this.tell('Dropped from 25 cm'); return 'dropped from 25 cm; the result appears in the workshop';
-      case 'drop high': on.drop(1000); this.tell('Dropped from 1 m'); return 'dropped from 1 m; the result appears in the workshop';
-      case 'pull': on.pull(one()); return 'pulling harder and harder until it lets go; the result appears in the workshop';
-      case 'tilt': on.tilt(); return 'leaning the ground until something moves; the result appears in the workshop';
-      case 'clamp': { const p = one(); on.clamp(p); return on.isClamped(p) ? 'clamped where it is' : 'free again'; }
+      case 'pull': { const p = one(); test(); on.pull(p); return 'pulled harder and harder'; }
+      case 'tilt': test(); on.tilt(); return 'leaned the ground'; 
+      case 'clamp': {
+        const p = one(), own = on.part(p), gear = on.isGear(p), what = own.length > 1 || this.content.parts.filter(q => q.owner === p.owner).length === 1 ? this.content.label(p) : p.name;
+        on.clamp(p);
+        const held = on.isClamped(p);
+        this.tell(held ? `${what} is clamped  /  ${gear ? 'The whole drive stands still' : 'The amber frame stays where it is'}` : what + ' is free again');
+        return held ? `${what} is clamped where it is, shown by an amber frame` + (gear ? '; that stops all the gears' : on.hasGears(p) ? '; its gears still turn' : '') : what + ' is free again';
+      }
       case 'slow': case 'normal speed': on.setPace(wish === 'slow' ? .2 : 1); return wish === 'slow' ? 'slow motion, a fifth of real speed' : 'real speed';
       case 'magnets on': case 'magnets off': world.magnets = wish === 'magnets on'; this.enterPhysics(); return wish;
       case 'joints on': case 'joints off': world.moving = wish === 'joints on'; this.enterPhysics(); return wish;
     }
-    throw new Error('Physics can try: drop, drop high, pull, tilt, clamp, slow, normal speed, restart, magnets on or off, joints on or off, '
+    throw new Error('Physics can try: drop, drop high, pull, tilt, clamp, slow, normal speed, restart, drop 2 m (up to 5 m), magnets on or off, steel above, steel below, no steel, steel auto, floor up or down (mm), joints on or off, '
       + gravities.map(([n]) => n.toLowerCase()).join(', ') + ', or a material: ' + Object.keys(MATERIALS).join(', '));
   }
 
@@ -477,7 +530,7 @@ export class Workshop implements Host {
   }
 
   private discard(parts: Piece[], speed?: T.Vector3) {
-    this.leavePhysics();
+    this.pausePhysics();
     const c = this.content;
     if (!parts.length) return;
     const [first] = parts, name = c.stage === 'Playground' ? c.label(first) : first.name;
@@ -495,13 +548,13 @@ export class Workshop implements Host {
     this.syncing = this.syncing.then(() => c.sync()).catch(e => this.refuse('Forge was not updated: ' + errText(e)));
   }
   private step(back: boolean) {
-    this.leavePhysics();
+    this.pausePhysics();
     if (!this.content.undo(back)) { this.tell(back ? 'Nothing to undo' : 'Nothing to redo'); return; }
     this.crossing = undefined;
     this.touched = performance.now();
     this.sync();
   }
-  private edit(fn: () => void) { this.leavePhysics(); this.content.checkpoint(); fn(); this.touched = performance.now(); }
+  private edit(fn: () => void) { this.pausePhysics(); this.content.checkpoint(); fn(); this.touched = performance.now(); }
 
   // Exact collision checks run in a worker, so dense or touching meshes cannot stall the headset.
   private async inspectClash(parts: Piece[]) {
@@ -543,7 +596,7 @@ export class Workshop implements Host {
   }
 
   private async save() {
-    this.leavePhysics();
+    this.pausePhysics();
     const c = this.content;
     await this.syncing;
     const loose = await c.save();
@@ -582,6 +635,7 @@ export class Workshop implements Host {
         + (this.tray.pointed?.found ? ` Pointing at number ${this.tray.pointed.found.n}, "${this.tray.pointed.title}".` : '')
         : this.tray.open ? `${this.gaze.gallery ? 'Looking at the gallery' : 'The gallery is open'}, showing: ${this.tray.view.map(m => m.title).join(', ') || 'nothing yet'} (${store.models.value.length} models in all).` : 'The gallery is closed.',
       `Style ${c.style}${this.section !== null ? ', cut open' : ''}${c.spread.size ? ', exploded' : ''}${c.isolated ? ', one part isolated' : ''}, magnet ${this.hands.magnet ? 'on' : 'off'}, a hand picks up: ${c.grip}.`,
+      this.physics ? this.physics.summary() : '',
       this.crossing ? `Overlapping now: ${this.crossing.map(name).join(' and ')}.` : '',
       this.ruler.points.length === 2 ? `The user's ruler reads ${this.distance()}.` : '',
       c.path ? '' : this.sizeText(), c.dirty ? 'Unsaved changes.' : '', c.path ? `Slice layer ${c.path.layerIndex + 1}.` : '',
@@ -598,7 +652,7 @@ export class Workshop implements Host {
     if (!this.voice.live || this.busy || now < told.at) return;
     told.at = now + 400;
     const focus = this.focusText();
-    const scene = this.hands.busy ? told.scene : [c.stage, c.title, c.path?.meta.id, ...c.parts.map(p => { const t = c.target(p);
+    const scene = this.hands.busy || this.physics ? told.scene : [c.stage, c.title, c.path?.meta.id, ...c.parts.map(p => { const t = c.target(p);
       return p.key + p.visible + [...t.position, ...t.quaternion, t.scale.x].map(v => v.toFixed(3)); })].join();
     if (scene !== told.scene) {
       told.scene = scene;
@@ -620,7 +674,7 @@ export class Workshop implements Host {
     const c = this.content, now = () => '\nNow: ' + this.focusText();
     if (r.action === 'status') return this.sceneText();
     if (r.action === 'look') {
-      if (this.busy) throw new Error('Wait for loading');
+      await this.idle();
       const jpeg = this.capture(), scene = await this.sceneText();
       const { seen } = await api.post<{ seen: string }>('/api/quest/look', { jpeg, question: r.question?.slice(0, 600), scene: scene.slice(0, 12000) })
         .catch(e => ({ seen: 'The picture could not be examined (' + errText(e) + '). Go by the measurements.' }));
@@ -641,17 +695,39 @@ export class Workshop implements Host {
     return 'Done' + (said ? ': ' + said : '') + (moved ? '.\n' + await this.sceneText() : '.' + now());
   }
 
+  /** A model may still be on its way in: wait for it, rather than have her ask again and again. */
+  private async idle() {
+    for (const end = performance.now() + 20000; this.busy && !this.closed && performance.now() < end;) await new Promise(r => setTimeout(r, 100));
+    if (this.busy) throw new Error('A model is still loading. Try again in a moment');
+  }
+  /** Asked twice within moments, one model is meant: an interrupted request goes on here and is then repeated. */
+  private async addOnce(id: string): Promise<string | undefined> {
+    const last = this.added;
+    if (last?.id === id && performance.now() - last.at < 15000 && await last.done.then(() => this.content.parts.some(p => p.modelId === id), () => false))
+      return 'it is already on the bench from a moment ago. For a second one use duplicate';
+    await this.idle();
+    const done = this.add(id), mine = this.added = { id, at: Infinity, done };
+    await done;
+    mine.at = performance.now();
+  }
+
   async command(r: Request): Promise<object> {
-    const c = this.content;
     if (r.action === 'status') return this.status();
     if (r.action === 'look' || r.action === 'gap') return { said: await this.order(r) };
     if (r.action === 'search') return { ...this.status(), said: await this.search(r.query || r.model || '') };
-    if (this.busy) throw new Error('Wait for loading');
+    if (r.action !== 'add') await this.idle();
+    const c = this.content;
     if (r.action === 'inspect') {
       this.tell('Omarchy requested a view of the virtual workspace');
       return { ...this.status(), jpeg: this.capture() };
     }
+    if (r.action === 'physics_try') this.verdict = undefined;
     let said = this.arrange(r);
+    if (r.action === 'physics_try' && this.verdict) {
+      const { found } = this.verdict, result = await Promise.race([found, new Promise<string>(done => setTimeout(done, 15000, ''))]);
+      this.verdict = undefined;
+      said += result ? '. Result: ' + result : '; no result yet, it appears in the workshop';
+    }
     if (said === undefined) {
       // "Throw this away" with the part in hand: she takes it from the hand.
       if (r.action === 'discard' && this.hands.busy) {
@@ -679,10 +755,10 @@ export class Workshop implements Host {
         tray.show(m.id);
         return `"${m.title}" is in view`;
       }
-      case 'physics_on': this.enterPhysics(); return 'physics is on: things have weight, magnets pull and gears turn; any edit ends it and the layout comes back';
+      case 'physics_on': if (this.physics) return 'physics was on already and goes on'; this.enterPhysics(); return 'physics is on: things have weight, magnets pull and gears turn. It goes on after edits until it is stopped';
       case 'physics_try': return this.tryOut(r.value || '', r.part ? this.meant(r.part)[0] : undefined);
-      case 'physics_off': this.leavePhysics(); return 'physics is off, the layout is as it was before';
-      case 'magnet_on': case 'magnet_off': this.magnet(r.action === 'magnet_on'); return '';
+      case 'physics_off': this.stopPhysics(); return 'physics is off, the layout is as it was before';
+      case 'magnet_on': case 'magnet_off': if (this.physics) return this.tryOut(r.action === 'magnet_on' ? 'magnets on' : 'magnets off'); this.magnet(r.action === 'magnet_on'); return '';
       case 'style': {
         const wish = (r.value || '').toLowerCase();
         const style: Style | undefined = /holo|blue|wire/.test(wish) ? 'Blueprint' : /trans|ray/.test(wish) ? 'X-ray' : styles.find(x => x.toLowerCase().replace(/\W/g, '') === wish.replace(/\W/g, ''));
@@ -706,7 +782,12 @@ export class Workshop implements Host {
         this.pin(true);
         return 'the menu is pinned in front of the user';
       case 'menu_close': this.pin(false); return 'the menu is hidden; the open left palm shows it';
-      case 'recenter': this.recenter(); return '';
+      case 'recenter':
+        this.recenter();
+        if (!this.physics) return '';
+        this.hands.cancel();
+        this.physics.restart();
+        return 'the bench is in front of the user and everything is back on it';
       case 'show_all': c.focus(c.selected); return '';
       case 'exit': setTimeout(this.exit, 2500); return '';
     }
@@ -728,7 +809,7 @@ export class Workshop implements Host {
 
   private async alter(r: Request): Promise<string | undefined> {
     const c = this.content, stage = stages.find(s => s.toLowerCase() === r.action);
-    if (r.action !== 'select') this.leavePhysics();
+    if (r.action !== 'select' && r.action !== 'add') this.pausePhysics();
     if (stage) {
       const wish = r.model || r.query;
       if (wish) await this.models();
@@ -774,12 +855,12 @@ export class Workshop implements Host {
         if (!r.model_id && !wish) throw new Error('Need model: its name');
         if (wish) await this.models();
         if (!c.editable) await this.open('Playground');
-        await this.add(r.model_id || findModel(wish!).id);
-        return;
+        return this.addOnce(r.model_id || findModel(wish!).id);
       }
       case 'pick': {
         const list = this.found;
-        if (!list) throw new Error('Nothing has been searched for. Call search first');
+        if (!list && r.model) return this.addOnce(findModel(r.model).id);
+        if (!list) throw new Error('Nothing has been searched for. Call search first, or add for a library model');
         const m = r.index ? list[r.index - 1] : r.model ? choose(r.model, list, x => x.title, 'found model') : this.tray.pointed;
         if (!m?.found) throw new Error(r.index ? `There are ${list.length} found models` : 'Which one? Give its number');
         const id = await this.fetch(m.found);
@@ -960,11 +1041,12 @@ export class Workshop implements Host {
 
     if (this.physics) {
       const on = this.physics, { world } = this, go = (what: string) => () => { try { this.tryOut(what); } catch (e) { this.refuse(errText(e)); } };
-      const stop: Item = { icon: 'physics', label: 'Stop', on: true, act: () => { this.leavePhysics(); this.tell('Physics off  /  Everything is back where it was'); } };
+      const stop: Item = { icon: 'physics', label: 'Stop', on: true, act: () => { this.stopPhysics(); this.tell('Physics off  /  Everything is back where it was'); } };
       const up: Item = { icon: 'prev', label: 'Back', act: to('root') }, now = gravities.findIndex(([, v]) => v === world.gravity);
       if (this.menu === 'tests') return ['Tests', [
         { icon: 'drop', label: 'Drop 25 cm', act: go('drop') },
         { icon: 'drop', label: 'Drop 1 m', act: go('drop high') },
+        { icon: 'drop', label: 'Drop 2 m', act: go('drop 2 m') },
         { icon: 'pull', label: 'Pull off', act: go('pull') },
         { icon: 'tilt', label: 'Tilt', act: go('tilt') },
         { icon: 'slow', label: on.pace < 1 ? 'Slow motion' : 'Real speed', on: on.pace < 1, act: go(on.pace < 1 ? 'normal speed' : 'slow') },
@@ -972,13 +1054,22 @@ export class Workshop implements Host {
       ], up];
       if (this.menu === 'material') return [p ? c.label(p) : 'Material', ['pla', 'petg', 'abs', 'tpu', 'rubber', 'wood', 'steel', 'n42'].map((m): Item => (
         { icon: m === 'n42' ? 'magnet' : 'material', label: MATERIALS[m].label.replace(/ \(.*|.*· /, ''), on: on.material(p) === m, act: go(m) })), up];
-      return ['Physics', [stop,
+      if (this.menu === 'surfaces') return ['Surfaces', [
+        { icon: 'magnet', label: 'Steel: auto', on: world.plate === 'auto', act: go('steel auto') },
+        { icon: 'frame', label: 'Steel above', on: world.plate === 'above', act: go('steel above') },
+        { icon: 'frame', label: 'Steel below', on: world.plate === 'below', act: go('steel below') },
+        { icon: 'minus', label: 'No steel', on: world.plate === 'none', act: go('no steel') },
+        { icon: 'next', label: 'Ground up', act: go('floor up') },
+        { icon: 'drop', label: 'Ground down', act: go('floor down') },
+      ], up];
+      return ['Physics', [
+        { icon: 'frame', label: 'Surfaces', act: to('surfaces') },
         { icon: 'reset', label: 'Restart', act: go('restart') },
         { icon: 'test', label: 'Tests', act: to('tests') },
         { icon: 'material', label: 'Material', act: to('material') },
         { icon: 'lock', label: on.isClamped(p) ? 'Clamped' : 'Clamp', on: on.isClamped(p), act: go('clamp') },
         { icon: 'joint', label: world.moving ? 'Joints' : 'One solid', on: world.moving, act: go(world.moving ? 'joints off' : 'joints on') },
-        { icon: 'magnet', label: world.magnets ? 'Magnets in' : 'No magnets', on: world.magnets, act: go(world.magnets ? 'magnets off' : 'magnets on') },
+        { icon: 'magnet', label: world.magnets ? 'Magnets: on' : 'Magnets: off', on: world.magnets, act: go(world.magnets ? 'magnets off' : 'magnets on') },
         { icon: 'gravity', label: gravities[now][0], on: world.gravity > 0, act: go(gravities[(now + 1) % gravities.length][0]) },
       ], stop];
     }
@@ -1167,6 +1258,7 @@ export class Workshop implements Host {
     this.notice(pose.transform, now);
     this.hands.update(frame, space, this.bench, head, now);
     this.watch();
+    this.resume(performance.now());
     this.follow();
 
     const eye = this.bench.worldToLocal(head.clone()), palm = this.hands.palm, { root, rest } = this.dial;

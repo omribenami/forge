@@ -87,7 +87,7 @@ type Part = SimPart & {
   hit: number; limit: number | null;
 };
 /** Gears that turn inside a body, all driven by one angle: how far the middle gear has turned. cm. */
-type Gears = {
+type Gears = { locked?: boolean;
   center: THREE.Vector3; axis: THREE.Vector3; members: (Train['members'][number])[];
   angle: number; speed: number;
 };
@@ -95,6 +95,8 @@ type Gears = {
 type Hold = {
   part: Part; local: THREE.Vector3; to: THREE.Vector3; strength: number;
   turn?: THREE.Quaternion; grip?: THREE.Quaternion;
+  /** where the hand really went lately, to tell a throw from a tracking jump on letting go */
+  path: { t: number; at: THREE.Vector3 }[];
   gear?: { member: number; from: number; twist: number; last: THREE.Quaternion; swing: number };
 };
 const SPIN_LIMIT = 250, SPIN_LASTS = 5, SPIN_DRAG = 0.8;
@@ -103,7 +105,9 @@ type Body = { rb: RAPIER.RigidBody; parts: Part[]; held: boolean; start: THREE.M
   /** extra inertia while a magnet dominates, as a multiple of its own; see `steady` */
   heavy: number; calm: number; was: number; inertia: THREE.Vector3; frame: THREE.Quaternion; com: THREE.Vector3; gears?: Gears;
   /** everything that hangs together by joints, and how much more inertia this one has while a hand carries it all */
-  chain?: Body[]; hand: number };
+  chain?: Body[]; hand: number;
+  /** its pieces, flying apart after a hit that was too hard; the body itself is out of the world meanwhile */
+  debris?: RAPIER.RigidBody[] };
 /** A ball joint swings this far, radians, about its socket. */
 type Cone = { a: Body; b: Body; ina: THREE.Vector3; inb: THREE.Vector3; most: number };
 
@@ -118,6 +122,10 @@ export type Reading = {
  * triangles would only cost time and snag, so `ground` hulls meet the floor in place of the surface. */
 const GROUPS = { floor: 0x8000, ground: 0x4000, parts: 0x3fff };
 const meets = (member: number, others: number) => ((member << 16) | others) >>> 0;
+/** How fast a printed joint stops moving by itself, 1/s. */
+const JOINT_RUB = 12;
+/** Fastest that a hand throws (cm/s) and spins (rad/s) a part. */
+const THROW = 400, TWIRL = 20;
 const PULL_LIMIT = 500 * DYN;
 /** Share of a printed part that carries a typical corner or edge impact. */
 const LOADED = 0.03;
@@ -239,6 +247,9 @@ export class Sim {
   /** magnet forces between parts that have not moved against each other */
   private still = new Map<string, { rel: number[]; force: THREE.Vector3; torque: THREE.Vector3 }>();
   private cones: Cone[] = [];
+  private ground: RAPIER.Collider;
+  /** things made of several pieces come apart when hit harder than they should take */
+  fragile = false;
   /** hardest knock since it was last read, J */
   knock: { id: string; joules: number } | null = null;
   /** force the user's hand applies right now, newtons */
@@ -250,17 +261,19 @@ export class Sim {
 
   /** `rate`: steps a second while there are magnets. `detail`: how many times the smallest feature that
    * collisions see in a dense mesh fits its size. Lower both for a slow device. */
-  constructor(private R: Rapier, parts: SimPart[], readonly floorMm: number, rate = 480, private detail = 80, links: Link[] = []) {
+  constructor(private R: Rapier, parts: SimPart[], private floorMm: number, rate = 480, private detail = 80, links: Link[] = []) {
     this.world = new R.World({ x: 0, y: 0, z: -EARTH });
     const ids = new Map(parts.map((p) => [p.id, p]));
     this.dt = parts.some((p) => MATERIALS[p.physics.material]?.magnet) ? 1 / rate : 1 / Math.min(rate, 240);
     this.world.timestep = this.dt;
     const solver = this.world.integrationParameters;
     solver.numSolverIterations = 12;
+    // A firm hand on one end of a light chain: its joints only keep their limits when solved thoroughly.
+    if (links.length) solver.numInternalPgsIterations = 4;
     // A small magnet is pressed on with hundreds of times its weight: contacts must be stiff and seen early.
     solver.normalizedPredictionDistance = 0.02;
     solver.contact_natural_frequency = 0.25 / this.dt;
-    this.world.createCollider(R.ColliderDesc.cuboid(1e4, 1e4, 50)
+    this.ground = this.world.createCollider(R.ColliderDesc.cuboid(1e4, 1e4, 50)
       .setTranslation(0, 0, floorMm / 10 - 50).setFriction(0.45).setRestitution(0.5).setCollisionGroups(meets(GROUPS.floor, 0xffff)));
 
     // Glued parts share one rigid body.
@@ -291,8 +304,13 @@ export class Sim {
       const way = (b: Body) => l.axis.clone().transformDirection(world0).transformDirection(b.start.clone().invert());
       const a = p.body, b = q.body, axis = way(a);
       const joint = l.kind === 'ball' ? R.JointData.spherical(spot(a), spot(b)) : l.kind === 'slide' ? R.JointData.prismatic(spot(a), spot(b), axis) : R.JointData.revolute(spot(a), spot(b), axis);
-      if (l.limits && l.kind !== 'ball') { joint.limitsEnabled = true; joint.limits = l.limits.map((v) => (l.kind === 'slide' ? v / 10 : v)); }
-      world.createImpulseJoint(joint, a.rb, b.rb, true);
+      const made = world.createImpulseJoint(joint, a.rb, b.rb, true);
+      if (l.kind !== 'ball') {
+        const unit = made as RAPIER.UnitImpulseJoint;
+        // Set on the joint itself: the engine ignores the limits of a hinge's description.
+        if (l.limits) unit.setLimits(...l.limits.map((v) => (l.kind === 'slide' ? v / 10 : v)) as [number, number]);
+        unit.configureMotorVelocity(0, JOINT_RUB);
+      }
       if (l.kind === 'ball' && l.limits) this.cones.push({ a, b, ina: axis, inb: way(b), most: l.limits[1] });
       const chain = [...new Set([...(a.chain || [a]), ...(b.chain || [b])])];
       for (const c of chain) c.chain = chain;
@@ -479,14 +497,61 @@ export class Sim {
   }
 
   /** Fix a part where it is, or let it go. */
-  clamp(id: string, on: boolean): void {
+  /** Hold it where it is. With `gear`, its gears stand still too. */
+  clamp(id: string, on: boolean, gear = false): void {
     const b = this.parts.get(id)?.body;
-    if (!b || this.test) return;
+    if (!b || this.test || b.debris) return;
+    if (b.gears) b.gears.locked = on && gear;
     for (const [hand, h] of this.holds) if (h.part.body === b) this.release(hand);
     b.held = on;
     b.rb.setBodyType(on ? this.R.RigidBodyType.Fixed : this.R.RigidBodyType.Dynamic, true);
     for (const o of this.bodies) o.rb.wakeUp();
   }
+  /** Move the ground. What lies on it is carried along when it rises. */
+  level(mm: number): void {
+    const up = (mm - this.floorMm) / 10;
+    this.floorMm = mm;
+    this.ground.setTranslation({ x: 0, y: 0, z: mm / 10 - 50 });
+    for (const rb of this.bodies.flatMap((b) => [b.rb, ...(b.debris || [])])) {
+      const p = rb.translation();
+      if (up > 0 && !rb.isFixed()) rb.setTranslation({ x: p.x, y: p.y, z: p.z + up }, true);
+      rb.wakeUp();
+    }
+  }
+  /** The pieces of a part go their own ways. They meet the ground and everything else, but not each other:
+   * they start inside one another. */
+  private shatter(part: Part): void {
+    const { R, world } = this, b = part.body;
+    if (part.solids.length < 2 || b.parts.length > 1 || b.gears || b.chain || b.debris || b.held || [...this.holds.values()].some((h) => h.part === part)) return;
+    const at = new V(), turn = new Q(), speed = new V().copy(b.rb.linvel()), swing = new V().copy(b.rb.angvel()), com = new V().copy(b.rb.worldCom());
+    this.matrix(b).multiply(part.local).decompose(at, turn, new V());
+    const volume = part.solids.map((s) => Math.abs(meshVolume(s))), all = volume.reduce((x, y) => x + y, 0) || 1, burst = 0.1 * Math.max(speed.length(), 200);
+    b.debris = part.solids.flatMap((s, i) => {
+      const desc = R.ColliderDesc.convexHull(weld(s, this.detail).vertices);
+      if (!desc) return [];
+      const rb = world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(at.x, at.y, at.z).setRotation(turn).setAngularDamping(8).setLinearDamping(3).setCcdEnabled(true));
+      world.createCollider(desc.setMass(Math.max(0.05, part.mass * volume[i] / all)).setFriction(part.mat.friction).setRestitution(part.mat.bounce).setCollisionGroups(meets(0x2000, 0xffff & ~0x2000)), rb);
+      const out = new V().copy(rb.worldCom()).sub(com), way = out.clone().setZ(Math.abs(out.z)).normalize();
+      rb.setLinvel(speed.clone().multiplyScalar(0.5).add(swing.clone().cross(out)).addScaledVector(way, burst), true);
+      rb.setAngvel(swing.clone().add(new V(way.y, -way.x, 0).multiplyScalar(3)), true);
+      return [rb];
+    });
+    // A piece without any volume has no hull and stays with the first.
+    b.rb.setLinvel({ x: 0, y: 0, z: 0 }, false);
+    b.rb.setAngvel({ x: 0, y: 0, z: 0 }, false);
+    b.rb.setEnabled(false);
+  }
+  /** Where the pieces of a part that came apart are, in its own frame (mm). */
+  pieces(id: string): THREE.Matrix4[] | null {
+    const p = this.parts.get(id), debris = p?.body.debris;
+    if (!p || !debris?.length) return null;
+    const inverse = this.matrix(p.body).multiply(p.local).invert();
+    return p.solids.map((_, i) => {
+      const rb = debris[Math.min(i, debris.length - 1)], m = inverse.clone().multiply(new THREE.Matrix4().compose(new V().copy(rb.translation()), new Q().copy(rb.rotation()), new V(1, 1, 1)));
+      return m.setPosition(tmp.a.setFromMatrixPosition(m).multiplyScalar(10));
+    });
+  }
+
   /** Out of the way until the next reset. */
   banish(id: string): void {
     const b = this.parts.get(id)?.body;
@@ -504,6 +569,7 @@ export class Sim {
     this.knock = null;
     this.time = 0;
     for (const b of this.bodies) {
+      if (b.debris) { for (const rb of b.debris) this.world.removeRigidBody(rb); b.debris = undefined; b.rb.setEnabled(true); }
       if (b.gears) b.gears.angle = b.gears.speed = 0;
       if (!b.held && b.rb.isFixed()) b.rb.setBodyType(this.R.RigidBodyType.Dynamic, true);
       this.place(b, b.held ? b.start : new THREE.Matrix4().makeTranslation(0, 0, liftMm / 10).multiply(b.start));
@@ -530,10 +596,10 @@ export class Sim {
   /** Take hold of a part, or of gear number `gear` inside it. `hand` tells several hands apart. */
   grab(id: string, pointMm: THREE.Vector3, hand = 'mouse', turn?: THREE.Quaternion, gear?: number): boolean {
     const part = this.parts.get(id);
-    if (!part || this.test || (part.body.held && gear === undefined)) return false;
+    if (!part || this.test || part.body.debris || (part.body.held && gear === undefined)) return false;
     this.release(hand);
     const to = pointMm.clone().divideScalar(10), { body } = part, frame = this.matrix(body);
-    const hold: Hold = { part, to, local: to.clone().applyMatrix4(frame.clone().invert()), turn: turn?.clone(), strength: turn ? 2e6 : 3e5 };
+    const hold: Hold = { part, to, local: to.clone().applyMatrix4(frame.clone().invert()), turn: turn?.clone(), strength: turn ? 2e6 : 3e5, path: [{ t: this.time, at: to.clone() }] };
     if (turn) hold.grip = turn.clone().invert().multiply(new Q().copy(body.rb.rotation()));
     if (gear !== undefined && body.gears) {
       hold.local.applyMatrix4(this.gearMatrix(body.gears, gear).invert());
@@ -548,13 +614,32 @@ export class Sim {
     const h = this.holds.get(hand);
     h?.to.copy(pointMm).divideScalar(10);
     if (turn) h?.turn?.copy(turn);
+    if (h) {
+      h.path.push({ t: this.time, at: h.to.clone() });
+      while (h.path.length > 2 && h.path[1].t < this.time - 0.12) h.path.shift();
+    }
   }
   release(hand = 'mouse'): void {
     const h = this.holds.get(hand);
     this.holds.delete(hand);
     if (h?.gear) { h.part.body.gears!.speed = h.gear.swing; this.leaving.add(hand); }
+    if (h?.turn && !h.gear) this.letGo(h);
     if (h) this.brace(h.part.body);
     if (!this.holds.size) this.handN = 0;
+  }
+  /** A part leaves the hand no faster than the hand was moving. Opening fingers often make the tracking jump,
+   * so the middle speed of the last moments counts, not the latest. */
+  private letGo({ part: { body }, local, path }: Hold): void {
+    if (body.rb.isFixed() || [...this.holds.values()].some((h) => h.part.body === body)) return;
+    const speeds = path.slice(1).map((p, i) => p.at.distanceTo(path[i].at) / Math.max(p.t - path[i].t, 1 / 240)).sort((a, b) => a - b);
+    const hand = Math.min(THROW, 1.3 * (speeds[speeds.length >> 1] || 0) + 10);
+    const speed = new V().copy(body.rb.velocityAtPoint(local.clone().applyMatrix4(this.matrix(body)))).length(), turning = new V().copy(body.rb.angvel()).length();
+    const share = Math.min(1, hand / Math.max(speed, 1e-6), TWIRL / Math.max(turning, 1e-6));
+    // One factor for all that hangs together keeps the joints together.
+    if (share < 1) for (const b of body.chain || [body]) {
+      b.rb.setLinvel(new V().copy(b.rb.linvel()).multiplyScalar(share), true);
+      b.rb.setAngvel(new V().copy(b.rb.angvel()).multiplyScalar(share), true);
+    }
   }
   /** Turning a gear takes a second hand on the frame. When the user has none there, the frame holds still by itself. */
   private brace(body: Body): void {
@@ -600,6 +685,7 @@ export class Sim {
   }
 
   private turnGears(b: Body, g: Gears): void {
+    if (g.locked) { g.speed = 0; return; }
     const { dt } = this, frame = this.matrix(b), axis = g.axis.clone().transformDirection(frame);
     /** How a point fixed to a gear moves per radian of the middle gear. */
     const lever = (world: THREE.Vector3, m: Gears['members'][number]) => {
@@ -775,6 +861,16 @@ export class Sim {
     b.torque.add(way); a.torque.sub(way);
   }
 
+  /** Nothing goes faster than 400 length units a second, and a fall of 5 m reaches 990 cm/s. So the unit grows
+   * while something is that fast; the tolerances, given in the same unit, keep their size. */
+  private hurry(): void {
+    const fast = this.bodies.some((b) => !b.debris && new V().copy(b.rb.linvel()).lengthSq() > 300 ** 2), unit = fast ? 2.5 : 1, solver = this.world.integrationParameters, was = solver.lengthUnit;
+    if (unit === was) return;
+    solver.lengthUnit = unit;
+    solver.normalizedAllowedLinearError *= was / unit;
+    solver.normalizedPredictionDistance *= was / unit;
+  }
+
   step(): void {
     const { dt } = this, g = this.world.gravity;
     for (const b of this.bodies) { b.force.set(0, 0, 0); b.torque.set(0, 0, 0); }
@@ -813,9 +909,9 @@ export class Sim {
     }
     const held = new Set([...this.holds.values()].map((h) => h.part.body));
     if (this.test) held.add(this.test.part.body);
-    const before = this.bodies.map((b) => b.held ? null : new V().copy(b.rb.linvel()));
+    const before = this.bodies.map((b) => b.held || b.debris ? null : new V().copy(b.rb.linvel()));
     for (const b of this.bodies) {
-      if (b.rb.isFixed()) continue;
+      if (b.rb.isFixed() || b.debris) continue;
       // Held fast by a magnet and lying still, a part may fall asleep like any other.
       const busy = b.force.lengthSq() > 0, moving = tmp.a.copy(b.rb.linvel()).length() + tmp.b.copy(b.rb.angvel()).length();
       const quiet = !held.has(b) && moving < 0.6 && Math.abs(b.force.length() - b.was) < 0.02 * b.was;
@@ -829,6 +925,7 @@ export class Sim {
         b.rb.addTorque(b.torque, wake);
       }
     }
+    this.hurry();
     this.world.step();
     this.time += dt;
     this.bodies.forEach((b, i) => {
@@ -845,7 +942,10 @@ export class Sim {
         const other = this.owner.get(o.handle);
         if (other) struck.add(other);
       });
-      for (const p of struck) p.hit = Math.max(p.hit, hit);
+      for (const p of struck) {
+        p.hit = Math.max(p.hit, hit);
+        if (this.fragile && p.limit !== null && hit > p.limit) this.shatter(p);
+      }
       if (hit > (this.knock?.joules ?? 1e-5)) this.knock = { id: b.parts[0].id, joules: hit };
     });
     if (this.test) {

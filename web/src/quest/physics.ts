@@ -5,7 +5,7 @@ import { store } from '../store';
 import { MATERIALS, partPhysics } from '../physics/sim';
 import type { Joint } from '../physics/joints';
 import type { News, Order } from '../physics/bench-worker';
-import type { Act, Built, Report, State, Thing, Turn } from '../physics/workbench';
+import type { Act, Built, Report, Setup, State, Thing, Turn } from '../physics/workbench';
 import { bounds, type Content } from './content';
 import type { Grip, Piece, Side } from './manipulation';
 
@@ -15,7 +15,7 @@ type Rig = { id: string; pieces: Piece[]; /** pose of each piece relative to its
   groups: number[][]; material: string; shape: string; extras: T.Group; seen?: State };
 export type Feel = { kind: 'snap' | 'release' | 'knock'; at: T.Vector3; joules?: number };
 /** Physics settings of the workshop, kept from one run to the next. */
-export type World = { magnets: boolean; moving: boolean; gravity: number; materials: Map<string, string> };
+export type World = { magnets: boolean; moving: boolean; gravity: number; materials: Map<string, string>; plate: NonNullable<Setup['plate']>; /** mm above where the ground would be */ floor: number };
 /** Reading the joints of a model takes a moment, so they are remembered by its shape. */
 const known = new Map<string, Joint[]>();
 
@@ -37,11 +37,13 @@ export class Physics {
   onreport?: (r: Report) => void;
   pace = 1;
   private clamped = new Set<Piece>();
+  private marks = new Map<Piece, T.Object3D>();
   private plate?: T.Object3D;
+  private floor?: T.Object3D;
   private told?: Report;
   onerror?: (why: string) => void;
 
-  constructor(readonly content: Content, world: World) {
+  constructor(readonly content: Content, private world: World) {
     content.settle();
     this.k = content.view.scale.x / 1000;
     this.poses = content.parts.map((p) => [p, p.position.clone(), p.quaternion.clone(), p.scale.clone()]);
@@ -87,7 +89,7 @@ export class Physics {
       }
     };
     this.worker.onerror = (e) => this.onerror?.(e.message || 'Physics could not start');
-    const order: Order = { setup: { things, magnets: world.magnets, gravity: world.gravity, moving: world.moving } };
+    const order: Order = { setup: { things, magnets: world.magnets, gravity: world.gravity, moving: world.moving, plate: world.plate, floor: world.floor } };
     this.worker.postMessage(order, things.flatMap((t) => t.solids.flatMap((s) => [s.vertices.buffer, s.indices.buffer])) as Transferable[]);
   }
 
@@ -150,7 +152,7 @@ export class Physics {
       new T.MeshBasicMaterial({ color: 0x59d8ff, transparent: true, opacity: .35, depthWrite: false, side: T.DoubleSide })));
     floor.position.set(mid.x, built.floor * this.k, mid.z);
     this.content.group.add(floor);
-    this.decor.push(floor);
+    this.decor.push(this.floor = floor);
     for (const g of built.gears) this.rigs.find((r) => r.id === g.id)!.gears = g.pieces;
     for (const r of this.rigs) r.groups = built.links.find((l) => l.id === r.id)?.groups || r.gears.map((i) => [i]);
     for (const { id, joints } of built.joints) known.set(this.rigs.find((r) => r.id === id)!.shape, joints);
@@ -170,11 +172,11 @@ export class Physics {
         return new T.Matrix4().compose(this.into(at.toArray()), this.intoTurn(q.toArray() as Turn), new V(1, 1, 1));
       });
       rig.pieces.forEach((p, i) => {
-        const m = frame.clone(), g = inner?.[rig.groups.findIndex((o) => o.includes(i))];
+        const m = frame.clone(), g = inner?.[s.loose ? i : rig.groups.findIndex((o) => o.includes(i))];
         if (g) m.multiply(g);
         m.multiply(rig.rest[i]).decompose(p.position, p.quaternion, new V());
       });
-      if (inner && !rig.gears.length) for (const m of rig.extras.children)
+      if (inner && !rig.gears.length && !s.loose) for (const m of rig.extras.children)
         inner[m.userData.group].clone().multiply(m.userData.rest).decompose(m.position, m.quaternion, m.scale);
       if (rig.seen && rig.seen.holding !== s.holding) this.onfeel?.({ kind: s.holding ? 'snap' : 'release', at: this.magnetsOf(rig) });
       rig.seen = s;
@@ -194,10 +196,11 @@ export class Physics {
     const i = rig.pieces.indexOf(piece), group = rig.groups.find((g) => g.includes(i));
     return group ? group.map((k) => rig.pieces[k]) : rig.pieces.filter((_, k) => !rig.gears.includes(k));
   }
+  hasGears(piece: Piece) { return !!this.rigs.find((r) => r.pieces.includes(piece))?.gears.length; }
   isGear(piece: Piece) { return this.rigs.some((r) => r.gears.includes(r.pieces.indexOf(piece))); }
   grab(side: Side, piece: Piece, surface: T.Vector3, grip: Grip) {
     const rig = this.rigs.find((r) => r.pieces.includes(piece));
-    if (!rig || !this.ready) return false;
+    if (!rig || !this.ready || rig.seen?.loose) return false;
     // At arm's length the hand drives the point it aimed at.
     const point = surface.distanceTo(grip.point) > .035 || this.isGear(piece) ? surface : grip.point;
     this.holds.set(side, { rig, piece, offset: point.clone().sub(grip.point) });
@@ -219,7 +222,9 @@ export class Physics {
   held(side: Side) { return this.holds.get(side)?.piece; }
   /** Once a frame, after the hands. */
   flush() {
-    if (this.ready && this.acts.length) this.worker.postMessage({ act: this.acts } satisfies Order);
+    // What is asked for while the models are being prepared waits for them.
+    if (!this.ready) { this.acts = this.acts.filter((a) => a.do !== 'touch'); return; }
+    if (this.acts.length) this.worker.postMessage({ act: this.acts } satisfies Order);
     this.acts = [];
   }
   restart() { this.holds.clear(); this.steel(true); this.acts.push({ do: 'reset' }); }
@@ -227,6 +232,15 @@ export class Physics {
 
   // ------------------------------------------------------------------ settings and tests
   setGravity(g: number) { this.acts.push({ do: 'gravity', g }); }
+  /** Raise or lower the ground, mm. It stops at the lowest part. */
+  moveFloor(by: number) {
+    const { built, world } = this;
+    if (!built) { world.floor += by; return; }
+    built.floor = Math.min(built.low, built.floor + by);
+    world.floor = built.floor - built.base;
+    if (this.floor) this.floor.position.y = built.floor * this.k;
+    this.acts.push({ do: 'floor', mm: built.floor });
+  }
   setPace(pace: number) { this.pace = pace; this.acts.push({ do: 'pace', pace }); }
   private mark(piece: Piece) { return this.part(piece)[0] || piece; }
   isClamped(piece?: Piece) { return !!piece && this.clamped.has(this.mark(piece)); }
@@ -234,6 +248,22 @@ export class Physics {
     const rig = this.rigs.find((r) => r.pieces.includes(piece)), mark = this.mark(piece);
     if (!rig) return;
     if (on) this.clamped.add(mark); else this.clamped.delete(mark);
+    // An amber cage shows what stands still.
+    for (const p of this.part(piece)) {
+      let cage = this.marks.get(p);
+      if (on && !cage) {
+        const box = p.bounds.getSize(new V()), geo = new T.BoxGeometry(box.x, box.y, box.z);
+        cage = new T.LineSegments(new T.EdgesGeometry(geo), new T.LineBasicMaterial({ color: 0xffbd65, transparent: true, opacity: .9, depthTest: false }));
+        cage.add(new T.Mesh(geo, new T.MeshBasicMaterial({ color: 0xffbd65, transparent: true, opacity: .2, depthWrite: false, depthTest: false })));
+        cage.position.copy(p.bounds.getCenter(new V()));
+        cage.scale.setScalar(1.02);
+        cage.renderOrder = 6;
+        p.add(cage);
+        this.marks.set(p, cage);
+        this.decor.push(cage);
+      }
+      if (cage) cage.visible = on;
+    }
     this.acts.push({ do: 'clamp', id: rig.id, piece: rig.pieces.indexOf(piece), on });
   }
   /** Everything as designed, but `mm` higher, and let go. */
@@ -250,11 +280,22 @@ export class Physics {
   material(piece?: Piece) { return this.rigs.find((r) => piece && r.pieces.includes(piece))?.material; }
 
   get spinning() { return this.rigs.some((r) => Math.abs(r.seen?.rpm || 0) > 3); }
+  /** In words, for Omarchy: what everything is made of, and what holds, is clamped or came apart. */
+  summary(): string {
+    if (!this.ready) return 'Physics is being prepared.';
+    const { built, world } = this, title = (r: Rig) => this.content.owners.get(r.id)?.title || r.id;
+    return 'Physics is on. ' + this.rigs.map((r) => {
+      const n = built!.magnets.filter((m) => m.id === r.id).length, clamped = [...this.clamped].filter((p) => r.pieces.includes(p)), [middle, ...rest] = r.gears.map((i) => r.pieces[i]);
+      return `"${title(r)}": ${r.real ? 'weighed as the real thing' : MATERIALS[r.material].label}, ${(r.seen?.grams || 0).toFixed(0)} g` + (n ? `, ${n} magnets were put into its empty pockets${r.seen?.holding ? ' and hold on' : ''}` : '')
+        + (middle ? `, middle gear "${middle.name}" [${middle.key}], ${rest.length} gears around it` : '') + (clamped.length ? `, clamped: ${clamped.map((p) => p.name).join(', ')}` : '') + (r.seen?.loose ? ', came apart (restart mends it)' : '');
+    }).join('; ') + `. Magnets ${world.magnets ? 'in' : 'taken out'}. ` + (built!.plate ? 'A steel plate is there for magnets to hold on to; it can be above, below or gone.' : 'No steel plate.');
+  }
   /** What to say about a piece. */
   say(piece?: Piece): string {
     const rig = piece && this.rigs.find((r) => r.pieces.includes(piece)), s = rig?.seen;
     if (!rig || !s) return '';
     const title = (id: string) => (id === 'steel' ? 'steel' : this.content.owners.get(id)?.title || id), weight = `${s.grams.toFixed(s.grams < 10 ? 1 : 0)} g${rig.real ? '' : ' ' + MATERIALS[rig.material].label}`.toUpperCase();
+    if (s.loose) return 'CAME APART  ·  RESTART MENDS IT';
     const pull = [...this.holds.values()].some((h) => h.rig === rig) && this.handN > .5 ? `  ·  YOU PULL ${this.handN.toFixed(this.handN < 10 ? 1 : 0)} N` : '';
     if (rig.gears.length) return Math.abs(s.rpm) > 3 ? `SPINNING  ·  ${Math.abs(s.rpm).toFixed(0)} RPM` : `${weight}  ·  FLICK A GEAR`;
     if (rig.extras.children.length) return (s.holding ? `MAGNETS HOLD ${(s.magnetN / 9.81).toFixed(s.magnetN < 98 ? 1 : 0)} KG` : s.magnetN > .1 ? `MAGNETS PULL ${s.magnetN.toFixed(1)} N` : 'MAGNETS FREE') + pull;

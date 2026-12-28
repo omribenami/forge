@@ -176,13 +176,13 @@ async function magnets() {
   assert((await page.evaluate(() => seen('pad'))).on.includes('base'), 'The controller rests in the mount');
   await shot('mount-holding');
   // Without its magnets it falls, and the controller with it.
-  await press('Magnets in');
+  await press('Magnets: on');
   await page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 });
   await page.waitForTimeout(1500);
   const fell = await page.evaluate((was) => (was[0][1] - window.__quest.content.parts[0].position.y) * 1000, before);
   console.log('without magnets it drops', fell.toFixed(0), 'mm'); assert(fell > 30);
   await shot('mount-no-magnets');
-  await press('No magnets');
+  await press('Magnets: off');
   await page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 });
   await page.waitForTimeout(800);
   // A hand on the plate: a light pull does nothing, a hard one takes it off, and it snaps back on.
@@ -262,6 +262,12 @@ async function spin() {
   console.log('frames per second', Math.round((await page.evaluate(() => framesXR) - from) / (Date.now() - t) * 1000));
   await shot('fidget-in-hand');
   await page.evaluate(() => { hands.left.down = false; }); await page.waitForTimeout(100); await press('Restart'); await page.waitForTimeout(200);
+  // A clamped gear stands still, and so do the others.
+  const held = await page.evaluate((i) => { const q = window.__quest; return q.tryOut('clamp', q.content.parts[i]); }, sun); console.log(held); assert.match(held, /stops all the gears/);
+  await page.waitForTimeout(200); const still = await angle(planet), [cx, cy, cz, cr] = await hub(planet);
+  await page.evaluate((p) => reach('right', p, false), [cx - cr, cy + .003, cz]); await page.waitForTimeout(60);
+  await page.evaluate((p) => glide('right', p, 110), [cx + cr, cy + .003, cz]); await page.waitForTimeout(100);
+  assert(Math.abs(await angle(planet) - still) < .02, 'A clamped drive must not turn'); await page.evaluate(() => { hands.right.x += .3; });
   await stop();
   console.log('PASS: the fidget spins');
   await page.close();
@@ -308,10 +314,41 @@ async function suite() {
   await page.close();
 }
 
+/** What went wrong in a real session, asked for the way Omarchy asks. */
+async function voice() {
+  const { page, press } = await enter('toy');
+  const ask = (r) => page.evaluate(async (q) => { try { return (await window.__quest.command({ key: 'k', ...q })).said || ''; } catch (e) { return 'NO: ' + e.message; } }, r);
+  const on = () => page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 });
+  const models = () => page.evaluate(() => [...new Set(window.__quest.content.parts.map((p) => p.owner))].length);
+  await press('Stop'); await page.waitForTimeout(100);
+  // A test asked for before the models are ready waits for them, and answers with its result.
+  const drop = await ask({ action: 'physics_try', value: 'drop' }); console.log('drop:', drop); assert.match(drop, /Result: .*(J|landing|apart)/);
+  // An interrupted request that is repeated adds one model, and physics goes on by itself.
+  const n = await models(), both = await Promise.all([ask({ action: 'add', model_id: 'm_mount' }), ask({ action: 'add', model_id: 'm_mount' })]);
+  console.log('added twice:', JSON.stringify(both)); assert.equal(await models(), n + 1); assert.match(both[1], /already on the bench/);
+  await on(); console.log('physics went on after the edit');
+  assert.match(await ask({ action: 'physics_on' }), /already/);
+  assert.equal(await page.evaluate(() => window.__quest.physics.built.magnets.length > 0), true);
+  await ask({ action: 'magnet_off' }); await on(); assert.equal(await page.evaluate(() => window.__quest.physics.built.magnets.length), 0, 'magnets out');
+  await ask({ action: 'magnet_on' }); await on();
+  console.log(await ask({ action: 'physics_try', value: 'steel above' })); await on();
+  assert(await page.evaluate(() => { const { plate, magnets } = window.__quest.physics.built; return plate.position[2] > 0 && magnets.length; }));
+  const floor = () => page.evaluate(() => window.__quest.physics.built.floor), was = await floor();
+  console.log(await ask({ action: 'physics_try', value: 'floor down 100' })); assert(Math.abs(await floor() - was + 100) < .01);
+  const clamp = await ask({ action: 'physics_try', value: 'clamp', part: 'cube' }); console.log(clamp); assert.match(clamp, /Cube.*amber/);
+  await page.waitForTimeout(300); await page.screenshot({ path: `${SHOT}/clamped.png` });
+  assert.match(await page.evaluate(() => window.__quest.focusText()), /Physics is on.*clamped: /);
+  assert.match(await ask({ action: 'recenter' }), /back on it/);
+  await press('Surfaces'); await page.waitForTimeout(150); await page.screenshot({ path: `${SHOT}/surfaces.png` }); await press('Back'); await page.waitForTimeout(80);
+  await press('Stop'); await page.waitForTimeout(1500); assert.equal(await page.evaluate(() => !!window.__quest.physics), false, 'Stop is for good');
+  console.log('PASS: what Omarchy is asked for');
+  await page.close();
+}
+
 try {
   for (let i = 0; i < 60; i++) { try { if ((await fetch(base + '/api/health')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 100)); }
   const results = [];
-  for (const check of [magnets, spin, suite]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
+  for (const check of [magnets, spin, suite, voice]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
   for (const r of results) if (r.status === 'rejected') console.error(r.reason);
   assert(results.every((r) => r.status === 'fulfilled')); assert.deepEqual(errors, []);
 } finally { await browser.close(); server.kill(); }
