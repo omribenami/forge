@@ -58,7 +58,7 @@ class Mini {
     this.root.add(card.plane);
     paint('empty');
     image.onload = () => paint('picture');
-    image.src = authUrl(found.picture);
+    if (found.picture) image.src = authUrl(found.picture);
     this.state = 'ready';
   }
   async load() {

@@ -4,25 +4,45 @@
 import * as THREE from 'three';
 import type RAPIER from '@dimforge/rapier3d-compat';
 import type { PartPhysics } from '../types';
-import { open, pockets, train, type Pocket } from './shape';
+import { open, pockets, train, type Pocket, type Train } from './shape';
 import { joints, room, type Joint } from './joints';
-import { MATERIALS, meshVolume, Sim, type Link, type SimPart, type Solid } from './sim';
+import { lean, MATERIALS, meshVolume, resize, Sim, type Lean, type Link, type SimPart, type Solid } from './sim';
 
 const V = THREE.Vector3, Q = THREE.Quaternion;
 export type Turn = [number, number, number, number];
+type Pose = { position: number[]; quaternion: Turn };
 /** One model on the bench. `solids` are its pieces, in the frame that `position` and `quaternion` place. */
 export type Thing = {
   id: string; position: number[]; quaternion: Turn; solids: Solid[]; physics: Required<PartPhysics>; grams?: number;
-  /** how its pieces move against each other, when that is known from an earlier run */
-  joints?: Joint[];
+  /** size to use, as a multiple of `solids` */
+  zoom?: number;
+  /** names the shape of `solids`: what was read from it once is used again, and then `solids` may be empty */
+  shape?: string;
+  /** where its groups are by now, when it goes on from an earlier run */
+  now?: Pose[];
 };
+/** What is read from a model once: whether it is a shell, its gears, joints, and what collides. At size 1. */
+type Known = { solids: Solid[]; shell: boolean; gears?: Train; joints?: Joint[]; lean?: Lean[]; pockets: Map<number, Pocket[][]> };
+const known = new Map<string, Known>();
+export const forget = () => known.clear();
+const DETAIL = 40;
+function read({ shape, solids }: Thing): Known {
+  const old = shape && known.get(shape);
+  if (old) return old;
+  const shell = solids.some(open), k: Known = { solids, shell, gears: shell ? undefined : train(solids), lean: shell ? undefined : solids.map((s) => lean(s, DETAIL)), pockets: new Map() };
+  if (shape) known.set(shape, k);
+  return k;
+}
+const larger = (s: Solid, k: number): Solid => ({ vertices: s.vertices.map((v) => v * k), indices: s.indices });
 export type Setup = { things: Thing[]; magnets: boolean; gravity: number;
   /** let the pieces of a model move in its joints; otherwise each model is one solid thing */
   moving: boolean;
-  /** steel to hold on to: where the magnets face when nothing else is steel, over everything, under it, or none */
-  plate?: 'auto' | 'above' | 'below' | 'none';
+  /** steel to hold on to: where the magnets face when nothing else is steel, over everything, under it, upright, or none */
+  plate?: 'auto' | 'above' | 'below' | 'wall' | 'none';
   /** ground, mm above where it would be; never above the lowest part */
-  floor?: number };
+  floor?: number;
+  /** height of the ground in an earlier run, mm: it stays there unless something new reaches lower */
+  ground?: number };
 /** What a test found. */
 export type Report = { test: 'drop' | 'pull' | 'tilt'; done: boolean; id: string;
   /** newtons, degrees or joules */
@@ -38,7 +58,6 @@ export type Built = {
   low: number; base: number; gears: { id: string; pieces: number[]; teeth: { sun: number; planet: number; ring: number } }[];
   /** pieces that move on their own; each group is one solid */
   links: { id: string; groups: number[][]; kinds: string[] }[];
-  joints: { id: string; joints: Joint[] }[];
   /** pairs that already cross */
   crossing: [string, string][];
 };
@@ -92,22 +111,31 @@ export class Workbench {
   private behind = 0;
   private pace = 1;
   private g: number;
-  private test?: { report: Report; from: number; deg: number; at?: Map<string, { p: THREE.Vector3; q: THREE.Quaternion; /** when it began to give way */ deg?: number }> };
+  private test?: { report: Report; from: number; deg: number; /** when everything lay still, s */ level?: number; at?: Map<string, { p: THREE.Vector3; q: THREE.Quaternion; /** when it began to give way */ deg?: number }> };
   private things: { thing: Thing; groups: { id: string; pieces: number[] }[]; off?: THREE.Vector3; magnets: string[]; pieces: number[]; holding: boolean; on: string[] }[];
   private next = 0;
 
-  constructor(R: typeof RAPIER, { things, magnets, gravity, moving, plate = 'auto', floor = 0 }: Setup) {
-    const parts: SimPart[] = [], built: Built = this.built = { magnets: [], floor: 0, low: 0, base: 0, gears: [], links: [], joints: [], crossing: [] }, links: Link[] = [];
+  constructor(R: typeof RAPIER, { things: given, magnets, gravity, moving, plate = 'auto', floor = 0, ground }: Setup) {
+    const parts: SimPart[] = [], built: Built = this.built = { magnets: [], floor: 0, low: 0, base: 0, gears: [], links: [], crossing: [] }, links: Link[] = [];
     this.g = gravity;
     const box = new THREE.Box3(), found: { thing: Thing; pocket: Pocket }[] = [];
+    const infos = new Map<Thing, Known>(), things = given.map((t) => {
+      const info = read(t), zoom = t.zoom ?? 1, thing = { ...t, solids: zoom === 1 ? info.solids : info.solids.map((s) => larger(s, zoom)) };
+      infos.set(thing, info);
+      return thing;
+    });
     this.things = things.map((thing) => {
-      const shell = thing.solids.some(open), gears = shell ? undefined : train(thing.solids), position = vec(thing.position), quaternion = quat(thing.quaternion);
+      const info = infos.get(thing)!, { shell } = info, zoom = thing.zoom ?? 1, position = vec(thing.position), quaternion = quat(thing.quaternion);
+      const gears = info.gears && { ...info.gears, center: info.gears.center.clone().multiplyScalar(zoom),
+        members: info.gears.members.map((m) => ({ ...m, center: m.center.clone().multiplyScalar(zoom), radius: m.radius * zoom, half: m.half * zoom })) };
+      const slim = info.lean?.map((l) => (zoom === 1 ? l : resize(l, zoom)));
+      this.corners.set(thing, slim ? slim.map((l) => l.hull.map((v) => v * 10)) : thing.solids.map((s) => s.vertices));
       const groups = [{ id: thing.id, pieces: thing.solids.map((_, i) => i) }];
       let off: THREE.Vector3 | undefined;
       if (moving && !shell && !gears && thing.solids.length > 1) {
-        const found = thing.joints || joints(thing.solids);
-        built.joints.push({ id: thing.id, joints: found });
-        const split = apart(thing, found);
+        // Read at size 1: what is a narrow gap there is one at any size.
+        const found = info.joints ??= joints(info.solids);
+        const split = apart(thing, found.map((j) => ({ ...j, at: j.at.clone().multiplyScalar(zoom), limits: j.kind === 'slide' && j.limits ? [j.limits[0] * zoom, j.limits[1] * zoom] : j.limits })));
         if (split.groups.length > 1) {
           groups.splice(0, 1, ...split.groups);
           links.push(...split.links);
@@ -116,11 +144,11 @@ export class Workbench {
       }
       const volume = thing.solids.map((s) => Math.abs(meshVolume(s))), all = volume.reduce((a, b) => a + b, 0) || 1;
       for (const g of groups) parts.push({ id: g.id, position, quaternion, solids: groups.length > 1 ? g.pieces.map((i) => thing.solids[i]) : thing.solids,
-        physics: thing.physics, grams: thing.grams && thing.grams * g.pieces.reduce((n, i) => n + volume[i], 0) / all, train: gears, shell });
+        physics: thing.physics, grams: thing.grams && thing.grams * g.pieces.reduce((n, i) => n + volume[i], 0) / all, train: gears, shell, lean: slim && g.pieces.map((i) => slim[i]) });
       if (gears) built.gears.push({ id: thing.id, pieces: gears.members.map((m) => m.index), teeth: gears.teeth });
       for (const p of this.outside(thing)) box.expandByPoint(p);
       const mine: string[] = [], inverse = quaternion.clone().invert(), own = this.outside(thing).map((p) => p.sub(position).applyQuaternion(inverse));
-      if (!shell && !MATERIALS[thing.physics.material]?.magnet) for (const [i, s] of thing.solids.entries()) for (const pocket of pockets(s)) {
+      if (!shell && !MATERIALS[thing.physics.material]?.magnet) for (const [i, list] of this.recesses(info, zoom).entries()) for (const pocket of list) {
         found.push({ thing, pocket });
         if (!magnets) continue;      // empty pockets: what they would hold on to stays, for comparison
         const id = thing.id + '#magnet' + mine.length, { size: [w, l, t] } = pocket;
@@ -140,6 +168,13 @@ export class Workbench {
     });
     // Magnets need something to hold on to. Without steel in the scene, a plate waits where they face.
     built.low = box.min.z;
+    const slab = (at: THREE.Vector3, turn: THREE.Quaternion, size: [number, number, number]) => {
+      built.plate = { position: at.toArray(), quaternion: turn.toArray() as Turn, size };
+      const geo = new THREE.BoxGeometry(...size);
+      parts.push({ id: FLOOR, position: at, quaternion: turn, shape: { kind: 'box', size: [...size] },
+        solids: [{ vertices: new Float32Array(geo.attributes.position.array), indices: new Uint32Array(geo.index!.array) }],
+        physics: { material: 'steel', held: true, glued_to: null, flip: false } });
+    };
     const hanging = plate === 'auto' && found.length > 0 && !things.some((t) => MATERIALS[t.physics.material]?.iron);
     if (hanging) {
       const { thing, pocket } = found[0], q = quat(thing.quaternion).multiply(pocket.quaternion), mine = found.filter((f) => f.thing === thing);
@@ -160,11 +195,7 @@ export class Workbench {
       }
       const at = lo.clone().add(hi).multiplyScalar(0.5).setZ(body.min.z - PLATE / 2).applyMatrix4(frame), turn = q;
       const out = new V(0, 0, -1).applyQuaternion(q);
-      built.plate = { position: at.toArray(), quaternion: turn.toArray() as Turn, size: [hi.x - lo.x, hi.y - lo.y, PLATE] };
-      const geo = new THREE.BoxGeometry(...built.plate.size);
-      parts.push({ id: FLOOR, position: at, quaternion: turn, shape: { kind: 'box', size: [...built.plate.size] },
-        solids: [{ vertices: new Float32Array(geo.attributes.position.array), indices: new Uint32Array(geo.index!.array) }],
-        physics: { material: 'steel', held: true, glued_to: null, flip: false } });
+      slab(at, turn, [hi.x - lo.x, hi.y - lo.y, PLATE]);
       // Room below for whatever hangs there.
       if (out.z > 0.5) box.min.z -= 90;
     }
@@ -173,29 +204,42 @@ export class Workbench {
       const size: [number, number, number] = [box.max.x - box.min.x + 80, box.max.y - box.min.y + 80, PLATE], at = box.getCenter(new V());
       // Within reach of magnets that face it; otherwise with room to bring a model up to it by hand.
       at.z = up ? box.max.z + (faces ? 0 : 80) + PLATE / 2 : box.min.z - PLATE / 2;
-      built.plate = { position: at.toArray(), quaternion: [0, 0, 0, 1], size };
-      const geo = new THREE.BoxGeometry(...size);
-      parts.push({ id: FLOOR, position: at, quaternion: new Q(), shape: { kind: 'box', size: [...size] },
-        solids: [{ vertices: new Float32Array(geo.attributes.position.array), indices: new Uint32Array(geo.index!.array) }],
-        physics: { material: 'steel', held: true, glued_to: null, flip: false } });
+      slab(at, new Q(), size);
       if (up && faces) box.min.z -= 90;
       if (!up) { box.min.z -= PLATE; built.low -= PLATE; }
     }
+    if (plate === 'wall') {
+      // Against the side the magnets face; otherwise behind everything, seen from the user, with room to bring a model up to it.
+      const way = found.map(({ thing, pocket }) => pocket.open.clone().applyQuaternion(quat(thing.quaternion))).find((o) => Math.abs(o.z) < 0.3);
+      const side = way && Math.abs(way.x) > Math.abs(way.y), sign = way ? Math.sign(side ? way.x : way.y) : 1, size = box.getSize(new V()), at = box.getCenter(new V()), high = Math.max(200, size.z + 60);
+      const wide = Math.max(200, (side ? size.y : size.x) + 80);
+      if (side) at.x = (sign > 0 ? box.max.x : box.min.x) + sign * PLATE / 2;
+      else at.y = (sign > 0 ? box.max.y : box.min.y) + sign * ((way ? 0 : 60) + PLATE / 2);
+      at.z = box.min.z + high / 2;
+      slab(at, new Q(), side ? [PLATE, wide, high] : [wide, PLATE, high]);
+    }
     built.base = box.min.z;
-    built.floor = Math.min(built.low, built.base + floor);
-    this.sim = new Sim(R, parts, built.floor, 160, 40, links);
+    built.floor = Math.min(built.low, ground ?? built.base + floor);
+    this.sim = new Sim(R, parts, built.floor, 160, DETAIL, links);
     this.sim.fragile = true;
     this.sim.gravity(gravity, 0);
+    for (const { thing, groups } of this.things) if (thing.now?.length === groups.length) {
+      thing.now.forEach((n, i) => this.sim.put(groups[i].id, vec(n.position), quat(n.quaternion)));
+      // Its magnets ride along: they are part of the same solid.
+    }
     built.crossing = this.sim.overlaps.filter((pair) => !pair.some((id) => id.includes('#'))) as [string, string][];
   }
 
+  /** The outermost points of each piece, mm, in the frame of its thing. */
+  private corners = new Map<Thing, Float32Array[]>();
   private outside(t: Thing) {
     const p = vec(t.position), q = quat(t.quaternion);
-    return t.solids.flatMap((s) => {
-      const out: THREE.Vector3[] = [];
-      for (let i = 0; i < s.vertices.length; i += 3) out.push(new V().fromArray(s.vertices, i).applyQuaternion(q).add(p));
-      return out;
-    });
+    return this.corners.get(t)!.flatMap((points) => Array.from({ length: points.length / 3 }, (_, i) => new V().fromArray(points, i * 3).applyQuaternion(q).add(p)));
+  }
+  private recesses(info: Known, zoom: number) {
+    let list = info.pockets.get(zoom);
+    if (!list) info.pockets.set(zoom, list = info.solids.map((s) => pockets(s, zoom)));
+    return list;
   }
 
   act(a: Act): void {
@@ -252,10 +296,11 @@ export class Workbench {
       return;
     }
     // Let it settle, then lean the ground until something goes.
-    if (passed < 0.5) return;
+    if (!test.at && (passed < 0.5 || (passed < 6 && all.some(({ g }) => sim.reading(g.id)!.moving)))) return;
+    test.level ??= passed;
     const pose = (id: string) => { const p = new V(), q = new Q(); sim.pose(id, p, q); return { p, q }; };
     test.at ||= new Map(all.map(({ g }) => [g.id, pose(g.id)]));
-    r.value = test.deg = Math.min(80, (passed - 0.5) * 10);
+    r.value = test.deg = Math.min(80, (passed - test.level) * 10);
     sim.gravity(this.g || 1, test.deg);
     for (const { g, t } of all) {
       const was = test.at.get(g.id)!, now = pose(g.id), turned = THREE.MathUtils.radToDeg(now.q.angleTo(was.q));

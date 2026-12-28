@@ -13,7 +13,7 @@ import { clashAway } from './heavy';
 import { cut, styles, type Style } from './hologram';
 import { link, solve, type Stick } from './magnet';
 import { pick, suspects, transform, Piece, type Side } from './manipulation';
-import { Physics, type World } from './physics';
+import { Physics, type Kept, type World } from './physics';
 import { MATERIALS } from '../physics/sim';
 import { Sound } from './sound';
 import { alike, choose, describe, findModel, findParts, name, relate, say } from './sense';
@@ -45,9 +45,17 @@ export class Workshop implements Host {
     place: (m, at) => this.place(m, at),
     moved: () => { this.shifted = 'tray'; },
   });
-  /** What a search brought, shown in the gallery instead of the library. */
+  /** What a search brought has a gallery of its own: above the library, or in its place while that is closed. */
+  readonly finds = new Tray(this.chrome, {
+    sound: cue => this.sound.play(cue, this.finds.root.position.x),
+    place: (m, at) => this.place(m, at),
+    moved: () => { this.shifted = 'finds'; this.carried = true; },
+  });
   private found?: Shelved[];
-  private shifted?: 'dial' | 'tray' | 'bench';
+  private carried = false;
+  /** The gallery the user faces. */
+  private front?: Tray;
+  private shifted?: 'dial' | 'tray' | 'finds' | 'bench';
   private portal = new Portal();
   private contact = new Contact();
   private sparks = new Sparks();
@@ -76,6 +84,8 @@ export class Workshop implements Host {
   measuring = false;
   /** Running while the physics mode is on. The layout comes back when it ends. */
   physics?: Physics;
+  /** Where everything lay when an edit interrupted it. */
+  private kept?: Kept;
   private world: World = { magnets: true, moving: true, gravity: 1, materials: new Map(), plate: 'auto', floor: 0 };
   /** An edit needs the layout, so physics pauses for it and goes on by itself afterwards, from this moment. */
   private again = 0;
@@ -85,6 +95,7 @@ export class Workshop implements Host {
   private heard = 0;
   private parked?: Content;
   private busy = false;
+  private adding = false;
   private closed = false;
   private placed = false;
   private immersed = false;
@@ -110,14 +121,15 @@ export class Workshop implements Host {
     this.telemetry.plane.position.set(-.36, .07, -.03);
     this.camera2d.plane.position.set(-.36, -.125, -.01);
     this.telemetry.plane.rotation.y = this.camera2d.plane.rotation.y = .5;
-    this.chrome.add(this.guides.ring, this.dial.root, this.hands.nodes, this.tray.root, this.portal.root, this.contact.root,
+    this.chrome.add(this.guides.ring, this.dial.root, this.hands.nodes, this.tray.root, this.finds.root, this.portal.root, this.contact.root,
       this.callout.root, this.toast.plane, this.telemetry.plane, this.camera2d.plane, this.ruler.line, this.ruler.label.plane);
     this.bench.add(this.chrome, this.guides.brackets, this.sparks.points);
     this.seen = store.playground.value;
     this.recall();
   }
 
-  get loading() { return this.busy; }
+  /** Nothing can be picked up while the scene is being replaced. One more model on its way in is no reason. */
+  get loading() { return this.busy && !this.adding; }
 
   tell(message: string, seconds = 5) {
     this.note = message;
@@ -172,12 +184,16 @@ export class Workshop implements Host {
   private async add(id: string, at?: T.Vector3) {
     const c = this.content;
     if (!c.editable) throw new Error('Open Model or Playground first');
-    this.pausePhysics();
     await this.run(async () => {
-      const { parts, owner } = await loadParts(id, { id: 'q' + Date.now().toString(36) });
+      this.adding = true;
+      const { parts, owner } = await loadParts(id, { id: 'q' + Date.now().toString(36) }).finally(() => { this.adding = false; });
       if (this.closed || c !== this.content) { for (const p of parts) p.dispose(); return; }
+      // Physics makes room for it and goes on: what fell or was put somewhere stays there.
+      const lying = this.physics ? c.parts.map(p => p.box()) : [];
+      this.pausePhysics();
       c.checkpoint();
-      const existing = bounds(c.parts);
+      const existing = bounds(c.parts), near = existing.clone().expandByScalar(.4);
+      for (const b of lying) if (near.intersectsBox(b)) existing.union(b);
       // Same design scale and orientation as the scene, to the right of what is there.
       const { position, quaternion, scale } = c.view;
       transform(parts, new V(), position, quaternion, scale.x);
@@ -190,11 +206,12 @@ export class Workshop implements Host {
       for (const p of parts) p.position.add(move);
       c.adopt(parts, owner);
       c.focus(parts[0]);
-      // Life-size stays life-size: then it only comes to the middle.
-      if (!at && !this.hands.busy) c.animate(() => c.fit(Math.abs(c.view.scale.x - 1) < .002 && existing.isEmpty() === false));
+      // Life-size stays life-size: then it only comes to the middle. With physics on nothing else moves.
+      if (!at && !this.again && !this.hands.busy) c.animate(() => c.fit(Math.abs(c.view.scale.x - 1) < .002 && existing.isEmpty() === false));
       this.sparks.burst(at || parts[0].position, 40, .14, 0x59d8ff);
       this.touched = performance.now();
       this.sound.play('build');
+      if (this.again) this.enterPhysics(true);
       this.tell(c.label(parts[0]) + ' added' + (c.stage === 'Playground' ? '  /  Save sends it to Forge' : ''));
     });
   }
@@ -238,9 +255,9 @@ export class Workshop implements Host {
     if (!results.length) { this.tell('Nothing found for ' + query); return `nothing was found for "${query}". Try other words, in English` + mine; }
     const search = Date.now();
     this.found = results.map((f, i) => shelve({ ...f, n: i + 1 }, search));
-    this.tray.title = `Found: ${query}`;
-    this.tray.rewind();
-    if (!this.tray.open) this.toggleLibrary(true);
+    this.finds.title = `Found: ${query}`;
+    this.finds.rewind();
+    if (!this.finds.open) { this.carried = false; this.finds.open = true; }
     const free = results.filter(f => f.free).length;
     this.tell(results.length + ' models found  /  Pull one onto the bench, or tell Omarchy its number', 10);
     return `${results.length} models float in front of the user as numbered pictures, ${free} of them can be brought in: `
@@ -269,16 +286,10 @@ export class Workshop implements Host {
     this.keep();
   }
 
-  /** The user's own models, in place of anything found. */
-  private library() {
-    if (this.found) this.tray.rewind();
-    this.found = undefined;
-    this.tray.title = '';
-    this.toggleLibrary(true);
-  }
   private toggleLibrary(open = !this.tray.open) {
     this.tray.open = open;
-    if (!open) { this.found = undefined; this.tray.title = ''; return; }
+    // What was found goes with it, and can still be named by its number.
+    if (!open) { this.finds.open = false; return; }
     this.tell('Wave to scroll  /  Pinch a model and pull it onto the bench', 6);
     // Kiosk displays have no desktop library panel to populate this list.
     this.task(() => this.models())();
@@ -305,8 +316,8 @@ export class Workshop implements Host {
   }
 
   /** Weight, magnets and gears for what is on the bench. Restarting takes the present settings. */
-  private enterPhysics() {
-    const c = this.content;
+  private enterPhysics(goOn = false) {
+    const c = this.content, kept = goOn ? this.physics?.keep() || this.kept : undefined;
     if (!c.editable || !c.parts.length) throw new Error('Open Model or Playground with something on the bench');
     this.leavePhysics();
     this.hands.cancel();
@@ -315,7 +326,8 @@ export class Workshop implements Host {
     this.crossing = undefined;
     if (c.spread.size) c.explode(false);
     this.again = 0;
-    const p = this.physics = new Physics(c, this.world);
+    const p = this.physics = new Physics(c, this.world, kept);
+    this.kept = undefined;
     this.tell('Preparing physics…', 60);
     p.onerror = why => { if (this.physics === p) { this.leavePhysics(); this.refuse('Physics stopped: ' + why); } };
     p.onfeel = ({ kind, at, joules = 0 }) => {
@@ -365,13 +377,15 @@ export class Workshop implements Host {
     p.dispose();
   }
   private pausePhysics() {
-    if (this.physics) this.again = performance.now() + 700;
+    if (this.physics) { this.again = performance.now() + 700; this.kept = this.physics.keep(); }
     this.leavePhysics();
   }
   /** For good: the next run starts with magnets in place again. */
   private stopPhysics() {
     this.again = 0;
+    this.kept = undefined;
     this.world.magnets = true;
+    this.world.floor = 0;
     this.leavePhysics();
   }
   private resume(now: number) {
@@ -379,7 +393,7 @@ export class Workshop implements Host {
     if (this.busy || this.hands.busy) { this.again = Math.max(this.again, now + 700); return; }
     if (now < this.again) return;
     this.again = 0;
-    if (this.content.editable && this.content.parts.length) this.task(async () => this.enterPhysics())();
+    if (this.content.editable && this.content.parts.length) this.task(async () => this.enterPhysics(true))();
   }
   /** One setting or test by name, for the dial and for Omarchy. */
   private tryOut(what: string, piece?: Piece): string {
@@ -394,18 +408,18 @@ export class Workshop implements Host {
     if (stuff) {
       const p = one();
       world.materials.set(p.owner, stuff);
-      this.enterPhysics();
+      this.enterPhysics(true);
       return `${this.content.label(p)} is now ${MATERIALS[stuff].label}`;
     }
-    const surface = ({ 'steel above': 'above', 'steel below': 'below', 'no steel': 'none', 'steel auto': 'auto' } as const)[wish];
+    const surface = ({ 'steel above': 'above', 'steel below': 'below', 'steel wall': 'wall', 'steel vertical': 'wall', 'vertical steel': 'wall', 'steel upright': 'wall', 'no steel': 'none', 'steel auto': 'auto' } as const)[wish];
     if (surface) {
       world.plate = surface;
       this.enterPhysics();
-      return surface === 'none' ? 'no steel plate' : surface === 'auto' ? 'the steel plate is where the magnets face' : `a steel plate is ${surface} the models`;
+      return surface === 'none' ? 'no steel plate' : surface === 'auto' ? 'the steel plate is where the magnets face' : surface === 'wall' ? 'an upright steel plate stands ' + (on.built?.magnets.length ? 'where magnets can reach it, or behind the models when they face up or down' : 'behind the models') : `a steel plate is ${surface} the models`;
     }
-    const level = /^floor (up|down)(?: (\d+))?/.exec(wish);
+    const level = /^(?:floor|ground) (up|down)(?:(?: by)? (\d+(?:\.\d+)?) ?(mm|cm|m)?)?$/.exec(wish);
     if (level) {
-      const by = Math.min(2000, +(level[2] || 50)) * (level[1] === 'up' ? 1 : -1), was = on.built?.floor;
+      const by = Math.round(Math.min(2000, +(level[2] || 50) * ({ cm: 10, m: 1000 }[level[3]] || 1))) * (level[1] === 'up' ? 1 : -1), was = on.built?.floor;
       on.moveFloor(by);
       const stuck = by > 0 && on.built && on.built.floor === was;
       this.tell(stuck ? 'The ground is as high as it goes  /  It touches the lowest part' : `Ground ${by > 0 ? 'up' : 'down'}  /  ${Math.abs(by)} mm`);
@@ -436,7 +450,7 @@ export class Workshop implements Host {
       case 'magnets on': case 'magnets off': world.magnets = wish === 'magnets on'; this.enterPhysics(); return wish;
       case 'joints on': case 'joints off': world.moving = wish === 'joints on'; this.enterPhysics(); return wish;
     }
-    throw new Error('Physics can try: drop, drop high, pull, tilt, clamp, slow, normal speed, restart, drop 2 m (up to 5 m), magnets on or off, steel above, steel below, no steel, steel auto, floor up or down (mm), joints on or off, '
+    throw new Error('Physics can try: drop, drop high, pull, tilt, clamp, slow, normal speed, restart, drop 2 m (up to 5 m), magnets on or off, steel above, steel below, steel wall (upright), no steel, steel auto, floor up or down (mm), joints on or off, '
       + gravities.map(([n]) => n.toLowerCase()).join(', ') + ', or a material: ' + Object.keys(MATERIALS).join(', '));
   }
 
@@ -456,7 +470,7 @@ export class Workshop implements Host {
       this.shifted = 'dial';
       this.dial.pinned = true;      // put somewhere by hand
     } };
-    const target = this.tray.hit(ray, point, true) || moveDial(this.dial.handle(ray, point, true))
+    const target = this.tray.hit(ray, point, true) || this.finds.hit(ray, point, true) || moveDial(this.dial.handle(ray, point, true))
       || this.dial.hit(ray) || moveDial(this.dial.handle(ray, point, false));
     if (target) return target;
     const handle = this.guides.handle.position.clone().add(this.guides.ring.position);
@@ -464,16 +478,16 @@ export class Workshop implements Host {
       return { point: handle, drag: by => {
         this.bench.position.add(by.clone().applyQuaternion(this.bench.quaternion));
         // The bench moves. The dial and tray stay where they were put.
-        for (const p of [this.dial.rest.position, this.dial.root.position, this.tray.root.position]) p.sub(by);
+        for (const p of [this.dial.rest.position, this.dial.root.position, this.tray.root.position, this.finds.root.position]) p.sub(by);
         this.shifted = 'bench';
       } };
     // The gallery hangs behind the bench: whatever stands in front of it comes first.
-    const shelf = this.tray.hit(ray, point, false);
+    const shelf = this.tray.hit(ray, point, false) || this.finds.hit(ray, point, false);
     return shelf && !pick(this.content.parts, point, ray, new V()) ? shelf : undefined;
   }
-  poke(side: Side, tip: T.Vector3) { return this.dial.poke(side, tip) || this.tray.poke(side, tip); }
+  poke(side: Side, tip: T.Vector3) { return this.dial.poke(side, tip) || this.tray.poke(side, tip) || this.finds.poke(side, tip); }
 
-  waved(side: number, speed: number) { this.tray.wave(side, speed); }
+  waved(side: number, speed: number) { this.front?.wave(side, speed); }
 
   mark(point: T.Vector3) {
     // Kept in design space so the figure survives moving and zooming the bench.
@@ -631,9 +645,9 @@ export class Workshop implements Host {
   private focusText() {
     const c = this.content, job = store.job.value, list = (l: Piece[]) => l.slice(0, 5).map(name).join(', ') + (l.length > 5 ? ` and ${l.length - 5} more` : '');
     return [...this.attention().map(([how, l]) => `${how}: ${list(l)}.`),
-      this.found && this.tray.open ? `The gallery shows what was found (${this.tray.title.slice(7)}), in view: ${this.tray.view.map(m => `${m.found?.n}. ${m.title}`).join('; ')}.`
-        + (this.tray.pointed?.found ? ` Pointing at number ${this.tray.pointed.found.n}, "${this.tray.pointed.title}".` : '')
-        : this.tray.open ? `${this.gaze.gallery ? 'Looking at the gallery' : 'The gallery is open'}, showing: ${this.tray.view.map(m => m.title).join(', ') || 'nothing yet'} (${store.models.value.length} models in all).` : 'The gallery is closed.',
+      this.found && this.finds.open ? `A gallery of its own shows what was found (${this.finds.title.slice(7)}), in view: ${this.finds.view.map(m => `${m.found?.n}. ${m.title}`).join('; ')}.`
+        + (this.finds.pointed?.found ? ` Pointing at number ${this.finds.pointed.found.n}, "${this.finds.pointed.title}".` : '') : '',
+      this.tray.open ? `${this.gaze.gallery ? 'Looking at the gallery of the library' : 'The gallery of the library is open'}, showing: ${this.tray.view.map(m => m.title).join(', ') || 'nothing yet'} (${store.models.value.length} models in all).` : 'The gallery is closed.',
       `Style ${c.style}${this.section !== null ? ', cut open' : ''}${c.spread.size ? ', exploded' : ''}${c.isolated ? ', one part isolated' : ''}, magnet ${this.hands.magnet ? 'on' : 'off'}, a hand picks up: ${c.grip}.`,
       this.physics ? this.physics.summary() : '',
       this.crossing ? `Overlapping now: ${this.crossing.map(name).join(' and ')}.` : '',
@@ -721,9 +735,10 @@ export class Workshop implements Host {
       this.tell('Omarchy requested a view of the virtual workspace');
       return { ...this.status(), jpeg: this.capture() };
     }
-    if (r.action === 'physics_try') this.verdict = undefined;
+    const tries = r.action === 'physics_try' || r.action === 'physics_on';
+    if (tries) this.verdict = undefined;
     let said = this.arrange(r);
-    if (r.action === 'physics_try' && this.verdict) {
+    if (tries && this.verdict) {
       const { found } = this.verdict, result = await Promise.race([found, new Promise<string>(done => setTimeout(done, 15000, ''))]);
       this.verdict = undefined;
       said += result ? '. Result: ' + result : '; no result yet, it appears in the workshop';
@@ -736,6 +751,7 @@ export class Workshop implements Host {
         this.discard(parts);
         return this.status();
       }
+      if (r.action === 'clear') this.hands.cancel();
       if (this.hands.busy && !['add', 'pick'].includes(r.action)) throw new Error('Release the part before editing');
       said = await this.alter(r);
     }
@@ -746,16 +762,25 @@ export class Workshop implements Host {
   private arrange(r: Request): string | undefined {
     const c = this.content, { tray, dial } = this;
     switch (r.action) {
-      case 'gallery_open': this.library(); return 'the gallery is open';
+      case 'gallery_open': this.toggleLibrary(true); return 'the library is open' + (this.finds.open ? ', below what was found' : '');
       case 'gallery_close': this.toggleLibrary(false); return 'the gallery is closed';
-      case 'gallery_scroll': if (!tray.open) this.toggleLibrary(true); tray.scrollBy(r.by ?? 4); return 'scrolled';
+      case 'gallery_scroll': {
+        const other = this.finds.open && (this.front === this.finds || !tray.open);
+        if (!other && !tray.open) this.toggleLibrary(true);
+        (other ? this.finds : tray).scrollBy(r.by ?? 4);
+        return other ? 'scrolled what was found' : 'scrolled the library';
+      }
       case 'gallery_find': {
         const m = findModel(r.model || r.model_id || r.query || '');
-        if (!tray.open || this.found) this.library();
+        if (!tray.open) this.toggleLibrary(true);
         tray.show(m.id);
         return `"${m.title}" is in view`;
       }
-      case 'physics_on': if (this.physics) return 'physics was on already and goes on'; this.enterPhysics(); return 'physics is on: things have weight, magnets pull and gears turn. It goes on after edits until it is stopped';
+      case 'physics_on':
+        // A setting said along with it is meant.
+        if (r.value?.trim() && !/^(on|start|physics)$/i.test(r.value.trim())) return this.tryOut(r.value, r.part ? this.meant(r.part)[0] : undefined);
+        if (this.physics) return 'physics was on already and goes on';
+        this.enterPhysics(); return 'physics is on: things have weight, magnets pull and gears turn. It goes on after edits until it is stopped';
       case 'physics_try': return this.tryOut(r.value || '', r.part ? this.meant(r.part)[0] : undefined);
       case 'physics_off': this.stopPhysics(); return 'physics is off, the layout is as it was before';
       case 'magnet_on': case 'magnet_off': if (this.physics) return this.tryOut(r.action === 'magnet_on' ? 'magnets on' : 'magnets off'); this.magnet(r.action === 'magnet_on'); return '';
@@ -798,6 +823,7 @@ export class Workshop implements Host {
     this.dial.rest.position.copy(this.dial.dock.position);
     this.dial.rest.quaternion.copy(this.dial.dock.quaternion);
     this.tray.home();
+    this.carried = false;
     this.keep();
   }
 
@@ -861,7 +887,7 @@ export class Workshop implements Host {
         const list = this.found;
         if (!list && r.model) return this.addOnce(findModel(r.model).id);
         if (!list) throw new Error('Nothing has been searched for. Call search first, or add for a library model');
-        const m = r.index ? list[r.index - 1] : r.model ? choose(r.model, list, x => x.title, 'found model') : this.tray.pointed;
+        const m = r.index ? list[r.index - 1] : r.model ? choose(r.model, list, x => x.title, 'found model') : this.finds.pointed;
         if (!m?.found) throw new Error(r.index ? `There are ${list.length} found models` : 'Which one? Give its number');
         const id = await this.fetch(m.found);
         if (!this.content.editable) await this.open('Playground');
@@ -875,6 +901,14 @@ export class Workshop implements Host {
     }
     if (!c.editable) throw new Error('Open Model or Playground first');
     if (r.action === 'explode' || r.action === 'assemble') { this.edit(() => c.explode(r.action === 'explode')); return; }
+    if (r.action === 'clear') {
+      const n = new Set(c.parts.map(q => q.owner)).size;
+      if (!n) return 'the bench was empty already';
+      c.checkpoint();
+      this.discard([...c.parts]);
+      this.tell('The bench is empty  /  Undo brings everything back', 8);
+      return `the bench is empty, ${n} model${n > 1 ? 's' : ''} removed; undo brings all back`;
+    }
     const named = this.named(r), [p] = named;
     const label = named.length > 1 ? c.label(p) : p.name;
     switch (r.action) {
@@ -885,7 +919,12 @@ export class Workshop implements Host {
         return;
       case 'lock': case 'unlock': for (const q of named) q.frozen = r.action === 'lock'; return;
       case 'detach': this.edit(() => c.unlink(named)); return;
-      case 'discard': c.checkpoint(); this.discard(named); return;
+      case 'discard': {
+        const rest = c.parts.filter(q => q.owner === p.owner && !named.includes(q)).length, whole = c.label(p);
+        c.checkpoint();
+        this.discard(named);
+        return rest ? `only the part ${p.name} is gone, ${rest} more of "${whole}" are still there. To remove all of it name the model; clear empties the bench` : `"${whole}" is gone, all of it`;
+      }
       case 'duplicate': {
         const { grip } = c;
         c.grip = named.length > 1 ? 'Model' : 'Part';
@@ -1058,6 +1097,7 @@ export class Workshop implements Host {
         { icon: 'magnet', label: 'Steel: auto', on: world.plate === 'auto', act: go('steel auto') },
         { icon: 'frame', label: 'Steel above', on: world.plate === 'above', act: go('steel above') },
         { icon: 'frame', label: 'Steel below', on: world.plate === 'below', act: go('steel below') },
+        { icon: 'section', label: 'Steel wall', on: world.plate === 'wall', act: go('steel wall') },
         { icon: 'minus', label: 'No steel', on: world.plate === 'none', act: go('no steel') },
         { icon: 'next', label: 'Ground up', act: go('floor up') },
         { icon: 'drop', label: 'Ground down', act: go('floor down') },
@@ -1168,7 +1208,7 @@ export class Workshop implements Host {
   }
 
   private printer(now: number) {
-    const live = this.content.stage === 'Live' && !this.tray.open, { telemetry: t, camera2d: view, feed } = this;
+    const live = this.content.stage === 'Live' && !this.tray.open && !this.finds.open, { telemetry: t, camera2d: view, feed } = this;
     t.plane.visible = live;
     view.plane.visible = live && !!feed.image;
     if (!live) return;
@@ -1224,8 +1264,9 @@ export class Workshop implements Host {
   private notice({ position: p, orientation: o }: XRRigidTransform, now: number) {
     const turned = new T.Quaternion().copy(o), back = this.bench.quaternion.clone().invert(), inverse = this.bench.matrixWorld.clone().invert();
     const ray = new T.Ray(new V().copy(p), new V(0, 0, -1).applyQuaternion(turned)).applyMatrix4(inverse);
-    const shelf = this.tray.root.position.clone().sub(ray.origin);
-    this.browsing = this.tray.open && ray.direction.angleTo(shelf) < .65 ? new V(1, 0, 0).applyQuaternion(turned).applyQuaternion(back) : undefined;
+    const off = (t: Tray) => ray.direction.angleTo(t.root.position.clone().sub(ray.origin));
+    this.front = [this.tray, this.finds].filter(t => t.open && off(t) < .65).sort((a, b) => off(a) - off(b))[0];
+    this.browsing = this.front ? new V(1, 0, 0).applyQuaternion(turned).applyQuaternion(back) : undefined;
     if (now < this.gaze.at) return;
     const part = this.hands.busy || this.busy ? undefined : pick(this.content.parts.filter(q => q.key !== 'plate'), new V(9, 9, 9), ray, new V());
     this.gaze = { part, gallery: !part && !!this.browsing, at: now + 300 };
@@ -1277,6 +1318,7 @@ export class Workshop implements Host {
       root.position.lerp(rest.position, Math.min(1, dt * 8));
       root.quaternion.slerp(rest.quaternion, Math.min(1, dt * 8));
     }
+    if (this.shifted === 'finds') this.finds.root.quaternion.copy(facing(this.finds.root.position));
     if (this.shifted === 'tray') this.tray.root.quaternion.copy(facing(this.tray.root.position));
     if (this.shifted) this.keep();
     this.shifted = undefined;
@@ -1285,7 +1327,7 @@ export class Workshop implements Host {
     dial.shown += ((wanted ? 1 : 0) - dial.shown) * Math.min(1, dt * 12);
     root.visible = dial.shown > .03;
     root.scale.setScalar(Math.max(.001, (follow ? .7 : .84) * dial.shown));
-    this.dial.update(now, ...this.items(), { icon: 'library', label: 'Library', on: this.tray.open, act: () => this.found ? this.library() : this.toggleLibrary() });
+    this.dial.update(now, ...this.items(), { icon: 'library', label: 'Library', on: this.tray.open, act: () => this.toggleLibrary() });
     if (this.paired && !this.voice.active && this.wake.state === 'off' && now > this.wake.retry) void this.wake.start();
     else if (this.voice.active && this.wake.state !== 'off') this.wake.stop();
     else this.wake.check(performance.now());
@@ -1294,8 +1336,15 @@ export class Workshop implements Host {
     const disposable = !this.physics && this.hands.busy && c.editable && c.grip !== 'All';
     this.portal.hot = disposable && this.hands.reach.some(p => this.portal.inside(p));
     this.portal.tick(dt, disposable);
-    this.tray.tick(dt, now, this.found || store.models.value);
-    this.toast.plane.position.y = this.tray.open ? this.found ? .485 : .425 : .185;      // above the gallery
+    if (!this.carried) {
+      const { position: p, quaternion: q } = this.finds.root, above = this.tray.open;
+      const to = this.tray.root.position.clone().add(new V(0, above ? .385 : 0, above ? .03 : 0).applyQuaternion(this.tray.root.quaternion));
+      if (this.finds.root.visible) p.lerp(to, Math.min(1, dt * 7)); else p.copy(to);
+      q.copy(this.tray.root.quaternion).multiply(new T.Quaternion().setFromAxisAngle(new V(1, 0, 0), above ? .3 : 0));      // it leans towards the eyes
+    }
+    this.tray.tick(dt, now, store.models.value);
+    this.finds.tick(dt, now, this.found || []);
+    this.toast.plane.position.y = this.tray.open ? .425 : this.finds.open ? .485 : .185;      // above the gallery
     this.sparks.tick(dt);
     this.guides.tick(now, this.busy);
     this.guides.select(this.chosen());
@@ -1315,7 +1364,7 @@ export class Workshop implements Host {
     cut.value.w = 1e5;
     this.voice.stop();
     this.wake.dispose();
-    for (const o of [this.guides, this.dial, this.hands, this.tray, this.portal, this.contact, this.sparks, this.callout, this.lab,
+    for (const o of [this.guides, this.dial, this.hands, this.tray, this.finds, this.portal, this.contact, this.sparks, this.callout, this.lab,
       this.toast, this.telemetry, this.camera2d, this.ruler.label, this.sound, this.content]) o.dispose();
     this.guides.brackets.geometry.dispose();
     this.ruler.line.geometry.dispose();

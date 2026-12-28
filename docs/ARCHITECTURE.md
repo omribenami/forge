@@ -22,7 +22,7 @@ This file is the CONTRACT between components. Change it only together with every
   data/gcode/<gcode_id>.gcode + <gcode_id>.json (meta) + <gcode_id>.toolpath.bin + <gcode_id>.layers.json
   data/snapshots/<yyyymmdd>/<ts>-<camera>.jpg
   data/timelapse/<job_id>/<frame>.jpg (+ <job_id>.mp4 when done)
-  data/state/*.json                           job history, vision settings, attention requests
+  data/state/*.json                           job history, vision settings, attention requests, the playground scene
   ```
 - IDs: short url-safe strings (`forge.store.new_id(prefix)`, e.g. `m_8f3k2a`, `g_...`, `j_...`, `a_...`).
 
@@ -216,7 +216,7 @@ Vision (vision owner):
   (resume → jobs.resume, cancel → jobs.cancel, ignore → resume and suppress the same issue kind for 10 min)
 - `GET /timelapse/{job_id}.mp4`
 
-Playground stores the assembly in printer mm, Z up. `GET /playground` returns scene, catalog and recent focus. `PUT /playground` merges fields and `DELETE /playground` clears the scene. `POST /playground/remove` takes a unique reference `ref_id`. Changes broadcast as `playground.state`.
+Playground stores the assembly in printer mm, Z up. `GET /playground` returns scene, catalog and recent focus. `PUT /playground` merges fields and `DELETE /playground` clears the scene. The scene is stored and survives a restart; models deleted meanwhile are left out. `POST /playground/remove` takes a unique reference `ref_id`. Changes broadcast as `playground.state`.
 
 The optional scene field `physics` holds part settings for the physics check, by scene id (`base` for the primary): `{material?, held?, glued_to?, flip?}`. `material` is one of pla, petg, abs, tpu, rubber, wood, steel, ferrite, n35, n42, n52; `glued_to` is another scene id; `flip` turns a magnet's north to local −Z. Sending `physics` replaces the whole map, `{}` clears it, and settings of removed parts are dropped. The simulation itself runs in one browser and is never broadcast.
 

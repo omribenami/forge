@@ -388,7 +388,7 @@ try {
   const had = (await cmd('status')).count;
   const search = await ask('search',{query:'charging handle'}); console.log(search.message.slice(0,400));
   assert(search.ok && /12 models/.test(search.message) && /1\. Charging handle 1 \(Thingiverse\)/.test(search.message) && /look only/.test(search.message));
-  await page.waitForFunction(()=>window.__quest.tray.open && [...window.__quest.tray.minis.values()].some(m=>m.model.found && m.picture)); await page.waitForTimeout(1500);
+  await page.waitForFunction(()=>window.__quest.finds.open && [...window.__quest.finds.minis.values()].some(m=>m.model.found && m.picture)); await page.waitForTimeout(1500);
   if (process.env.SHOT) await page.screenshot({path:process.env.SHOT.replace('.png','-found.png')});
   const refused = await ask('pick',{index:12});
   assert(!refused.ok && /signed in/.test(refused.message), refused.message);
@@ -397,15 +397,23 @@ try {
   assert(/Already in the user's own library.*[Kk]nob/.test((await ask('search',{query:'knob'})).message)); await ask('search',{query:'charging handle'});
   assert((await cmd('status')).count > had, 'The picked model must be on the bench');
   await calm();
-  const more = (await cmd('status')).count, spot = await world(await page.evaluate(()=>{ const t=window.__quest.tray; return t.spot(t.view[0].id).toArray(); }));
+  const more = (await cmd('status')).count, spot = await world(await page.evaluate(()=>{ const t=window.__quest.finds; return t.spot(t.view[0].id).toArray(); }));
   await tick({point:{x:spot[0],y:spot[1],z:spot[2]},aim:{x:1.5,y:1.5,z:0}}); await tick({down:true});
   const [tx,ty,tz] = await world([.12,.05,.05]);
   await tick({point:{x:(spot[0]+tx)/2,y:ty,z:tz}}); await tick({point:{x:tx,y:ty,z:tz}}); await page.waitForTimeout(150); await tick({down:false});
   await page.waitForFunction(n=>window.__quest.content.parts.length > n, more);
   await tick({point:{x:.4,y:-.2,z:-.3}});
   assert((await ask('gallery_open')).ok);
-  assert.equal(await page.evaluate(()=>!!window.__quest.tray.view[0].found), false, 'The gallery is the library again');
+  // Both at once: the library stays the library, and what was found hangs above it.
+  await page.waitForTimeout(900);
+  const shelves = await page.evaluate(()=>{ const q=window.__quest; return { lib: q.tray.open && !q.tray.view[0].found, finds: q.finds.open && !!q.finds.view[0].found, apart: q.finds.root.position.y - q.tray.root.position.y }; });
+  console.log('library and finds', JSON.stringify(shelves)); assert(shelves.lib && shelves.finds && shelves.apart > .34);
+  if (process.env.SHOT) await page.screenshot({path:process.env.SHOT.replace('.png','-both.png')});
   await ask('gallery_close');
+  assert.equal(await page.evaluate(()=>window.__quest.finds.open), false, 'Closing puts both away');
+  // One order empties the bench, one undo brings it back.
+  const total = (await cmd("status")).count, cleared = await ask('clear'); console.log(cleared.message.slice(0,120));
+  assert(cleared.ok && (await cmd('status')).count === 0); assert((await ask('undo')).ok); await calm(); assert.equal((await cmd("status")).count, total);
   await page.waitForFunction(()=>window.contexts?.scene && window.contexts?.focus);
   console.log(await page.evaluate(()=>contexts.focus));
   // Selection survives a visit to the other stages.

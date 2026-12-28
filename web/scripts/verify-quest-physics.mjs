@@ -83,7 +83,8 @@ function chain() {
 const real = process.env.MODELS && JSON.parse(fs.readFileSync(process.env.MODELS, 'utf8'));
 const files = real ? Object.fromEntries(['fidget', 'mount', 'pad', 'toy'].map((k) => [k, fs.readFileSync(real[k].glb)]))
   : { fidget: glb(fidget()), mount: glb(mount()), pad: glb(pad()), toy: glb(chain()) };
-const names = { fidget: 'Planetary fidget', mount: 'Magnetic mount', pad: 'Game controller', toy: 'Flexi chain' };
+files.slab = glb([{ name: 'p0', geo: new T.BoxGeometry(240, 290, 5, 190, 190, 1) }]);      // 145000 triangles
+const names = { fidget: 'Planetary fidget', mount: 'Magnetic mount', pad: 'Game controller', toy: 'Flexi chain', slab: 'Dense slab' };
 const seat = real?.pad || { position: [0, 24.5, 36], rotation: [0, 0, 0] };
 const count = (b) => JSON.parse(b.subarray(20, 20 + b.readUInt32LE(12))).meshes.length;
 const scenes = { mount: { model_id: 'm_mount', refs: [{ id: 'pad', shape: 'model', model_id: 'm_pad', label: names.pad, ...seat, glb: undefined, scale: 1, visible: true }] }, fidget: { model_id: 'm_fidget', refs: [] },
@@ -102,8 +103,8 @@ async function enter(kind) {
   page.on('request', (r) => { if (r.method() !== 'GET') writes.push(r.method() + ' ' + r.url()); });
   await page.route('**/api/quest/voice', (r) => r.fulfill({ json: { enabled: false, paired: false } }));
   await page.route('**/api/playground', (r) => r.fulfill({ json: { scene: scenes[kind] } }));
-  await page.route('**/api/models/m_{fidget,mount,pad,toy}**', (r) => {
-    const [, id, rest] = r.request().url().match(/m_(fidget|mount|pad|toy)(\/glb)?/);
+  await page.route('**/api/models/m_{fidget,mount,pad,toy,slab}**', (r) => {
+    const [, id, rest] = r.request().url().match(/m_(fidget|mount|pad|toy|slab)(\/glb)?/);
     return rest ? r.fulfill({ body: files[id], contentType: 'model/gltf-binary' }) : r.fulfill({ json: { ...sample, id: 'm_' + id, title: names[id], glb_url: `/api/models/m_${id}/glb`,
       parts: Array.from({ length: count(files[id]) }, (_, i) => ({ ...sample.parts[0], id: 'p' + i, name: 'p' + i })) } });
   });
@@ -150,7 +151,7 @@ async function enter(kind) {
   await page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 });
   console.log(kind, 'ready after', Date.now() - t, 'ms');
   const stop = async () => {
-    await press('Stop');
+    await press('Stop'); await page.waitForTimeout(200);      // news still on its way must not move anything
     assert.deepEqual(await page.evaluate(() => poses()), before, 'The layout must come back exactly');
     assert.equal(await page.evaluate(() => window.__quest.content.dirty), false, 'Physics must not leave unsaved changes');
     assert.deepEqual(writes, [], 'Physics must not write to Forge');
@@ -345,10 +346,62 @@ async function voice() {
   await page.close();
 }
 
+/** What went wrong for a user in a real session: enlarging, adding and lowering the ground while physics is on. */
+/** Two dense models are slow to measure for Omarchy. The next model must not wait for that, and hands work meanwhile. */
+async function dense() {
+  const { page } = await enter('fidget');
+  const order = (r) => page.evaluate(async (q) => { const t = performance.now(); let said; try { said = await window.__quest.order(q); } catch (e) { said = 'NO: ' + e.message; } return { said, ms: performance.now() - t }; }, r);
+  const first = await order({ action: 'add', model_id: 'm_slab' }); assert.match(first.said, /^Done/);
+  const held = page.evaluate(() => new Promise((done) => { const q = window.__quest, t = performance.now(), go = () => q.busy ? done(q.loading) : performance.now() - t > 9000 ? done('never') : setTimeout(go, 1); go(); }));
+  const next = await order({ action: 'add', model_id: 'm_mount' });
+  console.log('dense model added in', first.ms.toFixed(0), 'ms, the next one in', next.ms.toFixed(0), 'ms; hands blocked while it loads:', await held);
+  assert.match(next.said, /^Done/); assert(next.ms < 12000, 'The next model waited for a measurement'); assert.equal(await held, false);
+  assert.equal(await page.evaluate(() => window.__quest.busy), false);
+  console.log('PASS: dense models');
+  await page.close();
+}
+
+async function session() {
+  const { page, press } = await enter('toy');
+  const ask = (r) => page.evaluate(async (q) => { try { return (await window.__quest.command({ key: 'k', ...q })).said || ''; } catch (e) { return 'NO: ' + e.message; } }, r);
+  const on = () => page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 });
+  const joints = () => page.evaluate(() => window.__quest.physics.built.links.find((l) => l.id === 'base')?.kinds.length);
+  const at = () => page.evaluate(() => { const q = window.__quest; return Object.fromEntries(q.content.parts.map((p) => [p.key, [p.position.x, p.position.y, p.position.z].map((v) => v * 1000)])); });
+  const apart = (a, b) => Math.max(...Object.keys(a).map((k) => Math.hypot(...a[k].map((v, i) => v - b[k][i]))));
+  const laid = await at(), links = await joints(); assert(links > 0);
+  // The ground follows even when it is asked for in the wrong place.
+  const floor = () => page.evaluate(() => window.__quest.physics.built.floor), was = await floor();
+  console.log(await ask({ action: 'physics_on', value: 'floor down 30 cm' })); assert(Math.abs(await floor() - was + 300) < .01);
+  await page.waitForTimeout(2500);
+  const lay = await at(); console.log('fell', apart(laid, lay).toFixed(0), 'mm'); assert(apart(laid, lay) > 200);
+  // Another model comes in: what fell stays where it lies.
+  const shown = page.evaluate(() => new Promise((done) => { let top = -1e9; const t = performance.now(), go = () => { const p = window.__quest.content.parts[0].position.y * 1000; if (window.__quest.physics?.ready || performance.now() - t < 300) top = Math.max(top, p); performance.now() - t < 2500 ? requestAnimationFrame(go) : done(top); }; go(); }));
+  await ask({ action: 'add', model_id: 'm_mount' }); await on(); await page.waitForTimeout(900);
+  const after = await at(); console.log('moved by adding a model', apart(lay, after).toFixed(1), 'mm; highest shown', (await shown).toFixed(0), 'laid at', Object.values(laid)[0][1].toFixed(0));
+  assert(apart(lay, after) < 4, 'What lies there stays there'); assert(await shown < Object.values(laid)[0][1] - 150, 'It never jumps back in between');
+  await page.screenshot({ path: `${SHOT}/added.png` });
+  // Larger: every joint still works, and time runs as fast as before.
+  for (const factor of [2, 2]) {
+    const said = await ask({ action: 'scale', part: names.toy, factor }); assert(!/^NO/.test(said), said);
+    await page.waitForTimeout(800); await on(); assert.equal(await joints(), links, 'Enlarging must keep the joints');
+  }
+  console.log('joints at 4 times the size', await joints());
+  // Upright steel, solid enough to be seen.
+  console.log(await ask({ action: 'physics_try', value: 'steel wall' })); await on();
+  assert(await page.evaluate(() => { const { size } = window.__quest.physics.built.plate; return Math.min(size[0], size[1]) < 5 && size[2] >= 200; }));
+  await page.waitForTimeout(500); await page.screenshot({ path: `${SHOT}/steel-wall.png` });
+  const part = await ask({ action: 'discard', part: await page.evaluate(() => window.__quest.content.parts[0].key) }); console.log(part); assert.match(part, /only the part .* more/);
+  await page.waitForTimeout(800); await on();
+  console.log(await ask({ action: 'clear' })); assert.equal(await page.evaluate(() => window.__quest.content.parts.length), 0);
+  await page.waitForTimeout(1200); assert.equal(await page.evaluate(() => !!window.__quest.physics), false);
+  console.log('PASS: a real session');
+  await page.close();
+}
+
 try {
   for (let i = 0; i < 60; i++) { try { if ((await fetch(base + '/api/health')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 100)); }
   const results = [];
-  for (const check of [magnets, spin, suite, voice]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
+  for (const check of [magnets, spin, suite, voice, session, dense]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
   for (const r of results) if (r.status === 'rejected') console.error(r.reason);
   assert(results.every((r) => r.status === 'fulfilled')); assert.deepEqual(errors, []);
 } finally { await browser.close(); server.kill(); }

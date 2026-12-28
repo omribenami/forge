@@ -13,14 +13,14 @@ from forge.playground import PlaygroundError, PlaygroundHub
 
 
 @pytest.fixture
-def assembly():
+def assembly(tmp_path):
     meshes = {
         "mount": trimesh.creation.box([10, 10, 10]),
         "part": trimesh.creation.box([4, 2, 2]).apply_translation([50, 20, 10]),
     }
     library = SimpleNamespace(get=meshes.get, load_bodies=lambda mid: [Body(mid, meshes[mid])])
     services = SimpleNamespace(library=library)
-    hub = services.playground = PlaygroundHub(Config(), EventBus(), services)
+    hub = services.playground = PlaygroundHub(Config(data_dir=str(tmp_path)), EventBus(), services)
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
     return hub, request, meshes
 

@@ -18,12 +18,12 @@ class Library:
 
 
 @pytest.fixture
-def hub() -> PlaygroundHub:
+def hub(tmp_path) -> PlaygroundHub:
     bus = EventBus()
     frames: list[dict] = []
     bus.listen(frames.append)
     services = SimpleNamespace(library=Library())
-    pg = PlaygroundHub(Config(), bus, services)
+    pg = PlaygroundHub(Config(data_dir=str(tmp_path)), bus, services)
     pg.frames = frames  # type: ignore[attr-defined]
     return pg
 
@@ -229,3 +229,19 @@ async def test_physics_settings_follow_their_parts(hub):
             await hub.set_scene({"physics": bad})
     assert hub.snapshot() == scene
     assert "physics" not in await hub.clear()
+
+
+async def test_the_scene_survives_a_restart(hub):
+    kept = await hub.set_scene({"model_id": "m_known", "name": "fit", "refs": [{"shape": "box"}, {"shape": "model", "model_id": "m_known"}],
+                                "physics": {"base": {"material": "petg"}}})
+    again = PlaygroundHub(hub.config, EventBus(), hub.services)
+    await again.start()
+    assert again.snapshot() == kept
+    # A model deleted meanwhile takes only itself along.
+    fewer = PlaygroundHub(hub.config, EventBus(), SimpleNamespace(library=SimpleNamespace(get=lambda _: None)))
+    await fewer.start()
+    assert fewer.snapshot()["model_id"] is None and [r["shape"] for r in fewer.snapshot()["refs"]] == ["box"]
+    await hub.clear()
+    empty = PlaygroundHub(hub.config, EventBus(), hub.services)
+    await empty.start()
+    assert empty.snapshot()["refs"] == [] and empty.snapshot()["model_id"] is None

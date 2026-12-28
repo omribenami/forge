@@ -202,9 +202,34 @@ try {
   const spot = (m) => new T.Vector3().setFromMatrixPosition(new T.Matrix4().compose(new T.Vector3(...broken.position), new T.Quaternion(...broken.quaternion), new T.Vector3(1, 1, 1)).multiply(new T.Matrix4().fromArray(m)));
   for (const m of broken.inner) assert(spot(m).length() < 600, 'pieces stay near');
   hard.act({ do: 'reset' }); live(1, hard); assert(!hard.state()[0].loose); near(hard.state()[0].position[2], 20, .02, 'whole again, mm');
+  // A model made larger is the same model: same joints, same time for a fall, no slow motion; read once, used again.
+  const flexi = (zoom, extra = {}) => new Workbench(RAPIER, { things: [{ id: 'f', shape: 'arms', zoom, position: [0, 0, 300], quaternion: [0, 0, 0, 1], solids: zoom === 1 ? [raw(pin), raw(arm(-15))] : [], physics: { material: 'pla', held: false, glued_to: null, flip: false }, ...extra }], magnets: true, gravity: 1, moving: true });
+  for (const zoom of [1, 2, 4, .5]) {
+    const b = flexi(zoom);
+    assert.deepEqual(b.built.links[0]?.kinds, ['hinge'], `${zoom} times the size, still a hinge`);
+    b.sim.level(-2000); live(.3, b);
+    near(300 - b.state()[0].position[2], 441, .05, `fall in 0.3 s at ${zoom} times the size, mm`);
+    near(b.state()[0].grams / flexi(1).state()[0].grams, zoom ** 3, .02, 'weight by volume');
+  }
+  // It goes on from where it lay, on the ground that was there, and still restarts as laid out.
+  const lay = flexi(1); live(3, lay);
+  const [there] = lay.state(), world0 = new T.Matrix4().compose(new T.Vector3(...there.position), new T.Quaternion(...there.quaternion), new T.Vector3(1, 1, 1));
+  const now = there.inner.map((g) => { const p = new T.Vector3(), q = new T.Quaternion(); world0.clone().multiply(new T.Matrix4().fromArray(g)).decompose(p, q, new T.Vector3()); return { position: p.toArray(), quaternion: q.toArray() }; });
+  const on = flexi(1, { now }); live(1, on);
+  assert(new T.Vector3(...on.state()[0].position).distanceTo(new T.Vector3(...there.position)) < 2, 'stays where it lay');
+  on.act({ do: 'reset' }); near(on.state()[0].position[2], 300, .01, 'restart as laid out, mm');
+  // A finely faceted part costs the engine no more than a plain one: only the corners that matter meet the ground.
+  const fine = new Sim(RAPIER, [part('n', 60, new T.TorusKnotGeometry(30, 9, 300, 40))], 0);
+  const corners = fine.bodies[0].parts[0].ground.concat(fine.bodies[0].parts[0].colliders).filter((c) => c.shape.type === RAPIER.ShapeType.ConvexPolyhedron).map((c) => c.vertices().length / 3);
+  console.log('corners of a fine hull', corners.join()); assert(corners.length && Math.max(...corners) < 250);
+  run(fine, 4); assert(!fine.reading('n').moving, 'it comes to rest');
+  // Dropped in from above, everything lies still before the ground leans.
+  const late = new Workbench(RAPIER, { things: [{ id: 'c', position: [0, 0, 415], quaternion: [0, 0, 0, 1], solids: [solid(new T.BoxGeometry(30, 30, 30))], physics: { material: 'pla', held: false, glued_to: null, flip: false } }], magnets: true, gravity: 1, moving: true, floor: -400 });
+  late.act({ do: 'tilt' }); live(8, late); console.log('tilt after a fall', JSON.stringify(late.report)); near(late.report.value, 21.8, .1, 'slides at, degrees');
   // Steel where it is asked for.
   const plated = (plate) => new Workbench(RAPIER, { things: [{ id: 'c', position: [0, 0, 15], quaternion: [0, 0, 0, 1], solids: [solid(new T.BoxGeometry(30, 30, 30))], physics: { material: 'pla', held: false, glued_to: null, flip: false } }], magnets: true, gravity: 1, moving: true, plate });
   assert(!plated('auto').built.plate && !plated('none').built.plate); assert(plated('above').built.plate.position[2] > 100);
+  const wall = plated('wall').built.plate; assert(wall.size[1] < 5 && wall.size[2] >= 200 && wall.position[1] > 40, 'an upright plate behind');
   const under = plated('below'); live(1, under); assert.deepEqual(under.state()[0].on, ['steel']);
   console.log('PASS: physics');
 } finally { await server.close(); }

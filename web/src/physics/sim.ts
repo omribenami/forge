@@ -4,7 +4,7 @@
 import * as THREE from 'three';
 import type RAPIER from '@dimforge/rapier3d-compat';
 import type { PartPhysics, PlaygroundRef } from '../types';
-import { columns, feet, open, thin, type Train } from './shape';
+import { columns, husk, open, thin, type Foot, type Train } from './shape';
 
 type Rapier = typeof RAPIER;
 const V = THREE.Vector3, Q = THREE.Quaternion;
@@ -66,6 +66,8 @@ export type SimPart = {
   roof?: number;
   /** its surface has holes, so it is filled with solid columns; found out here when not given */
   shell?: boolean;
+  /** what collides for each of `solids`, when already known */
+  lean?: Lean[];
   /** gears inside this part that turn; members index `solids` */
   train?: Train;
 };
@@ -147,6 +149,17 @@ function weld(solid: Solid, detail: number): Solid {
   const { vertices, indices } = thin(solid, solid.indices.length > detail * 300 ? Math.max(size.x, size.y, size.z) / detail : 1e-3);
   return { vertices: vertices.map((v) => v / 10), indices };
 }
+
+/** What collides in place of a solid, cm: its thinned surface, and the corners of its hull and points to stand on. */
+export type Lean = { mesh: Solid; hull: Float32Array; feet: Foot[] };
+export function lean(solid: Solid, detail: number): Lean {
+  const mesh = weld(solid, detail);
+  if (meshVolume(mesh) < 0) for (let i = 0; i < mesh.indices.length; i += 3) mesh.indices.subarray(i, i + 2).reverse(); // inside out
+  return { mesh, ...husk(mesh.vertices) };
+}
+/** The same, made larger or smaller. */
+export const resize = ({ mesh, hull, feet }: Lean, k: number): Lean => ({ mesh: { vertices: mesh.vertices.map((v) => v * k), indices: mesh.indices },
+  hull: hull.map((v) => v * k), feet: feet.map(({ at, way }) => ({ at: at.clone().multiplyScalar(k), way })) });
 
 /** Even points over a disc, a rectangle or a sphere. */
 function disc(radius: number, n = 61): THREE.Vector2[] {
@@ -375,15 +388,14 @@ export class Sim {
           volumes.push(Math.abs(meshVolume(raw)) / 1000);
           continue;
         }
-        const mesh = weld(raw, this.detail), signed = meshVolume(mesh), real = Math.abs(signed);
-        if (signed < 0) for (let i = 0; i < mesh.indices.length; i += 3) mesh.indices.subarray(i, i + 2).reverse(); // inside out
-        const desc = R.ColliderDesc.convexHull(mesh.vertices);
+        const { mesh, hull: corners, feet } = p.lean?.[i] || lean(raw, this.detail), real = Math.abs(meshVolume(mesh));
+        const desc = R.ColliderDesc.convexHull(corners);
         if (!desc) continue;
         const hull = place(desc), full = hull.volume(), stand: RAPIER.Collider[] = [];
-        for (const p of feet(mesh.vertices, 0.03)) {
+        for (const { at: corner, way } of feet) {
           const c = place(R.ColliderDesc.ball(0.03));
           colliders.pop();
-          c.setTranslationWrtParent(p.applyQuaternion(turn).add(at));
+          c.setTranslationWrtParent(corner.clone().addScaledVector(way, 0.03).applyQuaternion(turn).add(at));
           c.setMass(0);
           stand.push(c);
         }
@@ -527,7 +539,7 @@ export class Sim {
     this.matrix(b).multiply(part.local).decompose(at, turn, new V());
     const volume = part.solids.map((s) => Math.abs(meshVolume(s))), all = volume.reduce((x, y) => x + y, 0) || 1, burst = 0.1 * Math.max(speed.length(), 200);
     b.debris = part.solids.flatMap((s, i) => {
-      const desc = R.ColliderDesc.convexHull(weld(s, this.detail).vertices);
+      const desc = R.ColliderDesc.convexHull(part.lean?.[i].hull || lean(s, this.detail).hull);
       if (!desc) return [];
       const rb = world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(at.x, at.y, at.z).setRotation(turn).setAngularDamping(8).setLinearDamping(3).setCcdEnabled(true));
       world.createCollider(desc.setMass(Math.max(0.05, part.mass * volume[i] / all)).setFriction(part.mat.friction).setRestitution(part.mat.bounce).setCollisionGroups(meets(0x2000, 0xffff & ~0x2000)), rb);
@@ -552,6 +564,11 @@ export class Sim {
     });
   }
 
+  /** Put a part somewhere, at rest (mm). */
+  put(id: string, position: THREE.Vector3, quaternion: THREE.Quaternion): void {
+    const p = this.parts.get(id);
+    if (p && !p.body.held) this.place(p.body, new THREE.Matrix4().compose(position.clone().divideScalar(10), quaternion, new V(1, 1, 1)).multiply(p.local.clone().invert()));
+  }
   /** Out of the way until the next reset. */
   banish(id: string): void {
     const b = this.parts.get(id)?.body;

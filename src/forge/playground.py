@@ -6,18 +6,21 @@ primitive from the catalog (surface, box, cylinder, sphere, a controller proxy) 
 model used as context. Transforms live in the model's own content space — printer millimetres, Z up —
 so a reference at `[0, 0, 0]` sits at the model's origin and the HUD can drop the whole group into the
 same normalisation the model gets. The hub validates a scene, keeps it, and rebroadcasts it as
-`playground.state`; the REST API sets/clears it for assistants and the HUD edits it the same way.
+`playground.state`; it is stored in `<data>/state/playground.json` and survives a restart. The REST API sets/clears it for assistants and the HUD edits it the same way.
 """
 from __future__ import annotations
 
 import copy
 import inspect
+import logging
 import math
 from typing import Any
 
 from .config import Config
 from .events import EventBus
-from .store import new_id
+from .store import new_id, read_json, write_json
+
+log = logging.getLogger(__name__)
 
 # shape -> label + default dimensions (millimetres). The catalog is served to assistants so they can
 # compose a scene without guessing field names.
@@ -114,6 +117,26 @@ class PlaygroundHub:
         self.bus = bus
         self.services = services
         self._state = _initial_state()
+        self.path = config.data / "state" / "playground.json"
+
+    async def start(self) -> None:
+        """The scene from before the restart, without models that are gone since."""
+        saved = read_json(self.path, None)
+        if not isinstance(saved, dict):
+            return
+        gone = set()
+        for ident in {saved.get("model_id"), *(r.get("model_id") for r in saved.get("refs") or [])} - {None}:
+            try:
+                await self._existing(ident)
+            except PlaygroundError:
+                gone.add(ident)
+        saved["refs"] = [r for r in saved.get("refs") or [] if r.get("model_id") not in gone]
+        if saved.get("model_id") in gone:
+            saved["model_id"] = None
+        try:
+            await self.set_scene(saved)
+        except PlaygroundError as exc:
+            log.warning("the stored playground scene could not be used: %s", exc.message)
 
     @property
     def state(self) -> dict[str, Any]:
@@ -262,6 +285,10 @@ class PlaygroundHub:
         return out
 
     def _publish_state(self) -> None:
+        try:
+            write_json(self.path, self._state)
+        except OSError as exc:
+            log.warning("the playground scene could not be stored: %s", exc)
         self.bus.publish("playground.state", self.snapshot())
 
 

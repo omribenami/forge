@@ -3,7 +3,6 @@
 import * as T from 'three';
 import { store } from '../store';
 import { MATERIALS, partPhysics } from '../physics/sim';
-import type { Joint } from '../physics/joints';
 import type { News, Order } from '../physics/bench-worker';
 import type { Act, Built, Report, Setup, State, Thing, Turn } from '../physics/workbench';
 import { bounds, type Content } from './content';
@@ -12,15 +11,22 @@ import type { Grip, Piece, Side } from './manipulation';
 const V = T.Vector3, Q = T.Quaternion;
 type Rig = { id: string; pieces: Piece[]; /** pose of each piece relative to its thing */ rest: T.Matrix4[]; gears: number[]; /** weighed as the real thing, not as a print */ real: boolean;
   /** pieces that move as one inside the thing */
-  groups: number[][]; material: string; shape: string; extras: T.Group; seen?: State };
+  groups: number[][]; material: string; extras: T.Group; seen?: State };
 export type Feel = { kind: 'snap' | 'release' | 'knock'; at: T.Vector3; joules?: number };
 /** Physics settings of the workshop, kept from one run to the next. */
 export type World = { magnets: boolean; moving: boolean; gravity: number; materials: Map<string, string>; plate: NonNullable<Setup['plate']>; /** mm above where the ground would be */ floor: number };
-/** Reading the joints of a model takes a moment, so they are remembered by its shape. */
-const known = new Map<string, Joint[]>();
+/** Where things are by now, relative to the view, for the next run: after an edit physics goes on from there. */
+export type Kept = { things: Map<string, { /** as laid out: only what was not edited itself stays */ laid: string; groups: T.Matrix4[]; pieces: Map<string, T.Matrix4> }>;
+  clamped: string[]; /** design metres */ ground: number };
+/** One worker for all runs, and the shapes it has read already. */
+let worker: Worker | undefined, runs = 0;
+const read = new Set<string>();
+const retire = () => { worker?.terminate(); worker = undefined; read.clear(); };
 
 export class Physics {
-  private worker = new Worker(new URL('../physics/bench-worker.ts', import.meta.url), { type: 'module' });
+  private readonly run = ++runs;
+  private over = false;
+  private laid = new Map<string, string>();
   private rigs: Rig[] = [];
   private poses: [Piece, T.Vector3, T.Quaternion, T.Vector3][];
   private decor: T.Object3D[] = [];
@@ -43,8 +49,12 @@ export class Physics {
   private told?: Report;
   onerror?: (why: string) => void;
 
-  constructor(readonly content: Content, private world: World) {
+  constructor(readonly content: Content, private world: World, private kept?: Kept) {
     content.settle();
+    worker ??= new Worker(new URL('../physics/bench-worker.ts', import.meta.url), { type: 'module' });
+    const full = read.size > 12;
+    if (full) read.clear();
+    const view = this.view(), sent: string[] = [];
     this.k = content.view.scale.x / 1000;
     this.poses = content.parts.map((p) => [p, p.position.clone(), p.quaternion.clone(), p.scale.clone()]);
     const owners = [...new Set(content.parts.map((p) => p.owner))], things: Thing[] = [];
@@ -64,19 +74,30 @@ export class Physics {
       const plastic = MATERIALS[physics.material].strength ? MATERIALS[physics.material].density / MATERIALS.pla.density : 0;
       const rest = pieces.map((p) => { p.updateMatrix(); return inverse.clone().multiply(p.matrix); });
       const real = /controller|gamepad/i.test(owner?.title || model?.title || '') && pieces.length > 1 && !chosen;
-      const shape = [owner?.modelId, zoom.toFixed(3), ...pieces.map((p, i) => p.key + ':' + rest[i].elements.map((v) => v.toFixed(4)))].join();
-      things.push({ id, physics, position: at.toArray(), quaternion: turn.toArray() as Turn, joints: known.get(shape),
+      // The same model in the same arrangement, at any size and wherever it stands.
+      const unit = pieces[0].scale.x, digits = (v: number[]) => v.map((n) => n.toFixed(5)).join(' ');
+      const shape = [owner?.modelId ? `${owner.modelId}@${model?.version}` : id, ...pieces.map((p, i) => {
+        const e = rest[i].elements.map((v, k) => (k > 11 && k < 15 ? v / unit * 1000 : k < 11 ? v / unit : v));
+        return `${p.key.split('/').pop()}:${digits(e)}:${digits([...p.bounds.min.toArray(), ...p.bounds.max.toArray()].map((v) => v * 1000))}`; })].join();
+      const known = read.has(shape), laid = shape + '|' + zoom.toFixed(4) + '|' + digits(view.clone().invert().multiply(frame).elements.map((v, k) => (k < 12 ? v * view.elements[15] * content.view.scale.x : v * 10)));
+      this.laid.set(id, laid);
+      const was = kept?.things.get(id), stays = was?.laid === laid ? was : undefined;
+      if (!known) sent.push(shape);
+      things.push({ id, physics, position: at.toArray(), quaternion: turn.toArray() as Turn, shape, zoom,
+        now: stays?.groups.map((g) => this.pose(view.clone().multiply(g))),
         // The real thing is heavier than its print: a gamepad with its batteries.
         grams: real ? 287
           : printed && plastic ? printed * zoom ** 3 * plastic : undefined,
-        solids: pieces.map((p) => this.solid(p, inverse)) });
+        solids: known ? [] : pieces.map((p) => this.solid(p, inverse, zoom)) });
+      if (stays) for (const p of pieces) { const m = stays.pieces.get(p.key); if (m) view.clone().multiply(m).decompose(p.position, p.quaternion, new V()); }
       const extras = new T.Group();
       content.group.add(extras);
       this.decor.push(extras);
-      this.rigs.push({ id, pieces, gears: [], real, groups: [], material: physics.material, shape, extras, rest });
+      this.rigs.push({ id, pieces, gears: [], real, groups: [], material: physics.material, extras, rest });
     }
-    this.worker.onmessage = ({ data }: MessageEvent<News>) => {
-      if ('error' in data) this.onerror?.(data.error);
+    worker.onmessage = ({ data }: MessageEvent<News>) => {
+      if (data.run !== this.run || this.over) return;      // news still on its way when it ended
+      if ('error' in data) { retire(); this.onerror?.(data.error); }
       else if ('built' in data) this.show(data.built);
       else {
         this.handN = data.handN;
@@ -88,9 +109,11 @@ export class Physics {
         this.told = report;
       }
     };
-    this.worker.onerror = (e) => this.onerror?.(e.message || 'Physics could not start');
-    const order: Order = { setup: { things, magnets: world.magnets, gravity: world.gravity, moving: world.moving, plate: world.plate, floor: world.floor } };
-    this.worker.postMessage(order, things.flatMap((t) => t.solids.flatMap((s) => [s.vertices.buffer, s.indices.buffer])) as Transferable[]);
+    worker.onerror = (e) => { retire(); this.onerror?.(e.message || 'Physics could not start'); };
+    for (const shape of sent) read.add(shape);
+    const order: Order = { run: this.run, forget: full, setup: { things, magnets: world.magnets, gravity: world.gravity, moving: world.moving, plate: world.plate, floor: world.floor,
+      ground: kept && (kept.ground * content.view.scale.y + content.view.position.y) / this.k } };
+    worker.postMessage(order, things.flatMap((t) => t.solids.flatMap((s) => [s.vertices.buffer, s.indices.buffer])) as Transferable[]);
   }
 
   // Bench metres, Y up, and simulation millimetres, Z up.
@@ -99,7 +122,34 @@ export class Physics {
   private into(p: number[]) { return new V(p[0], p[2], -p[1]).multiplyScalar(this.k); }
   private intoTurn(q: Turn) { return new Q(q[0], q[2], -q[1], q[3]); }
 
-  private solid(p: Piece, inverse: T.Matrix4) {
+  private view() { const { view } = this.content; view.updateMatrix(); return view.matrix.clone(); }
+  private pose(m: T.Matrix4) {
+    const p = new V(), q = new Q();
+    m.decompose(p, q, new V());
+    return { position: this.out(p).toArray(), quaternion: this.outTurn(q).toArray() as Turn };
+  }
+  /** Everything as it lies now, for the next run. */
+  keep(): Kept | undefined {
+    if (!this.ready) return this.kept;
+    const back = this.view().invert(), { view } = this.content, things: Kept['things'] = new Map();
+    for (const r of this.rigs) {
+      const s = r.seen;
+      // What came apart is mended.
+      if (!s || s.loose || r.gears.length) continue;
+      const frame = back.clone().multiply(new T.Matrix4().compose(this.into(s.position), this.intoTurn(s.quaternion), new V(1, 1, 1)));
+      things.set(r.id, { laid: this.laid.get(r.id)!, groups: s.inner?.map((g) => frame.clone().multiply(this.inner(g))) || [frame],
+        pieces: new Map(r.pieces.map((p) => [p.key, back.clone().multiply(new T.Matrix4().compose(p.position, p.quaternion, new V(1, 1, 1)))])) });
+    }
+    return { things, clamped: [...this.clamped].map((p) => p.key), ground: (this.built!.floor * this.k - view.position.y) / view.scale.y };
+  }
+  /** Motion inside a thing, from simulation to bench. */
+  private inner(g: number[]) {
+    const turn = new T.Matrix4().fromArray(g), q = new Q().setFromRotationMatrix(turn), at = new V().setFromMatrixPosition(turn);
+    return new T.Matrix4().compose(this.into(at.toArray()), this.intoTurn(q.toArray() as Turn), new V(1, 1, 1));
+  }
+
+  /** A piece in the frame of its thing, mm, at its design size. */
+  private solid(p: Piece, inverse: T.Matrix4, zoom: number) {
     const list = p.surfaces.map(({ mesh }) => {
       p.updateMatrix(); mesh.updateMatrix();
       return { mesh, m: inverse.clone().multiply(p.matrix).multiply(mesh.matrix) };
@@ -110,7 +160,7 @@ export class Physics {
     for (const { mesh, m } of list) {
       const from = mesh.geometry.attributes.position, base = at;
       for (let i = 0; i < from.count; i++, at++) {
-        v.fromBufferAttribute(from, i).applyMatrix4(m).divideScalar(this.k);
+        v.fromBufferAttribute(from, i).applyMatrix4(m).divideScalar(this.k * zoom);
         vertices[at * 3] = v.x; vertices[at * 3 + 1] = -v.z; vertices[at * 3 + 2] = v.y;
       }
       indices.push(Uint32Array.from(mesh.geometry.index!.array, (i) => i + base));
@@ -123,7 +173,7 @@ export class Physics {
   /** Magnets in their pockets, the steel above, and the level things fall to. */
   private show(built: Built) {
     this.built = built;
-    const steel = new T.MeshBasicMaterial({ color: 0x9fb8c6, transparent: true, opacity: .22, depthWrite: false, side: T.DoubleSide });
+    const steel = new T.MeshBasicMaterial({ color: 0x8fa3b0, transparent: true, opacity: .55, depthWrite: false, side: T.DoubleSide });
     const shiny = new T.MeshBasicMaterial({ color: 0xffbd65, transparent: true, opacity: .85, depthTest: false });
     const box = (size: number[], paint: T.Material, round = false) => {
       const [w, l, t] = size.map((v) => v * this.k), geo = round ? new T.CylinderGeometry(w / 2, w / 2, t, 32) : new T.BoxGeometry(w, t, l);
@@ -155,8 +205,8 @@ export class Physics {
     this.decor.push(this.floor = floor);
     for (const g of built.gears) this.rigs.find((r) => r.id === g.id)!.gears = g.pieces;
     for (const r of this.rigs) r.groups = built.links.find((l) => l.id === r.id)?.groups || r.gears.map((i) => [i]);
-    for (const { id, joints } of built.joints) known.set(this.rigs.find((r) => r.id === id)!.shape, joints);
     this.ready = true;
+    for (const key of this.kept?.clamped || []) { const p = this.content.parts.find((q) => q.key === key); if (p && this.laid.get(p.owner) === this.kept!.things.get(p.owner)?.laid) this.clamp(p, true); }
     this.onready?.();
   }
 
@@ -167,10 +217,7 @@ export class Physics {
       const frame = new T.Matrix4().compose(this.into(s.position), this.intoTurn(s.quaternion), new V(1, 1, 1));
       rig.extras.position.copy(this.into(s.position));
       rig.extras.quaternion.copy(this.intoTurn(s.quaternion));
-      const inner = s.inner?.map((g) => {
-        const turn = new T.Matrix4().fromArray(g), q = new Q().setFromRotationMatrix(turn), at = new V().setFromMatrixPosition(turn);
-        return new T.Matrix4().compose(this.into(at.toArray()), this.intoTurn(q.toArray() as Turn), new V(1, 1, 1));
-      });
+      const inner = s.inner?.map((g) => this.inner(g));
       rig.pieces.forEach((p, i) => {
         const m = frame.clone(), g = inner?.[s.loose ? i : rig.groups.findIndex((o) => o.includes(i))];
         if (g) m.multiply(g);
@@ -224,7 +271,7 @@ export class Physics {
   flush() {
     // What is asked for while the models are being prepared waits for them.
     if (!this.ready) { this.acts = this.acts.filter((a) => a.do !== 'touch'); return; }
-    if (this.acts.length) this.worker.postMessage({ act: this.acts } satisfies Order);
+    if (this.acts.length) worker?.postMessage({ run: this.run, act: this.acts } satisfies Order);
     this.acts = [];
   }
   restart() { this.holds.clear(); this.steel(true); this.acts.push({ do: 'reset' }); }
@@ -288,7 +335,7 @@ export class Physics {
       const n = built!.magnets.filter((m) => m.id === r.id).length, clamped = [...this.clamped].filter((p) => r.pieces.includes(p)), [middle, ...rest] = r.gears.map((i) => r.pieces[i]);
       return `"${title(r)}": ${r.real ? 'weighed as the real thing' : MATERIALS[r.material].label}, ${(r.seen?.grams || 0).toFixed(0)} g` + (n ? `, ${n} magnets were put into its empty pockets${r.seen?.holding ? ' and hold on' : ''}` : '')
         + (middle ? `, middle gear "${middle.name}" [${middle.key}], ${rest.length} gears around it` : '') + (clamped.length ? `, clamped: ${clamped.map((p) => p.name).join(', ')}` : '') + (r.seen?.loose ? ', came apart (restart mends it)' : '');
-    }).join('; ') + `. Magnets ${world.magnets ? 'in' : 'taken out'}. ` + (built!.plate ? 'A steel plate is there for magnets to hold on to; it can be above, below or gone.' : 'No steel plate.');
+    }).join('; ') + `. Magnets ${world.magnets ? 'in' : 'taken out'}. ` + (built!.plate ? 'A steel plate is there for magnets to hold on to; it can be above, below, upright (steel wall) or gone.' : 'No steel plate.');
   }
   /** What to say about a piece. */
   say(piece?: Piece): string {
@@ -307,7 +354,8 @@ export class Physics {
 
   /** Everything back where it was before. */
   dispose() {
-    this.worker.terminate();
+    this.over = true;
+    worker?.postMessage({ run: this.run, stop: true } satisfies Order);
     for (const [p, at, turn, scale] of this.poses) { p.position.copy(at); p.quaternion.copy(turn); p.scale.copy(scale); }
     for (const o of this.decor) {
       o.removeFromParent();

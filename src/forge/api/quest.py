@@ -137,9 +137,9 @@ ACTIONS = {
     "look": "see the scene (a picture from the user's eyes plus measurements); put what they want to know in question",
     "status": "the measured scene without a picture: parts, sizes, gaps, what is held, pointed at, on",
     "gallery_open": "open the floating gallery of 3D models (also called the library)",
-    "gallery_close": "close it", "gallery_scroll": "scroll it; by = models to the right, negative = left",
+    "gallery_close": "close the library and what was found", "gallery_scroll": "scroll it; by = models to the right, negative = left",
     "gallery_find": "bring a model of the library into view; model = its name",
-    "search": "find new models on the internet, not in the library; query = what to look for, in English. They appear in the gallery as numbered "
+    "search": "find new models on the internet, not in the library; query = what to look for, in English. They appear in a gallery of their own, above the library when that is open, as numbered "
               "pictures for the user to choose from",
     "pick": "bring a found model onto the bench; index = its number, or leave it out for the one they point at",
     "add": "bring a library model onto the bench; model = its name",
@@ -149,7 +149,8 @@ ACTIONS = {
     "select": "choose a part", "isolate": "show only this part", "show_all": "show every part again",
     "move": "move a part by delta_mm", "rotate": "turn a part by rotation", "scale": "resize a part by factor",
     "put": "place a part against another: part, to, side", "duplicate": "copy a part",
-    "discard": "throw a part away, remove it (undo brings it back)", "lock": "fix a part in place", "unlock": "free it",
+    "discard": "throw something away (undo brings it back); part = the title of a model removes all of it, a part's id only that part",
+    "clear": "remove everything from the bench at once (undo brings it back)", "lock": "fix a part in place", "unlock": "free it",
     "detach": "take a part off what it is attached to", "its_size": "undo the resizing of one named part only; the view stays zoomed. For true or real size use actual",
     "gap": "measure the distance between part and to", "check_fit": "exact contact and overlap of the saved layout",
     "style": "how models look; value = solid, xray (transparent, see inside) or hologram (glowing wireframe, blueprint)",
@@ -157,10 +158,10 @@ ACTIONS = {
     "section_on": "cut the view open", "section_off": "close the cut", "ruler_on": "let hands measure two points",
     "ruler_off": "put the ruler away", "lab_on": "a dark laboratory around the user", "lab_off": "their real room again",
     "magnet_on": "parts stick when close; while physics is on: magnets back into their pockets", "magnet_off": "they do not; while physics is on: magnets out",
-    "physics_on": "real physics to try things out: weight, falling, magnets in their pockets holding on to steel, gears and fidgets that spin, joints that bend. It stays on through edits, so ask for it once",
+    "physics_on": "real physics to try things out: weight, falling, magnets in their pockets holding on to steel, gears and fidgets that spin, joints that bend. It stays on through edits and added models, and everything stays where it lies. Settings and tests go to physics_try",
     "physics_try": "a physics setting or test, turns physics on by itself; value = drop, drop high (1 m), drop 2 m (any height up to 5 m), "
-                   "pull (how much force it holds), tilt (when it slides or tips): these answer with the result, so tell it. steel above, steel below, no steel, steel auto: "
-                   "the plate magnets hold on to. floor down 100, floor up 50: move the transparent ground, mm. clamp (hold the part named in `part` still, again to free it), slow, normal speed, restart, magnets on, magnets off, joints on, joints off, earth, mars, moon, zero g, "
+                   "pull (how much force it holds), tilt (when it slides or tips): these answer with the result, so tell it. steel above, steel below, steel wall (upright, vertical), no steel, steel auto: "
+                   "the plate magnets hold on to. floor down 300, floor up 50: move the ground that things fall on, mm. clamp (hold the part named in `part` still, again to free it), slow, normal speed, restart, magnets on, magnets off, joints on, joints off, earth, mars, moon, zero g, "
                    "or what a part is made of: pla, petg, abs, tpu, rubber, wood, steel, ferrite, n35, n42, n52",
     "physics_off": "stop it, everything returns to its place",
     "grab": "what a hand picks up; value = part, model, group or all",
@@ -206,6 +207,8 @@ INSTRUCTIONS = """Around them float 3D models at a workbench. They hold parts wi
   the user's explicit yes. Making or changing a model is the forge tool too; then `add` brings the result here.
 - "Our library", "the one we have", "my" model is the library: gallery_find shows it, `add` brings it, by a few words of its name.
   Never search the internet for those.
+- A steel or iron plate, sheet or surface to try magnets on is part of physics, not a model: `physics_try` with steel below, steel
+  above or steel wall, also when physics is off. Never `search` for it.
 - "True size", "real size", "original size", "how big is it really" is `actual`. Size is what the workshop reports, "Shown life-size"
   or not: never say it is unless it says so.
 - When they want a new model, or another one, call `search` here, not the forge tool: they see the pictures and choose. Say how
@@ -319,7 +322,7 @@ async def find(request: Request, q: str = Query(min_length=1, max_length=200)):
         pictures[key] = hit["thumbnail"]
         results.append({"source": source, "id": hit["id"], "title": hit["title"], "author": hit["author"], "license": hit["license"],
                         "free": getattr(sources.sources.get(source), "downloads", True),
-                        "picture": f"/api/quest/find/{source}/{quote(hit['id'], safe='')}.jpg"})
+                        "picture": f"/api/quest/find/{source}/{quote(hit['id'], safe='')}.jpg" if hit["thumbnail"] else ""})
     while len(pictures) > 400:
         pictures.pop(next(iter(pictures)))
     return {"results": sorted(results, key=lambda r: not r["free"])}

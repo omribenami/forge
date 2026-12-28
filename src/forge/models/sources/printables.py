@@ -122,6 +122,9 @@ class Printables:
         link = (res.get("output") or {}).get("link")
         if not res.get("ok") or not link:
             msgs = "; ".join(m for e in (res.get("errors") or []) for m in (e.get("messages") or []))
+            if "turnstile" in msgs:
+                raise SourceError("Printables wants to see a person in a browser before it gives this file. "
+                                  "Download it there and add the file to the library, or choose a model from another site")
             raise SourceError(f"Printables refused the download{': ' + msgs if msgs else ''}")
         info = {"title": p.get("name") or names[k], "author": (p.get("user") or {}).get("publicUsername") or "",
                 "license": (p.get("license") or {}).get("name") or "",

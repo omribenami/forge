@@ -6,36 +6,66 @@ import type { Solid } from './sim';
 
 const V = THREE.Vector3;
 
-/** Same vertices, once. */
-function merge({ vertices: v, indices: ix }: Solid, cell = 1e-3): { at: THREE.Vector3[]; tri: [number, number, number][] } {
-  const seen = new Map<number, number>(), at: THREE.Vector3[] = [], map = new Uint32Array(v.length / 3);
+type Net = { /** x, y, z of every vertex */ at: Float64Array; /** three vertices a triangle */ tri: Uint32Array; count: number };
+const nets = new WeakMap<Solid, Net>();
+/** Same vertices, once. Asked for several times on the way, so the answer is kept with the solid. */
+function merge(solid: Solid): Net {
+  const old = nets.get(solid);
+  if (old) return old;
+  const { vertices: v, indices: ix } = solid, n = v.length / 3, map = new Uint32Array(n), at = new Float64Array(v.length);
   // One number per grid point: 17 bits a side, so very large models use a slightly coarser grid.
   const box = new THREE.Box3().setFromArray(v), size = box.getSize(new V()), { x: x0, y: y0, z: z0 } = box.min;
-  cell = Math.max(cell, Math.max(size.x, size.y, size.z) / 131000);
-  for (let i = 0; i < map.length; i++) {
-    const key = (Math.round((v[i * 3] - x0) / cell) * 131072 + Math.round((v[i * 3 + 1] - y0) / cell)) * 131072 + Math.round((v[i * 3 + 2] - z0) / cell);
-    let n = seen.get(key);
-    if (n === undefined) { seen.set(key, n = at.length); at.push(new V(v[i * 3], v[i * 3 + 1], v[i * 3 + 2])); }
-    map[i] = n;
+  const cell = Math.max(1e-3, Math.max(size.x, size.y, size.z) / 131000);
+  const slots = 2 ** Math.ceil(Math.log2(n * 2 + 2)), keys = new Float64Array(slots).fill(-1), owner = new Uint32Array(slots);
+  let count = 0;
+  for (let i = 0; i < n; i++) {
+    const a = Math.round((v[i * 3] - x0) / cell), b = Math.round((v[i * 3 + 1] - y0) / cell), c = Math.round((v[i * 3 + 2] - z0) / cell);
+    const key = (a * 131072 + b) * 131072 + c;
+    let k = (Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ Math.imul(c, 83492791)) & (slots - 1);
+    while (keys[k] !== -1 && keys[k] !== key) k = (k + 1) & (slots - 1);
+    if (keys[k] === -1) {
+      keys[k] = key; owner[k] = count;
+      at[count * 3] = v[i * 3]; at[count * 3 + 1] = v[i * 3 + 1]; at[count * 3 + 2] = v[i * 3 + 2];
+      count++;
+    }
+    map[i] = owner[k];
   }
-  const tri: [number, number, number][] = [];
+  const tri = new Uint32Array(ix.length);
+  let m = 0;
   for (let i = 0; i < ix.length; i += 3) {
     const a = map[ix[i]], b = map[ix[i + 1]], c = map[ix[i + 2]];
-    if (a !== b && b !== c && a !== c) tri.push([a, b, c]);
+    if (a !== b && b !== c && a !== c) { tri[m++] = a; tri[m++] = b; tri[m++] = c; }
   }
-  return { at, tri };
+  const net = { at: at.slice(0, count * 3), tri: tri.slice(0, m), count };
+  nets.set(solid, net);
+  return net;
+}
+/** For every side of every triangle (side k runs from corner k to the next) the sides that share its edge, as a
+ * ring: `next[side]` leads to the next of them, and to itself when there is no other. */
+function sides({ tri, count }: Net): Uint32Array {
+  const from = new Uint32Array(count + 1), n = tri.length, next = new Uint32Array(n), low = new Uint32Array(n), high = new Uint32Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = tri[i], q = tri[i % 3 === 2 ? i - 2 : i + 1];
+    low[i] = Math.min(p, q); high[i] = Math.max(p, q); next[i] = i;
+    from[low[i] + 1]++;
+  }
+  for (let i = 0; i < count; i++) from[i + 1] += from[i];
+  const put = from.slice(), list = new Uint32Array(n);
+  for (let i = 0; i < n; i++) list[put[low[i]]++] = i;
+  for (let v = 0; v < count; v++) for (let a = from[v]; a < from[v + 1]; a++) for (let b = a + 1; b < from[v + 1]; b++) {
+    const i = list[a], j = list[b];
+    // Joining each side only to the first later one links them all into one ring.
+    if (high[i] === high[j]) { const t = next[i]; next[i] = next[j]; next[j] = t; break; }
+  }
+  return next;
 }
 
 /** A surface with real holes in it encloses nothing: scans and reference models often are such shells. */
 export function open(solid: Solid): boolean {
-  const { at, tri } = merge(solid), n = at.length, edges = new Map<number, number>();
-  for (const [a, b, c] of tri) for (const [p, q] of [[a, b], [b, c], [c, a]]) {
-    const key = p < q ? p * n + q : q * n + p;
-    edges.set(key, (edges.get(key) || 0) + 1);
-  }
+  const next = sides(merge(solid));
   let loose = 0;
-  for (const uses of edges.values()) if (uses === 1) loose++;
-  return loose > edges.size * 0.002;
+  for (let i = 0; i < next.length; i++) if (next[i] === i) loose++;
+  return loose > (loose + (next.length - loose) / 2) * 0.002;
 }
 
 /** The part of a triangle inside [lo, hi] along one axis. */
@@ -100,20 +130,23 @@ export function columns(solids: Solid[], across = 16): Float32Array[] {
 /** The same surface with fewer triangles, for collisions: one original vertex per grid cell, the one at the
  * sharpest corner, so flat faces and edges stay exactly where they are. */
 export function thin(solid: Solid, cell: number): Solid {
-  const { at, tri } = merge(solid), sum = at.map(() => new V()), total = new Float32Array(at.length), n = new V(), e = new V();
-  for (const t of tri) {
-    n.copy(at[t[1]]).sub(at[t[0]]).cross(e.copy(at[t[2]]).sub(at[t[0]]));
-    const l = n.length();
-    for (const i of t) { sum[i].add(n); total[i] += l; }
+  const { at, tri, count } = merge(solid), sum = new Float64Array(count * 3), total = new Float64Array(count);
+  for (let t = 0; t < tri.length; t += 3) {
+    const a = tri[t] * 3, b = tri[t + 1] * 3, c = tri[t + 2] * 3;
+    const ux = at[b] - at[a], uy = at[b + 1] - at[a + 1], uz = at[b + 2] - at[a + 2], wx = at[c] - at[a], wy = at[c + 1] - at[a + 1], wz = at[c + 2] - at[a + 2];
+    const x = uy * wz - uz * wy, y = uz * wx - ux * wz, z = ux * wy - uy * wx, l = Math.hypot(x, y, z);
+    for (let k = 0; k < 3; k++) { const i = tri[t + k]; sum[i * 3] += x; sum[i * 3 + 1] += y; sum[i * 3 + 2] += z; total[i] += l; }
   }
-  const pick = new Map<string, number>(), key = (p: THREE.Vector3) => Math.floor(p.x / cell) + ',' + Math.floor(p.y / cell) + ',' + Math.floor(p.z / cell);
-  const flat = (i: number) => sum[i].length() / (total[i] || 1);
-  const cells = at.map(key);
-  cells.forEach((k, i) => { const j = pick.get(k); if (j === undefined || flat(i) < flat(j)) pick.set(k, i); });
-  const used = new Map<number, number>(), vertices: number[] = [], indices: number[] = [];
-  const put = (i: number) => { let k = used.get(i); if (k === undefined) { used.set(i, k = vertices.length / 3); vertices.push(...at[i].toArray()); } return k; };
-  for (const t of tri) {
-    const [a, b, c] = t.map((i) => pick.get(cells[i])!);
+  const flat = (i: number) => Math.hypot(sum[i * 3], sum[i * 3 + 1], sum[i * 3 + 2]) / (total[i] || 1);
+  const pick = new Map<string, number>(), cells: string[] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    const k = cells[i] = Math.floor(at[i * 3] / cell) + ',' + Math.floor(at[i * 3 + 1] / cell) + ',' + Math.floor(at[i * 3 + 2] / cell), j = pick.get(k);
+    if (j === undefined || flat(i) < flat(j)) pick.set(k, i);
+  }
+  const chosen = cells.map((k) => pick.get(k)!), used = new Int32Array(count).fill(-1), vertices: number[] = [], indices: number[] = [];
+  const put = (i: number) => { if (used[i] < 0) { used[i] = vertices.length / 3; vertices.push(at[i * 3], at[i * 3 + 1], at[i * 3 + 2]); } return used[i]; };
+  for (let t = 0; t < tri.length; t += 3) {
+    const a = chosen[tri[t]], b = chosen[tri[t + 1]], c = chosen[tri[t + 2]];
     if (a !== b && b !== c && a !== c) indices.push(put(a), put(b), put(c));
   }
   return { vertices: new Float32Array(vertices), indices: new Uint32Array(indices) };
@@ -130,47 +163,58 @@ export type Pocket = {
   round: boolean;
 };
 
-/** Blind recesses with a flat bottom and straight walls, wide for their depth: where magnets are glued in. */
-export function pockets(solid: Solid): Pocket[] {
-  const { at, tri } = merge(solid);
-  const normal = tri.map(([a, b, c]) => at[b].clone().sub(at[a]).cross(at[c].clone().sub(at[a])));
-  const area = normal.map((n) => n.length() / 2);
-  normal.forEach((n) => n.normalize());
-  const edges = new Map<number, number[]>(), edge = (p: number, q: number) => (p < q ? p * at.length + q : q * at.length + p);
-  tri.forEach((t, i) => { for (let k = 0; k < 3; k++) {
-    const key = edge(t[k], t[(k + 1) % 3]), list = edges.get(key);
-    if (list) list.push(i); else edges.set(key, [i]);
-  } });
+/** Blind recesses with a flat bottom and straight walls, wide for their depth: where magnets are glued in.
+ * `zoom`: how much larger than `solid` it is made; the answer is for that size. */
+export function pockets(solid: Solid, zoom = 1): Pocket[] {
+  const own = merge(solid), net = zoom === 1 ? own : { ...own, at: own.at.map((v) => v * zoom) }, next = sides(net), T = net.tri.length / 3, normal = new Float64Array(T * 3), area = new Float64Array(T);
+  const at = (i: number) => new V().fromArray(net.at, i * 3), tri = (t: number) => net.tri.subarray(t * 3, t * 3 + 3), facing = (t: number) => new V().fromArray(normal, t * 3);
+  for (let t = 0; t < T; t++) {
+    const p = net.at, a = net.tri[t * 3] * 3, b = net.tri[t * 3 + 1] * 3, c = net.tri[t * 3 + 2] * 3;
+    const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2], wx = p[c] - p[a], wy = p[c + 1] - p[a + 1], wz = p[c + 2] - p[a + 2];
+    const x = uy * wz - uz * wy, y = uz * wx - ux * wz, z = ux * wy - uy * wx, l = Math.hypot(x, y, z);
+    area[t] = l / 2;
+    if (l) { normal[t * 3] = x / l; normal[t * 3 + 1] = y / l; normal[t * 3 + 2] = z / l; }
+  }
   // Flat faces.
-  const root = tri.map((_, i) => i);
+  const root = Uint32Array.from({ length: T }, (_, i) => i);
   const find = (i: number) => { while (root[i] !== i) i = root[i] = root[root[i]]; return i; };
-  for (const [i, j] of edges.values()) if (j !== undefined && normal[i].dot(normal[j]) > 0.9999) root[find(i)] = find(j);
-  const faces = new Map<number, number[]>();
-  tri.forEach((_, i) => { const k = find(i), list = faces.get(k); if (list) list.push(i); else faces.set(k, [i]); });
+  for (let s = 0; s < next.length; s++) {
+    const i = Math.floor(s / 3), j = Math.floor(next[s] / 3);
+    if (i !== j && normal[i * 3] * normal[j * 3] + normal[i * 3 + 1] * normal[j * 3 + 1] + normal[i * 3 + 2] * normal[j * 3 + 2] > 0.9999) root[find(i)] = find(j);
+  }
+  const sizes = new Float64Array(T), faces = new Map<number, number[]>();
+  for (let i = 0; i < T; i++) sizes[find(i)] += area[i];
+  // Only faces of a fitting size can be the bottom of one, but any can be a wall.
+  const members = (k: number) => {
+    if (!faces.size) for (let i = 0; i < T; i++) { const r = find(i), list = faces.get(r); if (list) list.push(i); else faces.set(r, [i]); }
+    return faces.get(k)!;
+  };
 
   const found: Pocket[] = [];
   const nominal = (mm: number) => Math.floor((mm + 0.05) * 2) / 2;
-  for (const list of faces.values()) {
-    const total = list.reduce((s, i) => s + area[i], 0), n = normal[list.reduce((a, b) => (area[b] > area[a] ? b : a))];
+  for (let k = 0; k < T; k++) {
+    const total = sizes[k];
     if (total < 7 || total > 3000) continue;
+    const list = members(k), n = facing(list.reduce((a, b) => (area[b] > area[a] ? b : a)));
     const mine = new Set(list), rim: [number, number, number][] = [];
     let blind = true;
     for (const i of list) for (let k = 0; k < 3 && blind; k++) {
-      const p = tri[i][k], q = tri[i][(k + 1) % 3], pair = edges.get(edge(p, q))!;
-      const wall = pair.find((j) => !mine.has(j));
-      if (wall === undefined) { blind = pair.length > 1; continue; }
-      const top = tri[wall].find((x) => x !== p && x !== q)!;
-      blind = Math.abs(normal[wall].dot(n)) < 0.05 && at[top].clone().sub(at[p]).dot(n) > 0.05;
+      const side = i * 3 + k, p = net.tri[side], q = net.tri[i * 3 + (k + 1) % 3];
+      let wall: number | undefined;
+      for (let s = next[side]; s !== side && wall === undefined; s = next[s]) if (!mine.has(Math.floor(s / 3))) wall = Math.floor(s / 3);
+      if (wall === undefined) { blind = next[side] !== side; continue; }
+      const top = tri(wall).find((x) => x !== p && x !== q)!;
+      blind = Math.abs(facing(wall).dot(n)) < 0.05 && at(top).sub(at(p)).dot(n) > 0.05;
       rim.push([p, q, wall]);
     }
     if (!blind || rim.length < 4) continue;
     let depth = Infinity;
-    const base = at[rim[0][0]].dot(n);
-    for (const [, , wall] of rim) depth = Math.min(depth, Math.max(...faces.get(find(wall))!.flatMap((j) => tri[j].map((x) => at[x].dot(n) - base))));
+    const base = at(rim[0][0]).dot(n);
+    for (const [, , wall] of rim) depth = Math.min(depth, members(find(wall)).reduce((m, j) => Math.max(m, ...[...tri(j)].map((x) => at(x).dot(n) - base)), -Infinity));
     // Rectangle along its longest edge, or a disc.
-    const [p, q] = rim.reduce((a, b) => (at[b[0]].distanceTo(at[b[1]]) > at[a[0]].distanceTo(at[a[1]]) ? b : a));
-    const x = at[q].clone().sub(at[p]).normalize(), y = n.clone().cross(x), box = new THREE.Box2();
-    for (const [a] of rim) box.expandByPoint(new THREE.Vector2(at[a].dot(x), at[a].dot(y)));
+    const [p, q] = rim.reduce((a, b) => (at(b[0]).distanceTo(at(b[1])) > at(a[0]).distanceTo(at(a[1])) ? b : a));
+    const x = at(q).sub(at(p)).normalize(), y = n.clone().cross(x), box = new THREE.Box2();
+    for (const [a] of rim) box.expandByPoint(new THREE.Vector2(at(a).dot(x), at(a).dot(y)));
     const [w, l] = box.getSize(new THREE.Vector2()).toArray(), mid = box.getCenter(new THREE.Vector2());
     const round = rim.length > 10 && Math.abs(w / l - 1) < 0.05 && Math.abs(total / (Math.PI / 4 * w * l) - 1) < 0.04;
     if (!round && total / (w * l) < 0.97) continue;
@@ -191,6 +235,8 @@ export type Member = {
 };
 export type Train = { center: THREE.Vector3; axis: THREE.Vector3; teeth: { sun: number; planet: number; ring: number }; members: Member[] };
 
+/** Directions in an outline, and the sine of each. */
+const N = 1440, WAVE = Float64Array.from({ length: N }, (_, i) => Math.sin(2 * Math.PI * i / N));
 /** Outline of a part halfway up, as seen along an axis: its middle and the radius in every direction. */
 function outline(solid: Solid, axis: number) {
   const { vertices: v, indices: ix } = solid, u = (axis + 1) % 3, w = (axis + 2) % 3;
@@ -209,7 +255,7 @@ function outline(solid: Solid, axis: number) {
   for (const [a, b, c, d] of lines) { const k = a * d - c * b; area += k; x += (a + c) * k; y += (b + d) * k; }
   if (Math.abs(area) < 1) return;
   x /= 3 * area; y /= 3 * area;
-  const N = 1440, outer = new Float32Array(N), inner = new Float32Array(N).fill(Infinity);
+  const outer = new Float32Array(N), inner = new Float32Array(N).fill(Infinity);
   for (const [a, b, c, d] of lines) {
     const steps = Math.min(200, Math.ceil(Math.hypot(c - a, d - b) / 0.05) + 1);
     for (let i = 0; i <= steps; i++) {
@@ -231,7 +277,7 @@ function rhythm(profile: Float32Array) {
   for (const [r] of known) all += (r - mean) ** 2;
   for (let k = 1; k <= 160; k++) {
     let a = 0, b = 0;
-    for (const [r, i] of known) { const t = 2 * Math.PI * k * i / profile.length; a += (r - mean) * Math.cos(t); b += (r - mean) * Math.sin(t); }
+    for (const [r, i] of known) { const t = k * i % N; a += (r - mean) * WAVE[(t + N / 4) % N]; b += (r - mean) * WAVE[t]; }
     power.push(2 * (a * a + b * b) / known.length / all);
   }
   return { mean, power, depth: all / known.length, whole: known.length > profile.length * 0.6 };
@@ -270,23 +316,26 @@ export function train(parts: Solid[]): Train | undefined {
   }
 }
 
-/** Points to stand on, spread along the rim of each large flat face of the convex hull with more than four corners.
- * The engine supports a face by four neighbouring corners, on which a round base would rock for ever.
- * Each lies `inset` inside the hull. Any unit. */
-export function feet(vertices: Float32Array, inset: number): THREE.Vector3[] {
+/** What a solid is to the ground: the corners of its convex hull, thinned where there are very many, since the
+ * engine looks at each of them in every step, and points to stand on. Any unit.
+ * Those are spread along the rim of each large flat face of the hull with more than four corners: the engine
+ * supports a face by four neighbouring corners, on which a round base would rock for ever.
+ * Each is a corner and the way, in units of the inset, to go inside from there. */
+export type Foot = { at: THREE.Vector3; way: THREE.Vector3 };
+export function husk(vertices: Float32Array): { hull: Float32Array; feet: Foot[] } {
   const points: THREE.Vector3[] = [], seen = new Set<string>();
   for (let i = 0; i < vertices.length; i += 3) {
     const p = new THREE.Vector3().fromArray(vertices, i), key = p.toArray().map((v) => v.toFixed(4)).join();
     if (!seen.has(key)) { seen.add(key); points.push(p); }
   }
-  if (points.length < 9) return [];
-  const size = new THREE.Box3().setFromPoints(points).getSize(new THREE.Vector3()).length(), tight = size * 1e-3;
+  if (points.length < 9) return { hull: vertices, feet: [] };
+  const size = new THREE.Box3().setFromPoints(points).getSize(new THREE.Vector3()).length(), tight = size * 1e-3, corner = new Set<THREE.Vector3>();
   type Face = { n: THREE.Vector3; d: number; area: number; rim: Set<THREE.Vector3> };
   const faces: Face[] = [], e = new THREE.Vector3(), f = new THREE.Vector3();
   for (const face of new ConvexHull().setFromPoints(points).faces) {
     const corners: THREE.Vector3[] = [];
     let edge = face.edge;
-    do { corners.push(edge.head().point); edge = edge.next!; } while (edge !== face.edge);
+    do { corners.push(edge.head().point); corner.add(edge.head().point); edge = edge.next!; } while (edge !== face.edge);
     let area = 0;
     for (let i = 2; i < corners.length; i++) area += e.copy(corners[i - 1]).sub(corners[0]).cross(f.copy(corners[i]).sub(corners[0])).length() / 2;
     let flat = faces.find((o) => o.n.dot(face.normal) > 0.9998 && corners.every((c) => Math.abs(c.dot(o.n) - o.d) < tight));
@@ -294,13 +343,28 @@ export function feet(vertices: Float32Array, inset: number): THREE.Vector3[] {
     flat.area += area;
     for (const c of corners) flat.rim.add(c);
   }
-  return faces.filter((o) => o.rim.size > 4 && o.area > 0.02 * size * size).sort((a, b) => b.area - a.area).slice(0, 8).flatMap(({ n, rim }) => {
+  let kept = [...corner];
+  if (kept.length > MOST) {
+    // The outermost corner in evenly spread directions, and every corner of the faces it can lie on.
+    const some = new Set(faces.filter((o) => o.area > 0.004 * size * size).flatMap((o) => (o.rim.size > 40 ? [] : [...o.rim])));
+    for (let i = 0; i < MOST; i++) {
+      const y = 1 - (2 * i + 1) / MOST, r = Math.sqrt(1 - y * y), a = i * 2.399963;
+      e.set(r * Math.cos(a), y, r * Math.sin(a));
+      let best = kept[0], far = -Infinity;
+      for (const p of kept) { const d = p.dot(e); if (d > far) { far = d; best = p; } }
+      some.add(best);
+    }
+    kept = [...some];
+  }
+  const feet = faces.filter((o) => o.rim.size > 4 && o.area > 0.02 * size * size).sort((a, b) => b.area - a.area).slice(0, 8).flatMap(({ n, rim }) => {
     const all = [...rim], mid = all.reduce((s, p) => s.add(p), new THREE.Vector3()).divideScalar(all.length);
     const x = new THREE.Vector3(Math.abs(n.x) < 0.8 ? 1 : 0, Math.abs(n.x) < 0.8 ? 0 : 1, 0).cross(n).normalize(), y = n.clone().cross(x), picked = new Set<THREE.Vector3>();
     for (let i = 0; i < 8; i++) {
       const way = x.clone().multiplyScalar(Math.cos(i * Math.PI / 4)).addScaledVector(y, Math.sin(i * Math.PI / 4));
       picked.add(all.reduce((a, b) => (b.dot(way) > a.dot(way) ? b : a)));
     }
-    return [...picked].map((p) => p.clone().addScaledVector(n, -inset).addScaledVector(mid.clone().sub(p).normalize(), inset));
+    return [...picked].map((p) => ({ at: p.clone(), way: mid.clone().sub(p).normalize().sub(n) }));
   });
+  return { hull: new Float32Array(kept.flatMap((p) => p.toArray())), feet };
 }
+const MOST = 120;

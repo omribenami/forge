@@ -40,8 +40,7 @@ export async function relate(c: Content, first: Piece[] = [], second?: Piece[]):
   });
   // Asked for a distance, take the time. Describing the scene must not keep her waiting: meshed gears can take a minute.
   const budget = second ? 12000 : 1200;
-  const found: Awaited<ReturnType<typeof gapAway>> = pairs.length ? await Promise.race([gapAway(pairs, budget),
-    new Promise<{}>(done => setTimeout(done, budget * 2, {}))]) : {};
+  const found: Awaited<ReturnType<typeof gapAway>> = pairs.length ? await gapAway(pairs, budget) : {};
   return chosen.map(({ a, b, far }, tag) => {
     const hit = found[tag], gap = hit ? hit.gap * a.scale.x / view : far * 1000 / view;
     return { a, b, gap, measured: !!hit, state: hit?.cross ? 'overlapping' : hit && gap < .06 ? 'touching' : 'apart' };
@@ -122,6 +121,8 @@ export const alike = (query: string) => store.models.value.map(m => ({ m, k: lik
 export function findParts(c: Content, query: string): Piece[] {
   const exact = c.parts.find(p => p.key === query);
   if (exact) return [exact];
+  const own = c.parts.filter(p => p.owner === query);
+  if (own.length) return own;
   const owners = [...c.owners.values()].filter(o => c.parts.some(p => p.owner === o.id));
   type Option = { title: string; parts: Piece[] };
   const models: Option[] = owners.map(o => ({ title: o.title || o.id, parts: c.parts.filter(p => p.owner === o.id) }));
