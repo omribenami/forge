@@ -14,7 +14,7 @@ type Rig = { id: string; pieces: Piece[]; /** pose of each piece relative to its
   groups: number[][]; material: string; extras: T.Group; seen?: State };
 export type Feel = { kind: 'snap' | 'release' | 'knock'; at: T.Vector3; joules?: number };
 /** Physics settings of the workshop, kept from one run to the next. */
-export type World = { magnets: boolean; moving: boolean; gravity: number; materials: Map<string, string>; plate: NonNullable<Setup['plate']>; /** mm above where the ground would be */ floor: number };
+export type World = { magnets: boolean; /** magnets per model, where not every pocket gets one */ counts: Map<string, number>; moving: boolean; gravity: number; materials: Map<string, string>; plate: NonNullable<Setup['plate']>; /** mm above where the ground would be */ floor: number };
 /** Where things are by now, relative to the view, for the next run: after an edit physics goes on from there. */
 export type Kept = { things: Map<string, { /** as laid out: only what was not edited itself stays */ laid: string; groups: T.Matrix4[]; pieces: Map<string, T.Matrix4> }>;
   clamped: string[]; /** design metres */ ground: number };
@@ -83,7 +83,7 @@ export class Physics {
       this.laid.set(id, laid);
       const was = kept?.things.get(id), stays = was?.laid === laid ? was : undefined;
       if (!known) sent.push(shape);
-      things.push({ id, physics, position: at.toArray(), quaternion: turn.toArray() as Turn, shape, zoom,
+      things.push({ id, physics, magnets: world.counts.get(id), position: at.toArray(), quaternion: turn.toArray() as Turn, shape, zoom,
         now: stays?.groups.map((g) => this.pose(view.clone().multiply(g))),
         // The real thing is heavier than its print: a gamepad with its batteries.
         grams: real ? 287
@@ -324,6 +324,11 @@ export class Physics {
   }
   /** Lean the ground until something slides or tips. */
   tilt() { this.holds.clear(); this.told = undefined; this.steel(true); this.acts.push({ do: 'tilt' }); }
+  /** The model magnets are meant for: this one if it has pockets, else the only one that has. Undefined until physics is ready. */
+  magnetic(piece?: Piece) {
+    const all = Object.entries(this.built?.pockets || {}), [id, pockets] = all.find(([k]) => k === piece?.owner) || (all.length === 1 ? all[0] : []);
+    return id && pockets ? { id, pockets, filled: this.world.magnets ? Math.min(pockets, this.world.counts.get(id) ?? pockets) : 0 } : undefined;
+  }
   material(piece?: Piece) { return this.rigs.find((r) => piece && r.pieces.includes(piece))?.material; }
 
   get spinning() { return this.rigs.some((r) => Math.abs(r.seen?.rpm || 0) > 3); }
@@ -333,7 +338,7 @@ export class Physics {
     const { built, world } = this, title = (r: Rig) => this.content.owners.get(r.id)?.title || r.id;
     return 'Physics is on. ' + this.rigs.map((r) => {
       const n = built!.magnets.filter((m) => m.id === r.id).length, clamped = [...this.clamped].filter((p) => r.pieces.includes(p)), [middle, ...rest] = r.gears.map((i) => r.pieces[i]);
-      return `"${title(r)}": ${r.real ? 'weighed as the real thing' : MATERIALS[r.material].label}, ${(r.seen?.grams || 0).toFixed(0)} g` + (n ? `, ${n} magnets were put into its empty pockets${r.seen?.holding ? ' and hold on' : ''}` : '')
+      return `"${title(r)}": ${r.real ? 'weighed as the real thing' : MATERIALS[r.material].label}, ${(r.seen?.grams || 0).toFixed(0)} g` + (built!.pockets[r.id] ? `, ${n} magnet${n === 1 ? '' : 's'} in its ${built!.pockets[r.id]} pockets${r.seen?.holding ? ', holding on' : ''}` : '')
         + (middle ? `, middle gear "${middle.name}" [${middle.key}], ${rest.length} gears around it` : '') + (clamped.length ? `, clamped: ${clamped.map((p) => p.name).join(', ')}` : '') + (r.seen?.loose ? ', came apart (restart mends it)' : '');
     }).join('; ') + `. Magnets ${world.magnets ? 'in' : 'taken out'}. ` + (built!.plate ? 'A steel plate is there for magnets to hold on to; it can be above, below, upright (steel wall) or gone.' : 'No steel plate.');
   }

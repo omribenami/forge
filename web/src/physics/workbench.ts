@@ -18,6 +18,8 @@ export type Thing = {
   zoom?: number;
   /** names the shape of `solids`: what was read from it once is used again, and then `solids` may be empty */
   shape?: string;
+  /** how many of its pockets get a magnet; all of them when not given */
+  magnets?: number;
   /** where its groups are by now, when it goes on from an earlier run */
   now?: Pose[];
 };
@@ -53,6 +55,8 @@ export type Plate = { position: number[]; quaternion: Turn; size: [number, numbe
 /** What was found and added, for display. Magnet positions are in the frame of their thing. */
 export type Built = {
   magnets: { id: string; group: number; position: number[]; quaternion: Turn; size: [number, number, number]; round: boolean }[];
+  /** places for magnets in each model, filled or not */
+  pockets: { [id: string]: number };
   plate?: Plate; floor: number;
   /** the highest the ground can be, and where it is by itself */
   low: number; base: number; gears: { id: string; pieces: number[]; teeth: { sun: number; planet: number; ring: number } }[];
@@ -90,6 +94,26 @@ export type Act =
   | { do: 'reset' };
 
 const PLATE = 4, FLOOR = '#plate';
+/** Which `n` of these places to fill, so that the pull stays in the middle and the magnets far apart. */
+export function balanced(at: THREE.Vector3[], n: number): Set<number> {
+  const all = at.map((_, i) => i);
+  if (n >= at.length) return new Set(all);
+  if (n < 1) return new Set();
+  // Too many ways to choose: evenly along the list.
+  if (at.length > 14) return new Set(Array.from({ length: n }, (_, i) => Math.floor((i + 0.5) * at.length / n)));
+  const middle = at.reduce((m, p) => m.add(p), new V()).divideScalar(at.length);
+  let best: number[] = all.slice(0, n), least = Infinity;
+  const choose = (from: number, picked: number[]) => {
+    if (picked.length === n) {
+      const off = picked.reduce((m, i) => m.add(at[i]), new V()).divideScalar(n).distanceTo(middle), wide = picked.reduce((s, i) => s + at[i].distanceTo(middle), 0) / n;
+      if (off - wide * 0.1 < least - 1e-6) { least = off - wide * 0.1; best = picked; }
+      return;
+    }
+    for (let i = from; i <= at.length - (n - picked.length); i++) choose(i + 1, [...picked, i]);
+  };
+  choose(0, []);
+  return new Set(best);
+}
 /** Which pieces are one solid, and the joints between those solids. A ring of joints is opened at its tightest one. */
 function apart(thing: Thing, found: Joint[]) {
   const forest = () => { const up = thing.solids.map((_, i) => i), top = (i: number): number => (up[i] === i ? i : top(up[i])); return { top, join: (a: number, b: number) => { up[Math.max(top(a), top(b))] = Math.min(top(a), top(b)); } }; };
@@ -116,7 +140,7 @@ export class Workbench {
   private next = 0;
 
   constructor(R: typeof RAPIER, { things: given, magnets, gravity, moving, plate = 'auto', floor = 0, ground }: Setup) {
-    const parts: SimPart[] = [], built: Built = this.built = { magnets: [], floor: 0, low: 0, base: 0, gears: [], links: [], crossing: [] }, links: Link[] = [];
+    const parts: SimPart[] = [], built: Built = this.built = { magnets: [], pockets: {}, floor: 0, low: 0, base: 0, gears: [], links: [], crossing: [] }, links: Link[] = [];
     this.g = gravity;
     const box = new THREE.Box3(), found: { thing: Thing; pocket: Pocket }[] = [];
     const infos = new Map<Thing, Known>(), things = given.map((t) => {
@@ -148,9 +172,12 @@ export class Workbench {
       if (gears) built.gears.push({ id: thing.id, pieces: gears.members.map((m) => m.index), teeth: gears.teeth });
       for (const p of this.outside(thing)) box.expandByPoint(p);
       const mine: string[] = [], inverse = quaternion.clone().invert(), own = this.outside(thing).map((p) => p.sub(position).applyQuaternion(inverse));
-      if (!shell && !MATERIALS[thing.physics.material]?.magnet) for (const [i, list] of this.recesses(info, zoom).entries()) for (const pocket of list) {
+      if (!shell && !MATERIALS[thing.physics.material]?.magnet) {
+        const all = this.recesses(info, zoom).flatMap((list, i) => list.map((pocket) => ({ i, pocket }))), filled = balanced(all.map((x) => x.pocket.center), thing.magnets ?? all.length);
+        if (all.length) built.pockets[thing.id] = all.length;
+        for (const [k, { i, pocket }] of all.entries()) {
         found.push({ thing, pocket });
-        if (!magnets) continue;      // empty pockets: what they would hold on to stays, for comparison
+        if (!magnets || !filled.has(k)) continue;      // empty pockets: what they would hold on to stays, for comparison
         const id = thing.id + '#magnet' + mine.length, { size: [w, l, t] } = pocket;
         mine.push(id);
         off ??= pocket.open.clone().applyQuaternion(quaternion);
@@ -163,6 +190,7 @@ export class Workbench {
           roof: back > 0.05 && back < 3 ? back : undefined,
           shape: pocket.round ? { kind: 'cylinder', radius: w / 2, height: t } : { kind: 'box', size: [w, l, t] },
           physics: { material: 'n42', held: false, glued_to: groups[carrier].id, flip: false } });
+        }
       }
       return { thing, groups, off, magnets: mine, pieces: gears?.members.map((m) => m.index) || [], holding: false, on: [] };
     });

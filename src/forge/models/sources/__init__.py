@@ -15,8 +15,8 @@ from pathlib import Path
 import httpx
 
 from ..errors import InvalidRequest, Unavailable
-from .base import (MAX_DOWNLOAD, USER_AGENT, Fetched, SourceError, download, extract_models, is_model_name,
-                   pick)
+from .base import (MAX_DOWNLOAD, MAX_ZIP_TOTAL, USER_AGENT, Fetched, SourceError, download, extract_models, is_model_name,
+                   pick, pick_all)
 from .makerworld import MakerWorld
 from .myminifactory import MyMiniFactory
 from .nasa import Nasa
@@ -127,6 +127,41 @@ class Sources:
         return Fetched(path=path, filename=picked, info={**info, "source": source},
                        others=inner + [n for n in names if n != name])
 
+    async def fetch_all(self, source: str, id: str, dest_dir: Path) -> tuple[list[tuple[Path, str]], dict, list[str], list[str]]:
+        """Download every file that belongs to the design:
+        -> (files with their names, model info, names left out, names that could not be had)."""
+        src = self.get(source)
+        _, first, info, names = await src.file_link(str(id), None)
+        # Smithsonian packages are one object in several resolutions: there the source's own choice counts.
+        wanted = [names.index(first)] if getattr(src, "one_object", False) else pick_all(names)
+        gate, budget = asyncio.Semaphore(4), [MAX_ZIP_TOTAL]
+
+        async def one(k: int):
+            async with gate:
+                url, name, _, _ = await src.file_link(str(id), k)
+                folder = dest_dir / str(k)
+                path, _ = await download(self.client, url, folder, headers=src.download_headers())
+                budget[0] -= path.stat().st_size
+                if budget[0] < 0:
+                    raise InvalidRequest(f"the files are too large together (limit {MAX_ZIP_TOTAL / 1e6:.0f} MB)")
+                return await asyncio.to_thread(unpack_all, path, name, folder / "unzipped")
+
+        got = await asyncio.gather(*(one(k) for k in wanted), return_exceptions=True)
+        if len(wanted) == 1 and names[wanted[0]].lower().endswith(".3mf") and len(every := pick_all(names, project=False)) > 1:
+            # A project holds all the parts. With fewer pieces than there are files it is only one of them.
+            held = 0 if isinstance(got[0], BaseException) else await asyncio.to_thread(_pieces, *got[0][0])
+            if held < len(every):
+                rest = [k for k in every if k != wanted[0]]
+                got += await asyncio.gather(*(one(k) for k in rest), return_exceptions=True)
+                wanted = wanted + rest
+        files = [f for g in got if not isinstance(g, BaseException) for f in g]
+        failed = [(k, g) for k, g in zip(wanted, got) if isinstance(g, BaseException)]
+        if not files or budget[0] < 0:
+            raise failed[0][1]
+        for k, exc in failed:
+            log.warning("%s %s: %s not downloaded: %s", source, id, names[k], exc)
+        return files, {**info, "source": source}, [n for i, n in enumerate(names) if i not in wanted], [names[k] for k, _ in failed]
+
     def page_source(self, url: str) -> tuple[str, str] | None:
         if m := _REFERENCE.match(url.strip()):
             return m.group(1), m.group(2)
@@ -146,6 +181,23 @@ class Sources:
         path, name, others = unpack(path, name, dest_dir / "unzipped", file_index)
         return Fetched(path=path, filename=name, info={"title": Path(name).stem, "source_url": url, "source": "url"},
                        others=others)
+
+
+def _pieces(path: Path, name: str) -> int:
+    from .. import mesh, parts      # not needed for searching
+    try:
+        return len(parts.split(mesh.load(path, name)))
+    except InvalidRequest:
+        return 0
+
+
+def unpack_all(path: Path, name: str, dest_dir: Path) -> list[tuple[Path, str]]:
+    """Like `unpack`, with every file of the design in the archive."""
+    first, picked, others = unpack(path, name, dest_dir)
+    if not others:
+        return [(first, picked)]
+    names = sorted([picked, *others], key=str.lower)
+    return [(dest_dir / names[k], names[k]) for k in pick_all(names)]
 
 
 def unpack(path: Path, name: str, dest_dir: Path, file_index: int | None = None) -> tuple[Path, str, list[str]]:

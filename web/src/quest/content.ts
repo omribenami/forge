@@ -128,6 +128,10 @@ export class Content {
   /** The Forge scene this layout was built from. */
   known?: PlaygroundScene;
   spread = new Map<Piece, T.Vector3>();
+  /** Physics is only pausing: hands take hold of complete models, as they do while it runs. */
+  whole = false;
+  /** The user said what a hand picks up. */
+  chosen = false;
   private undone: Snapshot[] = [];
   private done: Snapshot[] = [];
   private glide?: { from: Map<T.Object3D, Pose>; to: Map<T.Object3D, Pose>; t: number };
@@ -367,7 +371,7 @@ export class Content {
   /** What a hand picks up when it closes on this piece. */
   grabSet(p: Piece): Set<T.Object3D> {
     if (this.grip === 'All' || this.path) return new Set(this.all());
-    const seeds = this.grip === 'Model' ? this.family(p) : [p];
+    const seeds = this.grip === 'Model' || (this.whole && this.grip === 'Part') ? this.family(p) : [p];
     // Attached pieces come off one at a time. Group carries everything that is attached.
     return new Set((this.grip === 'Group' ? [...p.links].flatMap(q => this.family(q)) : seeds).filter(q => !q.frozen));
   }
@@ -433,13 +437,15 @@ export class Content {
     this.focus(parts[0]);
   }
 
+  private gather() {
+    const { quaternion: q, scale: s } = this.view;
+    for (const [p, offset] of this.spread) p.position.sub(offset.clone().multiplyScalar(s.x).applyQuaternion(q));
+    this.spread.clear();
+  }
   explode(on: boolean) {
     this.animate(() => {
       const { quaternion: q, scale: s } = this.view;
-      if (this.spread.size) {
-        for (const [p, offset] of this.spread) p.position.sub(offset.clone().multiplyScalar(s.x).applyQuaternion(q));
-        this.spread.clear();
-      }
+      this.gather();
       if (!on) return;
       const box = bounds(this.parts), center = box.getCenter(new V()), size = box.getSize(new V()).length();
       for (const [i, p] of this.parts.entries()) {
@@ -453,6 +459,32 @@ export class Content {
     });
   }
 
+  /** Parts of a model that were pulled away go back to where they belong in it, which is where its largest part is now.
+   *  Returns how many had to move. */
+  assemble(parts = this.parts) {
+    let n = 0;
+    this.animate(() => {
+      this.gather();
+      for (const id of new Set(parts.map(p => p.owner))) {
+        // A copy of a single part is not part of the design.
+        const names = new Set<string>(), own = this.parts.filter(p => { const k = p.key.split('/').pop()!; return p.owner === id && !names.has(k) && !!names.add(k); }), volume = (p: Piece) => { const s = p.bounds.getSize(new V()); return s.x * s.y * s.z; };
+        const [main, ...rest] = own.sort((a, b) => +b.frozen - +a.frozen || volume(b) - volume(a));
+        main.updateMatrix();
+        const frame = main.matrix.clone().multiply(new T.Matrix4().makeTranslation(-main.home.x, -main.home.y, -main.home.z));
+        for (const p of rest) {
+          if (p.frozen) continue;
+          const to: Pose = [new V(), new T.Quaternion(), new V()];
+          frame.clone().multiply(new T.Matrix4().makeTranslation(p.home.x, p.home.y, p.home.z)).decompose(...to);
+          if (to[0].distanceTo(p.position) < 1e-5 * this.view.scale.x && to[1].angleTo(p.quaternion) < 1e-3 && Math.abs(to[2].x / p.scale.x - 1) < 1e-4) continue;
+          if ([...p.links].some(q => q.owner !== id)) this.separate([p]);
+          write(p, to);
+          n++;
+        }
+      }
+    });
+    return n;
+  }
+
   /** Back to the loaded layout. */
   reset() {
     this.unlink();
@@ -461,7 +493,7 @@ export class Content {
     this.animate(() => {
       write(this.view, [new V(), new T.Quaternion(), new V(1,1,1)]);
       for (const p of this.parts) write(p, [p.home.clone(), new T.Quaternion(), new V(1,1,1)]);
-      this.fit();
+      this.frameAll();
     });
   }
 
@@ -482,7 +514,12 @@ export class Content {
     if (box.isEmpty()) return;
     transform(this.all(), box.getCenter(new V()), new V(), undefined, keep ? 1 : .34 / Math.max(.00001, box.getSize(new V()).length()));
   }
-  private frameAll() { this.fit(); }
+  /** What the workshop chooses by itself: life-size, or smaller when that would not fit in front of the user. Only `fit` enlarges. */
+  frameAll() {
+    const size = bounds(this.parts.filter(p => p.visible)).getSize(new V()).length() / this.view.scale.x;
+    this.fit();
+    if (this.editable && size > 0) transform(this.all(), new V(), new V(), undefined, Math.min(1, .5 / size) / this.view.scale.x);
+  }
 
   // ------------------------------------------------------------------ Forge
   /** A piece's design-space motion since loading, in printer mm. */

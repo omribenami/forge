@@ -284,6 +284,8 @@ class ModelLibrary:
         return meta
 
     async def import_source(self, source: str, source_id: str, file_index: int | None = None) -> dict:
+        if file_index is None:
+            return await self._import_whole(source, str(source_id))
         with self.workdir() as tmp:
             fetched = await self.sources.fetch(source, str(source_id), file_index, Path(tmp))
             info = {**fetched.info}
@@ -291,6 +293,33 @@ class ModelLibrary:
         if fetched.others and not meta.get("other_files"):
             meta = await self._update_meta(meta["id"], {"other_files": fetched.others[:200]})
         return meta
+
+    async def _import_whole(self, source: str, source_id: str) -> dict:
+        """The complete design: all its files as one model, each file a part."""
+        with self.workdir() as tmp:
+            files, info, left, missing = await self.sources.fetch_all(source, source_id, Path(tmp))
+            if len(files) == 1:
+                meta = await self.import_file(*files[0], source=source, info=info)
+            else:
+                bodies, fits, bad = await asyncio.to_thread(assemble_files, files, self.bed)
+                missing += bad
+                names = [n for _, n in files if n not in bad]
+                record = {
+                    "title": (info.get("title") or names[0])[:200], "source": source,
+                    "source_url": info.get("source_url", ""), "source_id": info.get("source_id"),
+                    "author": info.get("author", ""), "license": info.get("license", ""),
+                    "description": info.get("description", ""), "original_name": names[0],
+                    "op_summary": f"imported {len(names)} files from {SOURCE_LABELS.get(source, source)}",
+                    "kit": {"files": names, "arranged": "as designed" if fits else "side by side"},
+                }
+                meta = await asyncio.to_thread(self._new_model, record, bodies, None, "")
+                self._publish("model.updated", meta)
+        extra = {"complete": not missing}
+        if missing:
+            extra["missing_files"] = missing[:200]
+        if left or missing:
+            extra["other_files"] = (missing + left)[:200]
+        return await self._update_meta(meta["id"], extra)
 
     async def import_url(self, url: str, file_index: int | None = None) -> dict:
         url = (url or "").strip()
@@ -516,6 +545,90 @@ def plate(bodies: list[Body], bed=(235.0, 235.0, 270.0), gap: float = meshmod.GA
         if x > 0 and x + w > width:
             x, y, row_h = 0.0, y + row_h + gap, 0.0
         placed += meshmod._translate(o, [x - lo[0], y - lo[1], 0.0])
+        x += w + gap
+        row_h = max(row_h, h)
+    return placed
+
+
+def assemble_files(files: list[tuple[Path, str]], bed) -> tuple[list[Body], bool, list[str]]:
+    """All files of a design as the bodies of one model: -> (bodies, whether they fit together as they are,
+    names that could not be read). Files that share the designer's coordinates stay where they are; files
+    that lie on top of each other were each saved for printing and are laid out side by side."""
+    groups, bad, error = [], [], None
+    for path, name in files:
+        try:
+            groups.append((Path(name).stem, meshmod.load(path, name)))
+        except InvalidRequest as exc:
+            bad.append(name)
+            error = exc
+    if not groups:
+        raise error
+    if sum(len(b.mesh.faces) for _, g in groups for b in g) > meshmod.MAX_FACES:
+        raise InvalidRequest("the files have too many triangles together; import them one by one")
+    # Loose or jointed pieces inside a file stay pieces, as when it is imported alone.
+    split = [[Body(stem if len(p) == 1 else f"{stem} {k + 1}", m) for k, (_, m) in enumerate(p)]
+             for stem, g in groups for p in [partsmod.split(g)]]
+    if sum(map(len, split)) > partsmod.MAX_PARTS:
+        split = [[Body(stem, meshmod.combined(g))] for stem, g in groups]
+    fits = _fit_as_they_are(split)
+    if not fits:
+        split = _rows([meshmod._rest_at(g, 0.0) for g in split], bed[0])
+    return [b for g in split for b in g], fits, bad
+
+
+def _fit_as_they_are(groups: list[list[Body]]) -> bool:
+    boxes = [meshmod.bounds(g) for g in groups]
+    solids: dict[int, object] = {}
+
+    def solid(i: int):
+        if i not in solids:
+            try:
+                mf = meshmod._manifold(meshmod.combined(groups[i]))      # not repaired, which takes seconds a file
+                solids[i] = mf if mf.status() == meshmod.m3.Error.NoError and mf.volume() > 0 else None
+            except Exception:  # noqa: BLE001 - an open mesh is an error or a status, by manifold3d version
+                solids[i] = None                                         # it is judged by its box
+        return solids[i]
+
+    # A shell inside a shell is part of a large design; files saved for printing all lie on top of each other.
+    near, deep = {0}, 0
+    for i, (alo, ahi) in enumerate(boxes):
+        for j in range(i + 1, len(boxes)):
+            blo, bhi = boxes[j]
+            common = np.minimum(ahi, bhi) - np.maximum(alo, blo)
+            if (common <= 0).any():
+                continue
+            a, b = solid(i), solid(j)
+            if a is None or b is None:
+                deep += bool(np.prod(common) > 0.5 * min(np.prod(ahi - alo), np.prod(bhi - blo)))
+            else:
+                deep += bool((a ^ b).volume() > 0.03 * min(a.volume(), b.volume()))
+            if deep > len(boxes) // 8:
+                return False
+    # In one design everything is next to something else.
+    todo = [0]
+    while todo:
+        alo, ahi = boxes[todo.pop()]
+        for j, (blo, bhi) in enumerate(boxes):
+            room = max(5.0, 0.15 * float(max(np.max(ahi - alo), np.max(bhi - blo))))
+            if j not in near and (np.maximum(alo, blo) - np.minimum(ahi, bhi) < room).all():
+                near.add(j)
+                todo.append(j)
+    return len(near) == len(boxes)
+
+
+def _rows(objs: list[list[Body]], width: float, gap: float = meshmod.GAP_MM) -> list[list[Body]]:
+    """Shelf packing in rows along +X, rows stacked along +Y, biggest footprint first; about square at least."""
+    size = [meshmod.bounds(o)[1] - meshmod.bounds(o)[0] for o in objs]
+    order = sorted(range(len(objs)), key=lambda i: -float(size[i][0] * size[i][1]))
+    width = max(width, max(float(s[0]) for s in size), 1.2 * float(sum((s[0] + gap) * (s[1] + gap) for s in size)) ** 0.5)
+    placed: list[list[Body]] = []
+    x = y = row_h = 0.0
+    for i in order:
+        lo, _ = meshmod.bounds(objs[i])
+        w, h = float(size[i][0]), float(size[i][1])
+        if x > 0 and x + w > width:
+            x, y, row_h = 0.0, y + row_h + gap, 0.0
+        placed.append(meshmod._translate(objs[i], [x - lo[0], y - lo[1], 0.0]))
         x += w + gap
         row_h = max(row_h, h)
     return placed

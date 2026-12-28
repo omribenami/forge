@@ -6,7 +6,7 @@ from urllib.parse import quote
 import httpx
 
 from ..errors import NotFound, Unavailable
-from .base import SourceError, html_to_text, hit, is_model_name, pick
+from .base import Recent, SourceError, html_to_text, hit, is_model_name, pick
 
 API = "https://api.thingiverse.com"
 
@@ -21,6 +21,7 @@ class Thingiverse:
     def __init__(self, config, client: httpx.AsyncClient):
         self.config = config
         self.client = client
+        self._recent = Recent()
 
     @property
     def token(self) -> str:
@@ -87,7 +88,7 @@ class Thingiverse:
         return d
 
     async def file_link(self, id: str, file_index: int | None) -> tuple[str, str, dict, list[str]]:
-        d = await self.detail(id)
+        d = await self._recent.get(str(id), self.detail)
         names = [f["name"] for f in d["files"]]
         k = pick(names, file_index)
         f = d["files"][k]

@@ -2,10 +2,12 @@
 zip extraction."""
 from __future__ import annotations
 
+import asyncio
 import html
 import posixpath
 import re
 import stat
+import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +21,7 @@ MODEL_EXTS = (".stl", ".3mf", ".obj")
 MAX_DOWNLOAD = 256 * 1024 * 1024        # one downloaded file
 MAX_ZIP_TOTAL = 768 * 1024 * 1024       # everything extracted from one archive
 MAX_ZIP_MEMBERS = 4000
+MAX_WAIT = 120.0                        # seconds, when a site says there were too many requests
 USER_AGENT = "Forge/0.1 (3D printing server)"
 
 
@@ -71,7 +74,25 @@ def _filename_from(resp: httpx.Response, url: str) -> str:
     return re.sub(r"[\x00-\x1f]", "", name)[:150] or "download"
 
 
+class _Busy(Exception):
+    def __init__(self, wait: str | None):
+        self.wait = float(wait) if (wait or "").isdigit() else None
+
+
 async def download(client: httpx.AsyncClient, url: str, dest_dir: Path, *, headers: dict | None = None,
+                   max_bytes: int = MAX_DOWNLOAD) -> tuple[Path, str]:
+    """`_download`, asking again after a pause when the site says there were too many requests."""
+    for pause in (2.0, 5.0, 12.0, None):
+        try:
+            return await _download(client, url, dest_dir, headers=headers, max_bytes=max_bytes)
+        except _Busy as exc:
+            # The site knows when it opens again: giving up earlier would leave pieces of a design out.
+            if pause is None or (exc.wait or 0) > MAX_WAIT:
+                raise SourceError("the site asks to slow down (HTTP 429); try again in a few minutes") from None
+            await asyncio.sleep(pause if exc.wait is None else exc.wait + 0.5)
+
+
+async def _download(client: httpx.AsyncClient, url: str, dest_dir: Path, *, headers: dict | None = None,
                    max_bytes: int = MAX_DOWNLOAD) -> tuple[Path, str]:
     """Stream `url` into dest_dir with a size cap. Returns (path, server file name)."""
     if urlparse(url).scheme not in ("http", "https"):
@@ -79,6 +100,8 @@ async def download(client: httpx.AsyncClient, url: str, dest_dir: Path, *, heade
     dest_dir.mkdir(parents=True, exist_ok=True)
     try:
         async with client.stream("GET", url, headers=headers or {}) as r:
+            if r.status_code == 429:
+                raise _Busy(r.headers.get("retry-after"))
             if r.status_code >= 400:
                 raise SourceError(f"download failed: HTTP {r.status_code}")
             length = int(r.headers.get("content-length") or 0)
@@ -175,3 +198,51 @@ def pick(files: list[str], file_index: int | None) -> int:
         if is_model_name(n):
             return i
     raise InvalidRequest("no STL, 3MF or OBJ file to import")
+
+
+# Words that tell versions of one file apart, not parts of a design.
+_VERSION = re.compile(r"^(v\d+|mk(\d+|[ivx]+)|rev[a-z\d]?|nologo|logo|old|oldversion|new|newversion|final|fixed|updated|copy)$")
+_ALL_IN_ONE = re.compile(r"(?<![a-z])(assembl(y|ed)|complete|full|whole|all[ _-]?(in[ _-]?one|parts)|merged|combined)(?![a-z])", re.I)
+
+
+def _same(name: str) -> str:
+    stem = re.sub(r"(?i)(?<![a-z])v(\d+)[._]\d+", r"v\1", name.rsplit(".", 1)[0])
+    words = [w for w in re.split(r"[\W_]+", stem.lower()) if w and not _VERSION.match(w)]
+    return " ".join(w for i, w in enumerate(words) if i == 0 or w != words[i - 1]) or stem.lower()
+
+
+def pick_all(files: list[str], project: bool = True) -> list[int]:
+    """Indices of the files that make up the whole design: the one that holds everything when there is one
+    (the only 3MF, a project; or a file called assembled/complete), else every model file, one of each version.
+    `project=False`: that 3MF turned out to be just one of the parts."""
+    models = [i for i, n in enumerate(files) if is_model_name(n)]
+    if not models:
+        return [pick(files, None)]
+    projects = [i for i in models if files[i].lower().endswith(".3mf")]
+    if project and len(projects) == 1:
+        return projects
+    if whole := [i for i in models if _ALL_IN_ONE.search(files[i].rsplit(".", 1)[0])]:
+        return whole[:1]
+    best: dict[str, int] = {}
+    natural = lambda n: ("old" not in n.lower(), [(0, int(t), "") if t.isdigit() else (1, 0, t)  # noqa: E731
+                                                  for t in re.split(r"(\d+)", n.lower()) if t])
+    for i in models:
+        key = _same(files[i])
+        if key not in best or natural(files[i]) > natural(files[best[key]]):
+            best[key] = i
+    return sorted(best.values())
+
+
+class Recent:
+    """What a site said about a model a moment ago: fetching all its files must not ask again for each."""
+
+    def __init__(self, seconds: float = 60.0):
+        self.seconds = seconds
+        self._kept: dict[str, tuple[float, dict]] = {}
+
+    async def get(self, key: str, ask) -> dict:
+        at, value = self._kept.get(key, (0.0, None))
+        if value is None or time.monotonic() - at > self.seconds:
+            value = await ask(key)
+            self._kept = {key: (time.monotonic(), value)}
+        return value

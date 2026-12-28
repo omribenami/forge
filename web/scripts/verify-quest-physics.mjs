@@ -347,6 +347,43 @@ async function voice() {
 }
 
 /** What went wrong for a user in a real session: enlarging, adding and lowering the ground while physics is on. */
+/** What a session showed: small things filled the view, a gamepad fell to pieces in the hands, and three magnets instead of all. */
+async function tidy() {
+  const { page, press } = await enter('mount');
+  const ask = (r) => page.evaluate(async (q) => { try { return (await window.__quest.command({ key: 'k', ...q })).said || ''; } catch (e) { return 'NO: ' + e.message; } }, r);
+  const on = () => page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 });
+  const view = () => page.evaluate(() => { const c = window.__quest.content; c.settle(); return c.view.scale.x; });
+  // Magnets: some of the pockets, chosen by number, until all are asked for again.
+  const magnets = () => page.evaluate(() => { const { built } = window.__quest.physics; return [built.magnets.length, built.pockets.base]; }), [all] = await magnets();
+  const pull = async () => { await page.waitForTimeout(500); return page.evaluate(() => seen('base').magnetN); }, full = await pull();
+  console.log(await ask({ action: 'physics_try', value: 'magnets 3', part: names.mount })); await on(); assert.deepEqual(await magnets(), [3, all]);
+  const less = await pull(); console.log('pull', full.toFixed(0), 'N with', all, 'and', less.toFixed(0), 'N with 3'); assert(less > full * .3 && less < full * .95);
+  console.log(await ask({ action: 'physics_try', value: '99 magnets' })); await on(); assert.deepEqual(await magnets(), [all, all]);
+  await press('Surfaces'); await page.waitForTimeout(150); await press(`Magnets ${all}/${all}`); await on(); assert.deepEqual(await magnets(), [all - 1, all]);
+  await page.waitForTimeout(200); await page.screenshot({ path: `${SHOT}/fewer-magnets.png` }); await press('Back'); await page.waitForTimeout(100);
+  await press('Stop'); await page.waitForTimeout(100);
+  // Parts pulled away go back, also when the model has been moved and turned since.
+  const pads = () => page.evaluate(() => { const c = window.__quest.content, V = c.parts[0].position.constructor; c.settle(); const own = c.parts.filter((p) => p.owner === 'pad'), a = own[0]; a.updateMatrix(); const m = a.matrix.clone().invert();
+    return own.map((p) => p.position.clone().applyMatrix4(m).add(new V()).toArray().map((v) => v * 1000)); });
+  const whole = await pads(), far = (a, b) => Math.max(...a.map((p, i) => Math.hypot(...p.map((v, k) => v - b[i][k]))));
+  await ask({ action: 'rotate', part: names.pad, rotation: [20, 0, 50] });
+  await page.evaluate(() => { const c = window.__quest.content; c.settle(); for (const p of c.parts.filter((q) => q.owner === 'pad').slice(1)) { p.position.x += .08; p.rotateY(1); } });
+  assert(far(whole, await pads()) > 40);
+  const back = await ask({ action: 'assemble', part: names.pad }); console.log(back); assert.match(back, /part.* went back/); assert(far(whole, await pads()) < .01);
+  assert.match(await ask({ action: 'assemble', part: names.pad }), /nothing had to move/);
+  // Something small comes in life-size, also after a zoom on a bench that is empty now.
+  await ask({ action: 'clear' }); await ask({ action: 'zoom', factor: 12 });
+  await ask({ action: 'add', model_id: 'm_toy' }); assert(Math.abs(await view() - 1) < 1e-6, 'What is added comes in life-size');
+  await ask({ action: 'reset' }); assert(Math.abs(await view() - 1) < 1e-6);
+  await ask({ action: 'fit' }); const near = await view(); console.log('fit shows it at', near.toFixed(2)); assert(near > 1.2);
+  // A hand takes the whole of it, unless single parts were asked for. While physics pauses for an edit too.
+  const taken = () => page.evaluate(() => { const c = window.__quest.content; return c.grabSet(c.parts[0]).size; }), n = await page.evaluate(() => window.__quest.content.parts.length);
+  assert.equal(await taken(), n); await ask({ action: 'grab', value: 'part' }); assert.equal(await taken(), 1);
+  await ask({ action: 'physics_on' }); await on(); await ask({ action: 'rotate', rotation: [0, 0, 10] }); assert.equal(await taken(), n); await on(); await press('Stop'); assert.equal(await taken(), 1);
+  console.log('PASS: life-size, together again, and some of the magnets');
+  await page.close();
+}
+
 /** Two dense models are slow to measure for Omarchy. The next model must not wait for that, and hands work meanwhile. */
 async function dense() {
   const { page } = await enter('fidget');
@@ -401,7 +438,7 @@ async function session() {
 try {
   for (let i = 0; i < 60; i++) { try { if ((await fetch(base + '/api/health')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 100)); }
   const results = [];
-  for (const check of [magnets, spin, suite, voice, session, dense]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
+  for (const check of [magnets, spin, suite, voice, session, dense, tidy]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
   for (const r of results) if (r.status === 'rejected') console.error(r.reason);
   assert(results.every((r) => r.status === 'fulfilled')); assert.deepEqual(errors, []);
 } finally { await browser.close(); server.kill(); }

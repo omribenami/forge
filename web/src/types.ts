@@ -77,6 +77,11 @@ export interface Model {
   source: string;
   source_url?: string;
   source_id?: string | null;
+  /** A design of several files, imported whole. */
+  kit?: { files: string[]; arranged: 'as designed' | 'side by side' };
+  complete?: boolean;
+  missing_files?: string[];
+  other_files?: string[];
   author?: string;
   license?: string;
   description?: string;

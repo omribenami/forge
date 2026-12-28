@@ -141,7 +141,7 @@ ACTIONS = {
     "gallery_find": "bring a model of the library into view; model = its name",
     "search": "find new models on the internet, not in the library; query = what to look for, in English. They appear in a gallery of their own, above the library when that is open, as numbered "
               "pictures for the user to choose from",
-    "pick": "bring a found model onto the bench; index = its number, or leave it out for the one they point at",
+    "pick": "bring a found model onto the bench, with all the files of the design; index = its number, or leave it out for the one they point at",
     "add": "bring a library model onto the bench; model = its name",
     "model": "show one model alone; model = its name", "playground": "the assembly space with several models",
     "plate": "put the model on the printer's build plate, as a view: this prints nothing",
@@ -154,14 +154,14 @@ ACTIONS = {
     "detach": "take a part off what it is attached to", "its_size": "undo the resizing of one named part only; the view stays zoomed. For true or real size use actual",
     "gap": "measure the distance between part and to", "check_fit": "exact contact and overlap of the saved layout",
     "style": "how models look; value = solid, xray (transparent, see inside) or hologram (glowing wireframe, blueprint)",
-    "explode": "pull the parts apart to see inside", "assemble": "put an exploded view back together",
+    "explode": "pull the parts apart to see inside", "assemble": "put models back together: an exploded view, or a model that came apart because its parts were pulled away (part = the model); the answer says how many parts moved",
     "section_on": "cut the view open", "section_off": "close the cut", "ruler_on": "let hands measure two points",
     "ruler_off": "put the ruler away", "lab_on": "a dark laboratory around the user", "lab_off": "their real room again",
     "magnet_on": "parts stick when close; while physics is on: magnets back into their pockets", "magnet_off": "they do not; while physics is on: magnets out",
     "physics_on": "real physics to try things out: weight, falling, magnets in their pockets holding on to steel, gears and fidgets that spin, joints that bend. It stays on through edits and added models, and everything stays where it lies. Settings and tests go to physics_try",
     "physics_try": "a physics setting or test, turns physics on by itself; value = drop, drop high (1 m), drop 2 m (any height up to 5 m), "
                    "pull (how much force it holds), tilt (when it slides or tips): these answer with the result, so tell it. steel above, steel below, steel wall (upright, vertical), no steel, steel auto: "
-                   "the plate magnets hold on to. floor down 300, floor up 50: move the ground that things fall on, mm. clamp (hold the part named in `part` still, again to free it), slow, normal speed, restart, magnets on, magnets off, joints on, joints off, earth, mars, moon, zero g, "
+                   "the plate magnets hold on to. floor down 300, floor up 50: move the ground that things fall on, mm. clamp (hold the part named in `part` still, again to free it), slow, normal speed, restart, magnets on, magnets off, magnets 3 (how many of the pockets of the model named in `part` get a magnet, any number), joints on, joints off, earth, mars, moon, zero g, "
                    "or what a part is made of: pla, petg, abs, tpu, rubber, wood, steel, ferrite, n35, n42, n52",
     "physics_off": "stop it, everything returns to its place",
     "grab": "what a hand picks up; value = part, model, group or all",

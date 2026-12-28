@@ -171,3 +171,55 @@ def test_plate_groups_touching_bodies_and_lays_out_the_rest():
                 assert (alo[:2] >= bhi[:2]).any() or (blo[:2] >= ahi[:2]).any()
     single = L.plate([M.Body("x", box(5, 5, 5, at=(3, 3, 7)))])
     assert single[0].mesh.bounds[0].tolist() == pytest.approx([0.5, 0.5, 0])
+
+
+async def test_the_whole_design_is_imported(tmp_path):
+    """Every file of a design comes along: assembled when the files share coordinates, else side by side."""
+    def stl(size, at):
+        m = trimesh.creation.box(extents=size)
+        m.apply_translation(at)
+        return m.export(file_type="stl")
+    things = {
+        "1": {"base.stl": stl([40, 40, 4], [100, 50, 2]), "post.stl": stl([6, 6, 30], [100, 50, 19]), "drawing.pdf": b"x"},
+        "2": {"finger.stl": stl([20, 10, 10], [0, 0, 0]), "palm.stl": stl([40, 30, 10], [0, 0, 0]), "gone.stl": None},
+    }
+    asked = []
+
+    async def handler(request):
+        path = request.url.path
+        asked.append(path)
+        if request.url.host == "cdn.test":
+            _, thing, name = path.split("/")
+            data = things[thing][name]
+            if name == "post.stl" and asked.count(path) == 1:
+                return httpx.Response(429, headers={"retry-after": "0"})
+            return httpx.Response(200, content=data) if data else httpx.Response(500)
+        thing = path.split("/")[2]
+        if path.endswith("/files"):
+            return httpx.Response(200, json=[{"id": k, "name": n, "download_url": f"https://cdn.test/{thing}/{n}"}
+                                             for k, n in enumerate(things[thing])])
+        return httpx.Response(200, json=[] if path.endswith("/images") else {"id": int(thing), "name": "Thing " + thing})
+
+    lib, _ = make_library(tmp_path, handler)
+    (tmp_path / "tv.key").write_text("t")
+    lib.sources.config.sources.thingiverse_token_file = str(tmp_path / "tv.key")
+
+    m = await lib.import_source("thingiverse", "1")
+    assert m["title"] == "Thing 1" and m["complete"] and m["kit"] == {"files": ["base.stl", "post.stl"], "arranged": "as designed"}
+    assert {p["name"] for p in m["parts"]} == {"Base", "Post"} and m["other_files"] == ["drawing.pdf"]
+    lo, hi = M.bounds(lib.load_bodies(m["id"]))
+    assert np.allclose(hi - lo, [40, 40, 34]) and np.allclose(lo[:2], [80, 30])
+    assert asked.count("/things/1/files") == 1, "one question about the design, not one for every file"
+
+    # In a large design a shell may lie inside a shell.
+    row = [L.Body(str(k), box(10, 10, 10, (10.5 * k, 0, 0))) for k in range(8)]
+    assert L._fit_as_they_are([[b] for b in row + [L.Body("in", box(8, 8, 8, (0, 0, 1)))]])
+    assert not L._fit_as_they_are([[b] for b in row[:2] + [L.Body("in", box(8, 8, 8, (0, 0, 1)))]])
+
+    m = await lib.import_source("thingiverse", "2")
+    assert m["kit"]["arranged"] == "side by side" and not m["complete"] and m["missing_files"] == ["gone.stl"]
+    a, b = (x.mesh.bounds for x in lib.load_bodies(m["id"]))
+    assert ((a[0] > b[1]) | (b[0] > a[1])).any() and a[0][2] == b[0][2] == 0
+
+    one = await lib.import_source("thingiverse", "1", 1)
+    assert "kit" not in one and one["original_name"] == "post.stl"

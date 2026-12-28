@@ -11,7 +11,7 @@ import posixpath
 import httpx
 
 from ..errors import NotFound
-from .base import SourceError, html_to_text, hit, is_model_name, pick
+from .base import Recent, SourceError, html_to_text, hit, is_model_name, pick
 
 API = "https://api.printables.com/graphql/"
 MEDIA = "https://media.printables.com/"
@@ -60,6 +60,7 @@ class Printables:
     def __init__(self, config, client: httpx.AsyncClient):
         self.config = config
         self.client = client
+        self._recent = Recent()
 
     @property
     def available(self) -> bool:
@@ -113,7 +114,7 @@ class Printables:
 
     async def file_link(self, id: str, file_index: int | None) -> tuple[str, str, dict, list[str]]:
         """(download url, file name, model info, all file names)."""
-        p = await self._print(id)
+        p = await self._recent.get(str(id), self._print)
         files = p.get("stls") or []
         names = [f.get("name") or "" for f in files]
         k = pick(names, file_index)

@@ -28,6 +28,7 @@ def _printable(content: dict) -> bool:
 
 class Smithsonian:
     name = "smithsonian"
+    one_object = True
     patience_s = 3.0  # its search takes 3-10 s (measured 2026-12-26)
 
     def __init__(self, config, client: httpx.AsyncClient):

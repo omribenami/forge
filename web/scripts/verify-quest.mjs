@@ -397,6 +397,25 @@ try {
   assert(/Already in the user's own library.*[Kk]nob/.test((await ask('search',{query:'knob'})).message)); await ask('search',{query:'charging handle'});
   assert((await cmd('status')).count > had, 'The picked model must be on the bench');
   await calm();
+  // The whole design comes: she says how many files, fetches the rest of a design kept as one file, and does not wait for a slow site.
+  const [plain] = await page.evaluate(()=>fetch('/api/models').then(r=>r.json()));
+  let library = [{ ...plain, source:'printables', source_id:'103', other_files:['arm.stl'] }], fetched = 0, wait = 0;
+  await page.route('**/api/models', route => route.fulfill({json:library}));
+  await page.route('**/api/models/import', async route => {
+    fetched++; await new Promise(r=>setTimeout(r,wait));
+    const { source, id } = route.request().postDataJSON();
+    const whole = { ...plain, source, source_id:id, complete:!wait, kit:{ files:['a.stl','b.stl','c.stl'], arranged:wait?'as designed':'side by side' }, ...(wait && { missing_files:['d.stl'] }) };
+    library = [whole]; await route.fulfill({json:whole});
+  });
+  await page.evaluate(()=>window.__quest.models());
+  const whole = await ask('pick',{index:4}); console.log(whole.message.slice(0,200)); await calm();
+  assert(whole.ok && fetched === 1 && /all 3 files of it, laid out side by side/.test(whole.message), whole.message);
+  await ask('pick',{index:4}); await calm(); assert.equal(fetched, 1, 'A complete design is not fetched again');
+  wait = 13000; const onBench = (await cmd('status')).count;
+  const slow = await ask('pick',{index:5}); console.log(slow.message.slice(0,160));
+  assert(slow.ok && /still being downloaded/.test(slow.message), slow.message);
+  await page.waitForFunction(n=>window.__quest.content.parts.length > n, onBench, {timeout:15000}); await calm();
+  await page.unroute('**/api/models'); await page.unroute('**/api/models/import'); await page.evaluate(()=>window.__quest.models());
   const more = (await cmd('status')).count, spot = await world(await page.evaluate(()=>{ const t=window.__quest.finds; return t.spot(t.view[0].id).toArray(); }));
   await tick({point:{x:spot[0],y:spot[1],z:spot[2]},aim:{x:1.5,y:1.5,z:0}}); await tick({down:true});
   const [tx,ty,tz] = await world([.12,.05,.05]);

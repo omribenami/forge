@@ -288,3 +288,18 @@ async def test_the_open_sites_need_no_key(tmp_path):
     with pytest.raises(NotFound):
         await src.detail("smithsonian", "nothing")
     await src.aclose()
+
+
+def test_pick_all_takes_every_part_and_one_of_each_version():
+    def names(files, **kw):
+        return [files[i] for i in base.pick_all(files, **kw)]
+    glove = ["glove_1.stl", "glove_2.stl", "wrist.STL", "photo.jpg", "finger_ring.STL"]
+    assert names(glove) == ["glove_1.stl", "glove_2.stl", "wrist.STL", "finger_ring.STL"]
+    assert names(["hanger-noLogo-mkIII.STEP", "hanger-mkII.STL", "hanger-mkIII.STL"]) == ["hanger-mkIII.STL"]
+    assert names(["s_v2.0_A.stl", "s_v2.0_B.stl", "s_v4_A.stl", "s_v4_B.stl"]) == ["s_v4_A.stl", "s_v4_B.stl"]
+    assert names(["arm.stl", "Robot_assembled.stl", "leg.stl"]) == ["Robot_assembled.stl"]
+    assert names(["a.stl", "plate.3mf", "b.stl"]) == ["plate.3mf"]
+    assert names(["a.stl", "plate.3mf", "b.stl"], project=False) == ["a.stl", "plate.3mf", "b.stl"]
+    assert names(["left.3mf", "right.3mf"]) == ["left.3mf", "right.3mf"]
+    with pytest.raises(InvalidRequest):
+        names(["readme.pdf"])

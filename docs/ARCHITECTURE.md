@@ -179,7 +179,10 @@ Printer (server+printer owner):
 Models (models owner):
 - `GET /models/search?q=&source=all|printables|thingiverse|myminifactory|makerworld|nasa|smithsonian&limit=20` → `[SearchHit{source, id, title, author, thumbnail, url, likes, downloads, license, summary}]`
 - `GET /models/search/{source}/{id}` → detail with `files:[{index,name,size}]` and images
-- `POST /models/import` `{source, id, file_index?}` or `{url}` → Model
+- `POST /models/import` `{source, id, file_index?}` or `{url}` → Model. Without `file_index` the whole design comes as one
+  model: all its model files, one of each version, each file a part (or only the 3MF or "assembled" file that holds everything).
+  Files that share coordinates stay as designed, others are laid out side by side: `kit {files, arranged: "as designed"|"side by side"}`.
+  `complete: true` when nothing is missing, else `missing_files`; `other_files` = what was left out. `file_index` takes that one file.
 - `POST /models/upload` (multipart `file`) → Model
 - `POST /models/generate` `{prompt?, script?, engine?:"forma"|"openscad"}` → Model. Default engine is
   Forma (external `forma` binary, GPLv3, called as a subprocess only): the LLM writes Forma-Pipe (each

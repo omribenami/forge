@@ -93,7 +93,7 @@ export function buildLibrary(shell: Shell, cmd: Commander, notify: Notify): Pane
             d.url || hit.url ? h('a', { href: d.url || hit.url, target: '_blank', rel: 'noopener' }, '↗ OPEN SOURCE PAGE') : null)),
         d.description ? h('p', null, d.description) : null,
         h('div', { class: 'hd-files' }, h('span', null, 'FILES'), files, project),
-        h('div', { class: 'trow end' }, btn('IMPORT DEFAULT', () => void importHit(hit, undefined, null), 'ghost'), btn('CLOSE', () => { detail.hidden = true; }, 'ghost')),
+        h('div', { class: 'trow end' }, btn('IMPORT ALL', () => void importHit(hit, undefined, null), 'ghost'), btn('CLOSE', () => { detail.hidden = true; }, 'ghost')),
       );
     } catch (e) {
       clear(detail);
