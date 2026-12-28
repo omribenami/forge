@@ -157,6 +157,11 @@ ACTIONS = {
     "section_on": "cut the view open", "section_off": "close the cut", "ruler_on": "let hands measure two points",
     "ruler_off": "put the ruler away", "lab_on": "a dark laboratory around the user", "lab_off": "their real room again",
     "magnet_on": "parts stick when close", "magnet_off": "they do not",
+    "physics_on": "real physics to try things out: weight, falling, magnets in their pockets holding on to steel, gears and fidgets that spin, joints that bend",
+    "physics_try": "a physics setting or test, turns physics on by itself; value = drop, drop high, pull (how much force it holds), tilt (when it slides or tips), "
+                   "clamp, slow, normal speed, restart, magnets on, magnets off, joints on, joints off, earth, mars, moon, zero g, "
+                   "or what a part is made of: pla, petg, abs, tpu, rubber, wood, steel, ferrite, n35, n42, n52",
+    "physics_off": "stop it, everything returns to its place",
     "grab": "what a hand picks up; value = part, model, group or all",
     "zoom": "show everything larger or smaller by factor; no part changes size", "actual": "true size, real size, original size, life-size: everything as large as the real thing, and any resized part back to its design size",
     "fit": "frame everything", "turn": "turn the whole scene by yaw degrees", "recenter": "bring the bench in front of the user",
@@ -173,7 +178,7 @@ PARAMETERS = {
         "to": {"type": "string", "description": "put, gap: the other part, by id or name"},
         "side": {"type": "string", "enum": list(SIDES), "description": "put: where on the other part, as the user sees it"},
         "model": {"type": "string", "description": "A library model, by name or id"},
-        "value": {"type": "string", "description": "style, grab"},
+        "value": {"type": "string", "description": "style, grab, physics_try"},
         "delta_mm": {"type": "array", "items": {"type": "number"}, "description": "move: [right, away from the user, up]"},
         "rotation": {"type": "array", "items": {"type": "number"},
                      "description": "rotate: degrees about [right, away, up]; up turns it like a turntable"},

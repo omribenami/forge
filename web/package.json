@@ -12,9 +12,11 @@
     "build": "tsc --noEmit && vite build",
     "preview": "node mock/server.mjs --static",
     "verify": "node scripts/verify.mjs",
-    "verify:quest": "node scripts/test-quest.mjs && node scripts/verify-quest.mjs"
+    "verify:physics": "node scripts/test-physics.mjs && node scripts/verify-physics.mjs",
+    "verify:quest": "node scripts/test-quest.mjs && node scripts/verify-quest.mjs && node scripts/verify-quest-physics.mjs"
   },
   "dependencies": {
+    "@dimforge/rapier3d-compat": "^0.21.0",
     "@fontsource/orbitron": "^5.3.1",
     "@fontsource/rajdhani": "^5.3.1",
     "@fontsource/share-tech-mono": "^5.3.1",

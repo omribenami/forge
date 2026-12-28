@@ -1171,6 +1171,23 @@ body.dragging-file .drop-hint { display: flex; }
   .pg-adjust { grid-column: 2; grid-row: 1 / span 2; }
 }
 
+/* Physics check: replaces the placement controls while it is on. */
+.pg-area.pg-physics-on.pg-area .pg-edit-tools, .pg-area.pg-physics-on.pg-area .pg-fit, .pg-area.pg-physics-on.pg-area .pg-result, .pg-area.pg-physics-on.pg-area .pg-points, .pg-area.pg-physics-on.pg-area .pg-adjust { display: none; }
+.pg-physics { display: grid; gap: 10px; padding: 10px 0; font: 11px/1.4 var(--f-mono); color: #8abac5; }
+.pg-physics[hidden] { display: none; }
+.pg-physics > * { min-width: 0; }
+.pg-physics-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.pg-area .pg-physics-row .inp { width: auto; flex: 1 1 52px; }
+.pg-physics-row label { display: flex; align-items: center; gap: 8px; flex: 1 1 100%; }
+.pg-physics-row input[type=range] { flex: 1; min-width: 0; accent-color: #68c9dd; }
+.pg-physics-part { display: grid; gap: 6px; }
+.pg-physics-part h3 { font: 14px var(--f-ui); color: #aeeaff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pg-physics-part label { display: flex; align-items: center; gap: 8px; min-height: 24px; }
+.pg-physics-readings { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; }
+.pg-physics-readings dd { margin: 0; text-align: right; color: #d3f8ff; }
+.pg-physics-readings dd.bad, .pg-physics-warning { color: #f1ba65; }
+.pg-physics-warning:empty { display: none; }
+
 /* Projector presentation. Keep the projected wall clear until someone needs the editor. */
 .pg-area.projection { --wall-type: clamp(20px, 2.6vw, 52px); }
 .projection .pg-toggle {

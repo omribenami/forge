@@ -218,6 +218,8 @@ Vision (vision owner):
 
 Playground stores the assembly in printer mm, Z up. `GET /playground` returns scene, catalog and recent focus. `PUT /playground` merges fields and `DELETE /playground` clears the scene. `POST /playground/remove` takes a unique reference `ref_id`. Changes broadcast as `playground.state`.
 
+The optional scene field `physics` holds part settings for the physics check, by scene id (`base` for the primary): `{material?, held?, glued_to?, flip?}`. `material` is one of pla, petg, abs, tpu, rubber, wood, steel, ferrite, n35, n42, n52; `glued_to` is another scene id; `flip` turns a magnet's north to local −Z. Sending `physics` replaces the whole map, `{}` clears it, and settings of removed parts are dropped. The simulation itself runs in one browser and is never broadcast.
+
 `POST /playground/contact` takes a scene `ref_id` (or `base`) and returns per-visible-part state, gap_mm, intersection_mm3 (null for open meshes, where only surface distance is known), proxies and scene. Optional direction (left/right, front/back, down/up) commits a rigid translation along the corresponding signed axis to first contact within 0.005 mm. Rotations are intrinsic XYZ degrees. The primary uses the source origin and references are centred on their bounds. Hidden parts are excluded. Unverified solids, failed sweeps and concurrent scene changes leave placement untouched.
 
 Viewer (server owner): `GET /viewer/state`; `POST /viewer/command` ViewerCommand → ViewerState; `GET /viewer/displays`.

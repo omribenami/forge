@@ -70,6 +70,8 @@ Open **Playground → Open workspace**. Add a library model or a reference shape
 
 For a joint, pick one surface on each part and use **Align faces**. Check the twist around the joint. To approach from a distance, select a part, choose a fixed axis and use **Slide to contact**. **Check fit** reports gaps and overlap volumes against visible parts. For open meshes it measures surface distance only. Contact means within 0.005 mm in the mesh. The controller proxy is approximate. Use the actual device model for fit decisions and allow for print tolerances and flex.
 
+**Physics** plays the assembly for real: gravity, friction, bounce, drops and magnets, with a pull test for holding force. Results are estimates. See [docs/PLAYGROUND.md](docs/PLAYGROUND.md#physics-check).
+
 ## How it fits together
 
 ```mermaid

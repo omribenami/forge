@@ -1,6 +1,7 @@
 import * as T from 'three';
 import type { Content } from './content';
 import type { Stick } from './magnet';
+import type { Physics } from './physics';
 import { Grab, pick, pinched, type Grip, type Side, type Piece } from './manipulation';
 
 const V = T.Vector3;
@@ -22,6 +23,8 @@ export interface Host {
   measuring: boolean;
   /** The user's right, in bench axes, while they look at the open gallery. */
   browsing?: T.Vector3;
+  /** While it runs, hands push and pull instead of placing. */
+  physics?: Physics;
   waved(side: number, speed: number): void;
   aim(ray: T.Ray, point: T.Vector3): Target | undefined;
   poke(side: Side, tip: T.Vector3): boolean;
@@ -74,7 +77,8 @@ export class Hands {
   private now = 0;
   /** What the magnet is holding right now. */
   get stick() { return sides.map(s => this.pair[s].grab?.magnet.stick).find(Boolean); }
-  get busy() { return !!(this.pair.left.grab || this.pair.right.grab); }
+  get busy() { return !!(this.pair.left.grab || this.pair.right.grab || this.feeling); }
+  private get feeling() { return sides.some(s => this.host.physics?.held(s)); }
   /** The open left palm, which carries the dial. */
   get palm() { const { palm } = this.pair.left; return palm && this.now - palm.since > 300 ? palm : undefined; }
   /** Pieces in hand and whether they could be thrown away. */
@@ -91,6 +95,12 @@ export class Hands {
     const other = this.pair[side === 'left' ? 'right' : 'left'].grab;
     const target = hand.hover;
     if (host.measuring) { if (target) host.mark(hand.surface.clone()); return; }
+    if (host.physics) {
+      if (!target || !host.physics.grab(side, target, hand.surface.clone(), grip)) return;
+      content.focus(target, content.isolated);
+      host.grabbed(target);
+      return;
+    }
     if (other && (!target || other.parts.has(target))) {
       // Resizing takes both hands on the part. A resting hand that happens to close, or points at it, changes nothing.
       if (!target || hand.surface.distanceTo(grip.point) > .05) return;
@@ -117,6 +127,7 @@ export class Hands {
 
   private release(side: Side, tracked = false) {
     const h = this.pair[side], grab = h.grab, { trail } = h;
+    this.host.physics?.release(side);
     h.grab = undefined;
     h.down = false;
     h.hover = undefined;
@@ -206,9 +217,9 @@ export class Hands {
       const ray = aim ? new T.Ray(new V().copy(aim.position),
         new V(0,0,-1).applyQuaternion(new T.Quaternion().copy(aim.orientation))).applyMatrix4(inverse)
         : new T.Ray(point, point.clone().sub(new V().copy(wrist.position).applyMatrix4(inverse)).normalize());
-      const free = !hand.palm && !hand.grab && !hand.drag && !hand.carry;
+      const { physics } = this.host, free = !hand.palm && !hand.grab && !hand.drag && !hand.carry && !physics?.held(side);
       const poking = free && !down && now - hand.fast > 200 && this.host.poke(side, tip);
-      const target = free && !this.busy && !poking ? this.host.aim(ray, point) : undefined;
+      const target = free && (!this.busy || !!physics) && !poking ? this.host.aim(ray, point) : undefined;
       hand.hover = free && !loading && !target && !poking ? pick(content.parts, point, ray, hand.surface) : undefined;
 
       hand.ring.visible = !hand.palm;
@@ -230,11 +241,14 @@ export class Hands {
       } else if (!down && hand.down) this.release(side, true);
       else if (down) {
         hand.grab?.hands.set(side, grip);
+        physics?.move(side, grip);
         if (hand.carry) { hand.holding.copy(point); hand.carry.hold?.(point); }
         if (hand.drag && previous) hand.drag(room.clone().sub(previous));
       }
+      physics?.touch(side, down || hand.palm || physics.held(side) ? undefined : tip, now);
       hand.down = down;
     }
+    this.host.physics?.flush();
     const { left, right } = this.pair;
     left.grab?.move();
     if (right.grab !== left.grab) {
@@ -243,10 +257,12 @@ export class Hands {
       this.attract(right, dt);
     }
     this.attract(left, dt, right.grab !== left.grab ? right.grab?.parts : undefined);
-    const hovered = new Set([left.hover, right.hover].flatMap(p => p ? [...content.grabSet(p), p] : []));
+    const { physics } = this.host;
+    const hovered = new Set<T.Object3D>([left.hover, right.hover].flatMap(p => p ? physics ? physics.part(p) : [...content.grabSet(p), p] : []));
+    const felt = new Set(sides.flatMap(s => { const p = physics?.held(s); return p ? physics!.part(p) : []; }));
     const { stick } = this;
     for (const part of content.parts) {
-      const held = left.grab?.parts.has(part) || right.grab?.parts.has(part);
+      const held = felt.has(part) || left.grab?.parts.has(part) || right.grab?.parts.has(part);
       part.paint.glow.set(held ? stick && stick.strain < .5 ? '#0b7a4c' : '#a35410' : stick?.other === part ? '#0b7a4c' : hovered.has(part) ? '#0c5f80'
         : part === content.selected ? '#3d2205' : part.links.size > 1 ? '#00452f' : part.frozen ? '#20204a' : '#000000');
     }

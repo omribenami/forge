@@ -40,6 +40,7 @@ bench on a real desk; the dial and gallery stay put. **Scenes → Recenter** bri
 | Assemble | Turn **Magnet** on and carry a part near another. It jumps into place in your hand, turns flush, squares up and lines up with centres and edges. The face it holds on to lights up green. Slide it along the face to adjust, let go to attach. It holds like a weak magnet: pick an attached part up again and pull gently. It stretches, then comes off after about 22 mm, and the rest stays put. Let go earlier and it springs back. Parts of one model go to the position they were designed for when you bring them within 20 mm at roughly the right angle (use **Grab: Part**). Round shapes stick where they touch. **Grab: Group** carries everything that is attached together, and **Object → Detach** separates a part without moving it. A red callout marks surfaces that cross. |
 | Object | Duplicate, Isolate, Lock, Detach, Discard, Its size, Check fit, Next. **Check fit** asks Forge for exact clearance or overlap of the saved layout. |
 | View | Solid, X-ray and Blueprint, Section (pinch empty space and pull to move the cut), Explode, Measure (pinch two surface points), Fit, Reset, Redo, and **Lab**, which replaces the room with a virtual laboratory. |
+| Physics | **Physics** on the dial gives everything weight. Pick up, drop, throw, stack. Magnets are put into pockets made for them and hold on to steel (a plate appears where they face when the scene has none). Flick a planetary gear with a fingertip, or pinch and swipe it. Articulated prints bend in their joints, and loose parts come apart. **Tests**: drop from 25 cm or 1 m, pull off (the force it holds), tilt (the angle where it slides or tips), slow motion. **Material** is chosen per model; **Clamp** fixes a part; **Joints**, **Magnets** and gravity (Earth, Mars, Moon, none) can be switched. **Stop**, or any edit, puts the layout back exactly. Nothing is saved. |
 | Add models | Touch the round **Library** button on the right side of the dial. Your models float in an arc above the bench. Pinch one (with your fingers, or point and pinch), pull it over the bench and let go: it appears there at its real size (times the current view scale). A short pull puts it back. To see the rest, look at the gallery and wave a hand left or right, from anywhere: the models follow the hand, further for a faster wave. You can also touch the blue arrows at the ends of the arc, or pinch between the models and pull sideways. Drag the amber gem under the arc to move the gallery. Touch **Library** again to close it. Models above 1.5 million triangles show a picture. |
 | Find new models | Ask Omarchy, for example “find me a cable clip”. What the model sites have appears in the gallery as numbered pictures. Pull one onto the bench, or say its number: Forge downloads it into the library. Dimmed ones marked “look only” come from a site that gives files only to people signed in there. **Library** brings your own models back. |
 | Save | **Save** writes the Playground layout to Forge. Forge keeps one placement per model, so parts pulled out of a model stay in the session, and the message says so. A scene changed on another display is never overwritten. |
@@ -48,6 +49,17 @@ bench on a real desk; the dial and gallery stay put. **Scenes → Recenter** bri
 Unsaved edits stay available when you visit Plate, Sliced or Live and return to the same
 workspace. Loading another scene or leaving XR discards them. Magnetic contact and the red
 callout are visual aids; use **Check fit** for measured clearances.
+
+### What physics can and cannot tell
+
+Forces, angles and impact limits are estimates for choosing and comparing, not for safety. Magnets are taken as
+N42 at the size of their pocket. A pocket is recognised by its shape. Joints are read from the gaps between the parts
+of a model (about 0.05 to 0.9 mm), so parts have to be separate in the file; the first run of a dense model takes
+several seconds. Of planetary gears, the exact ratio turns them, not the contact of their teeth. Parts do not bend,
+stretch or break: TPU is grippy and bouncy but stiff, snap-fits do not flex, and threads do not screw. A slow
+headset shows slow motion instead of dropping frames.
+
+`npm run verify:physics` checks the engine and `npm run verify:quest` the headset.
 
 ## Talk to Omarchy
 

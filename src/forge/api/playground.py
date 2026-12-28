@@ -21,6 +21,7 @@ class SceneBody(BaseModel):
     name: str | None = None
     model_transform: dict[str, Any] | None = None
     refs: list[dict[str, Any]] = Field(default_factory=list)
+    physics: dict[str, dict[str, Any]] | None = None
 
 
 @router.get("/playground")

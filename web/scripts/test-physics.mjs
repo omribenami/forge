@@ -1,0 +1,169 @@
+// The physics check against textbook results. Runs without a browser.
+import assert from 'node:assert/strict';
+import * as T from 'three';
+import RAPIER from '@dimforge/rapier3d-compat';
+import { createServer } from 'vite';
+
+const server = await createServer({ configFile: false, logLevel: 'error', server: { middlewareMode: true, hmr: false } });
+try {
+  await RAPIER.init();
+  const { Sim, MATERIALS } = await server.ssrLoadModule('/src/physics/sim.ts');
+  const solid = (geo) => {
+    const g = geo.index ? geo : geo.clone(), n = g.attributes.position.count;
+    return { vertices: new Float32Array(g.attributes.position.array), indices: g.index ? new Uint32Array(g.index.array) : Uint32Array.from({ length: n }, (_, i) => i) };
+  };
+  const part = (id, z, geo, physics = {}, shape, x = 0) => ({ id, position: new T.Vector3(x, 0, z), quaternion: new T.Quaternion(),
+    solids: [solid(geo)], shape, physics: { material: 'pla', held: false, glued_to: null, flip: false, ...physics } });
+  const box = (id, z, size, physics, x) => part(id, z, new T.BoxGeometry(...size), physics, { kind: 'box', size }, x);
+  const disc = (id, z, physics, r = 10, height = 5) => part(id, z, new T.CylinderGeometry(r, r, height, 48).rotateX(Math.PI / 2), physics, { kind: 'cylinder', radius: r, height });
+  const at = (sim, id) => { const p = new T.Vector3(), q = new T.Quaternion(); sim.pose(id, p, q); return Object.assign(p, { q }); };
+  const run = (sim, seconds) => { for (let t = 0; t < seconds && !sim.pulled; t += sim.dt) sim.step(); };
+  const near = (got, want, share, what) => { console.log(`${what}: ${got.toFixed(3)} (expected ${want.toFixed(3)})`); assert(Math.abs(got - want) <= Math.abs(want) * share, what); };
+
+  // Fall, land, stay.
+  let sim = new Sim(RAPIER, [box('a', 500, [20, 20, 20])], 0);
+  run(sim, 0.25);
+  near(500 - at(sim, 'a').z, 306.6, 0.03, 'fall in 0.25 s, mm');
+  run(sim, 4);
+  near(at(sim, 'a').z, 10, 0.02, 'rests on the floor, mm');
+  near(sim.reading('a').grams, 9.92, 0.01, 'solid PLA cube, g');
+  near(sim.reading('a').hitJ, 0.00992 * 9.81 * 0.49, 0.25, 'impact energy, J');
+  // Same drop, softer plastic: more in reserve.
+  const load = (material) => { const s = new Sim(RAPIER, [box('a', 500, [20, 20, 20], { material })], 0); run(s, 1.5); return s.reading('a').load; };
+  assert(load('tpu') < load('pla') / 2 && load('pla') > 0.1 && load('pla') < 1);
+
+  // Friction: PLA on the floor averages 0.4, so it slides at 21.8 degrees. A tall block tips at 14.
+  const slides = (deg, size) => { const s = new Sim(RAPIER, [box('a', size[2] / 2, size)], 0); run(s, 0.2); s.gravity(1, deg); run(s, 1.5); return { x: at(s, 'a').x, turned: s.reading('a').turned }; };
+  assert(Math.abs(slides(19, [30, 30, 10]).x) < 1 && slides(25, [30, 30, 10]).x > 20);
+  assert(slides(12, [10, 10, 40]).turned < 2 && slides(17, [10, 10, 40]).turned > 60);
+
+  // A hollow, finely faceted part slides at the same angle as a solid one.
+  const frame = new T.Shape([[-20, -20], [20, -20], [20, 20], [-20, 20]].map((p) => new T.Vector2(...p)));
+  frame.holes.push(new T.Path(Array.from({ length: 480 }, (_, i) => { const a = i / 480 * 2 * Math.PI, r = 14 + Math.cos(40 * a); return new T.Vector2(r * Math.cos(a), r * Math.sin(a)); })));
+  const slip = (deg) => { const s = new Sim(RAPIER, [part('f', 0, new T.ExtrudeGeometry(frame, { depth: 10, bevelEnabled: false }))], 0); run(s, 0.2); s.gravity(1, deg); run(s, 1); return at(s, 'f').x; };
+  assert(Math.abs(slip(19)) < 1 && slip(25) > 10, 'hollow part slides like a solid one');
+
+  // A ball drops through a ring: holes stay open. A ball on a plate does not.
+  const ring = new T.TorusGeometry(20, 5, 16, 48);
+  sim = new Sim(RAPIER, [part('ring', 60, ring, { held: true }), part('ball', 100, new T.SphereGeometry(8), {}, { kind: 'sphere', radius: 8 })], 0);
+  run(sim, 2);
+  near(at(sim, 'ball').z, 8, 0.05, 'ball through a ring, mm');
+  sim = new Sim(RAPIER, [part('ring', 60, ring, { held: true }), part('ball', 100, new T.SphereGeometry(18), {}, { kind: 'sphere', radius: 18 })], 0);
+  run(sim, 2);
+  assert(at(sim, 'ball').z > 60, 'a larger ball stays on the ring');
+  // A loose hollow part comes to rest too, and rotates as one with what is glued to it.
+  sim = new Sim(RAPIER, [part('ring', 60, ring), disc('m', 60, { glued_to: 'ring' }, 5, 5)], 0);
+  run(sim, 3);
+  near(at(sim, 'ring').z, 5, 0.06, 'loose ring rests, mm');
+  assert(at(sim, 'ring').distanceTo(at(sim, 'm')) < 0.01);
+
+  // Coaxial discs, N42, D20x5: integrate the four charged faces densely as the reference.
+  const reference = (gap) => {
+    const M = 13000 / (4 * Math.PI), r = 1, n = 600, pts = Array.from({ length: n }, (_, i) => [r * Math.sqrt((i + .5) / n), i * 2.399963]);
+    let f = 0;
+    for (const [za, qa] of [[0, 1], [.5, -1]]) for (const [zb, qb] of [[-gap, -1], [-gap - .5, 1]]) for (const [ra, a] of pts) for (const [rb, b] of pts) {
+      const z = za - zb, d2 = z * z + (ra * Math.cos(a) - rb * Math.cos(b)) ** 2 + (ra * Math.sin(a) - rb * Math.sin(b)) ** 2;
+      f -= qa * qb * z / d2 ** 1.5;
+    }
+    return f * (M * Math.PI * r * r / n) ** 2 / 1e5;
+  };
+  const pull = (gap, lower = { material: 'n42', held: true }, upper = { material: 'n42', held: true }) => {
+    const s = new Sim(RAPIER, [disc('low', 2.5, lower), disc('up', 7.5 + gap, { ...upper, held: false })], -100);
+    s.step();
+    return s.reading('up').magnetN;
+  };
+  for (const gap of [3, 5, 10, 20]) near(pull(gap), reference(gap / 10), 0.06, `magnets ${gap} mm apart, N`);
+  sim = new Sim(RAPIER, [disc('low', 2.5, { material: 'n42', held: true }), disc('up', 7.6, { material: 'n42' })], 0);
+  sim.startPull('up', new T.Vector3(0, 0, 1));
+  run(sim, 12);
+  const hold = sim.pulled;
+  assert(hold?.released);
+  // The exact answer rises from 63 N at 0.5 mm to 81 N at an ideal zero gap; real discs are coated.
+  near(hold.newtons, 63.4, 0.15, 'pull test on touching magnets, N');
+  assert.equal(at(sim, 'low').z, 2.5);
+
+  // Loose magnets snap together; a flipped one is pushed away. Neither explodes.
+  sim = new Sim(RAPIER, [disc('low', 2.5, { material: 'n42', held: true }), disc('up', 20, { material: 'n42' })], 0);
+  run(sim, 1.5);
+  near(at(sim, 'up').z, 7.5, 0.03, 'snaps onto the other magnet, mm');
+  assert(sim.reading('up').load === null);
+  sim = new Sim(RAPIER, [disc('low', 2.5, { material: 'n42', held: true }), disc('up', 9, { material: 'n42', flip: true })], 0);
+  let far = 0, fastest = 0, last = at(sim, 'up');
+  for (let i = 0; i < 480; i++) { sim.step(); const p = at(sim, 'up'); far = Math.max(far, p.length()); fastest = Math.max(fastest, p.distanceTo(last) / sim.dt / 1000); last = p; }
+  console.log('repelled to', far.toFixed(0), 'mm at up to', fastest.toFixed(1), 'm/s');
+  assert(far > 20 && fastest < 30);
+
+  // Steel is drawn in from either pole, and a magnet holds onto a held plate upside down.
+  sim = new Sim(RAPIER, [box('plate', 101, [100, 100, 2], { material: 'steel', held: true }), disc('m', 94, { material: 'n42', flip: true })], 0);
+  run(sim, 1);
+  near(at(sim, 'm').z, 97.5, 0.01, 'hangs under a steel plate, mm');
+  sim.startPull('m', new T.Vector3(0, 0, -1));
+  run(sim, 12);
+  console.log('pull off steel', sim.pulled.newtons.toFixed(1), 'N; magnet pair', hold.newtons.toFixed(1), 'N; N52/ferrite', pull(3, { material: 'n52', held: true }, { material: 'n52' }).toFixed(1), pull(3, { material: 'ferrite', held: true }, { material: 'ferrite' }).toFixed(1));
+  assert(sim.pulled.newtons > 20);
+  // Side by side with opposite poles up, two free magnets slide together and settle instead of buzzing.
+  sim = new Sim(RAPIER, [disc('a', 2.5, { material: 'n42' }), { ...disc('b', 2.5, { material: 'n42', flip: true }), position: new T.Vector3(35, 0, 2.5) }], 0);
+  run(sim, 3);
+  const p0 = at(sim, 'b'); run(sim, 0.5);
+  console.log('two loose magnets: apart', at(sim, 'a').distanceTo(at(sim, 'b')).toFixed(2), 'mm, drift', at(sim, 'b').distanceTo(p0).toFixed(3), 'mm');
+  assert(at(sim, 'b').distanceTo(p0) < 1 && at(sim, 'a').distanceTo(at(sim, 'b')) < 21);
+
+  // Hand and overlap.
+  sim = new Sim(RAPIER, [box('a', 10, [20, 20, 20]), box('b', 14, [20, 20, 20])], 0);
+  assert.deepEqual(sim.overlaps, [['a', 'b']]);
+  sim = new Sim(RAPIER, [box('a', 10, [20, 20, 20])], 0);
+  assert(sim.grab('a', new T.Vector3(0, 0, 20)));
+  sim.pullTo(new T.Vector3(0, 0, 80));
+  run(sim, 2);
+  near(at(sim, 'a').z, 70, 0.05, 'lifted by hand, mm');
+  sim.reset(200);
+  near(at(sim, 'a').z, 210, 0.001, 'reset with lift, mm');
+  assert(MATERIALS.n42.magnet);
+
+  // Joints, read from the shapes alone, 0.4 mm of play as in a print.
+  const { joints } = await server.ssrLoadModule('/src/physics/joints.ts');
+  const { Workbench } = await server.ssrLoadModule('/src/physics/workbench.ts');
+  const plate = (w, h, holes, depth, x, y, z) => {
+    const s = new T.Shape([[-w / 2, -h / 2], [w / 2, -h / 2], [w / 2, h / 2], [-w / 2, h / 2]].map((p) => new T.Vector2(...p)));
+    for (const [hx, hy, r] of holes) s.holes.push(new T.Path().absarc(hx, hy, r, 0, 2 * Math.PI, true));
+    return new T.ExtrudeGeometry(s, { depth, bevelEnabled: false, curveSegments: 32 }).translate(x, y, z);
+  };
+  const raw = (g) => solid(g.index ? g.toNonIndexed() : g);
+  // An eye round a pin; the pin has a head on both sides, so it can only turn.
+  const eye = plate(20, 10, [[0, 0, 3.4]], 6, 0, 0, 0), pin = new T.LatheGeometry([[0, -2.4], [5, -2.4], [5, -.4], [3, -.4], [3, 6.4], [5, 6.4], [5, 8.4], [0, 8.4]].map((p) => new T.Vector2(...p)), 32).rotateX(Math.PI / 2);
+  const [hinge] = joints([raw(eye), raw(pin)]);
+  console.log('hinge', hinge.kind, hinge.axis.toArray().map((v) => v.toFixed(2)).join(), 'free', !hinge.limits);
+  assert(hinge.kind === 'hinge' && Math.abs(hinge.axis.z) > .99 && Math.hypot(hinge.at.x, hinge.at.y) < .3 && !hinge.limits);
+  // A bar in a square tunnel slides; a bar drawn into the plate is one piece with it.
+  const sleeve = new T.Shape([[-8, -8], [8, -8], [8, 8], [-8, 8]].map((p) => new T.Vector2(...p)));
+  sleeve.holes.push(new T.Path([[-4.4, -4.4], [-4.4, 4.4], [4.4, 4.4], [4.4, -4.4]].map((p) => new T.Vector2(...p))));
+  const tunnel = new T.ExtrudeGeometry(sleeve, { depth: 20, bevelEnabled: false });
+  const [slide] = joints([raw(tunnel), raw(new T.BoxGeometry(8, 8, 60).translate(0, 0, 10))]);
+  assert(slide.kind === 'slide' && Math.abs(slide.axis.z) > .99, 'slide: ' + slide.kind);
+  const [one] = joints([raw(tunnel), raw(new T.BoxGeometry(9, 9, 60).translate(0, 0, 10))]);
+  assert.equal(one.kind, 'fixed');
+  // A ball in a socket that covers more than half of it.
+  const cup = new T.LatheGeometry([...Array.from({ length: 17 }, (_, i) => { const a = -Math.PI / 2 + i / 16 * 2; return [6.4 * Math.cos(a), 6.4 * Math.sin(a)]; }), ...Array.from({ length: 17 }, (_, i) => { const a = -Math.PI / 2 + (16 - i) / 16 * 2; return [9 * Math.cos(a), 9 * Math.sin(a)]; })].map((p) => new T.Vector2(Math.max(0, p[0]), p[1])), 48);
+  const [ball] = joints([raw(cup), raw(new T.SphereGeometry(6, 48, 24))]);
+  console.log('ball', ball.kind, 'swings', T.MathUtils.radToDeg(ball.limits[1]).toFixed(0) + '°'); assert(ball.kind === 'ball' && ball.at.length() < .3);
+  // Two bars on one pin, the first clamped: the other swings down, stays on, and comes back to rest hanging.
+  const arm = (x0) => plate(40, 10, [[x0, 0, 3.4]], 4, -x0, 0, 0);
+  const things = [{ id: 'arms', position: [0, 0, 200], quaternion: [Math.SQRT1_2, 0, 0, Math.SQRT1_2], solids: [raw(pin), raw(arm(-15))], physics: { material: 'pla', held: false, glued_to: null, flip: false }, grams: 10 },
+    { id: 'low', position: [90, 0, 0], quaternion: [0, 0, 0, 1], solids: [solid(new T.BoxGeometry(10, 10, 10))], physics: { material: 'pla', held: false, glued_to: null, flip: false } }];
+  const bench = new Workbench(RAPIER, { things, magnets: true, gravity: 1, moving: true });
+  assert.deepEqual(bench.built.links[0]?.kinds, ['hinge']);
+  bench.act({ do: 'clamp', id: 'arms', piece: 0, on: true });
+  const live = (seconds, b = bench) => { for (let t = 0; t < seconds; t += .02) b.run(.02, 1e3); };
+  live(5);
+  const swung = new T.Matrix4().fromArray(bench.state()[0].inner[1]), down = new T.Vector3(1, 0, 0).transformDirection(swung);
+  console.log('arm hangs', down.toArray().map((v) => v.toFixed(2)).join()); assert(down.y < -.97, 'the free arm hangs straight down');
+  assert(Math.abs(new T.Vector3().applyMatrix4(swung).length()) < .5, 'the pin holds it');
+  near(bench.state()[0].grams, 10, .001, 'links share the weight, g');
+  // Tests that end by themselves.
+  const cube = (material) => new Workbench(RAPIER, { things: [{ id: 'c', position: [0, 0, 15], quaternion: [0, 0, 0, 1], solids: [solid(new T.BoxGeometry(30, 30, 30))], physics: { material, held: false, glued_to: null, flip: false } }], magnets: true, gravity: 1, moving: true });
+  const c = cube('pla'); c.act({ do: 'tilt' }); live(5, c);
+  console.log('tilt', JSON.stringify(c.report)); assert(c.report.done && c.report.how === 'slides'); near(c.report.value, 21.8, .08, 'slides at, degrees');
+  c.act({ do: 'drop', mm: 250 }); live(5, c);
+  near(c.report.value, .0335 * 9.81 * .25, .3, 'drop, J'); assert(c.report.done && c.report.load > 0);
+  console.log('PASS: physics');
+} finally { await server.close(); }

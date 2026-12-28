@@ -10,6 +10,7 @@ import type { Model, PlaygroundScene, PlaygroundRef, PlaygroundTransform } from 
 import type { Viewer } from '../viewer/viewer';
 import { armConfirm, h } from '../util';
 import { beside, REF_PALETTE } from '../viewer/refs';
+import { buildPhysics } from './pg-physics';
 
 type Notify = (l: 'info' | 'warn' | 'error', t: string) => void;
 
@@ -73,16 +74,27 @@ export function buildPgArea(viewer: Viewer, notify: Notify, link: Link): HTMLEle
   const edit = h('div', { class: 'pg-edit-tools' });
   const feedback = h('div', { class: 'pg-result', role: 'status' });
   const fit = h('div', { class: 'pg-fit' });
-  const controls = h('div', { class: 'pg-controls' }, edit, fit, feedback, points, adjust);
+  const physics = buildPhysics(viewer, {
+    scene, save: (patch) => save(patch), select: (id) => select(id), selected: () => selected,
+    blocked: () => saving || mismatch() || (env.projector && !el.classList.contains('editing')), notify,
+    onToggle: (on) => {
+      el.classList.toggle('pg-physics-on', on);
+      hint.textContent = on ? 'Drag a part to push or pull it · Drag empty space to orbit' : modeHint();
+    },
+  });
+  const controls = h('div', { class: 'pg-controls' }, physics.toggle, physics.el, edit, fit, feedback, points, adjust);
   side.append(controls);
   let mode: DragMode = 'Move';
+  function modeHint() {
+    return mode === 'Orbit' ? 'Drag anywhere to orbit · Scroll to zoom'
+      : mode === 'Move' ? 'Drag a part to move · Drag empty space to orbit · Scroll to zoom'
+      : 'Drag a part sideways to turn or vertically to tilt';
+  }
   for (const action of ['Move', 'Rotate', 'Orbit'] as const) {
     const choice = button(action, () => {
       mode = action;
       for (const child of edit.querySelectorAll('[aria-pressed]')) child.setAttribute('aria-pressed', String(child === choice));
-      hint.textContent = mode === 'Orbit' ? 'Drag anywhere to orbit · Scroll to zoom'
-        : mode === 'Move' ? 'Drag a part to move · Drag empty space to orbit · Scroll to zoom'
-        : 'Drag a part sideways to turn or vertically to tilt';
+      hint.textContent = modeHint();
     });
     choice.setAttribute('aria-pressed', String(action === mode));
     edit.append(choice);
@@ -94,7 +106,7 @@ export function buildPgArea(viewer: Viewer, notify: Notify, link: Link): HTMLEle
     renderParts();
     publishFocus();
   }
-  assemblyDrag(viewer, () => saving || (env.projector && !el.classList.contains('editing')) || mismatch()
+  assemblyDrag(viewer, () => physics.active() || saving || (env.projector && !el.classList.contains('editing')) || mismatch()
     ? 'Orbit' : mode, select, (id, pose) => {
       if (id === selected) patchTransform(pose);
     });
@@ -106,7 +118,7 @@ export function buildPgArea(viewer: Viewer, notify: Notify, link: Link): HTMLEle
   undo.disabled = true;
   edit.append(undo);
   function remember(before: PlaygroundScene) {
-    history.push({ ...before, model_transform: before.model_transform ?? identity() });
+    history.push({ ...before, model_transform: before.model_transform ?? identity(), physics: before.physics ?? {} });
     if (history.length > 30) history.shift();
   }
   let stepMm = 1;
@@ -211,6 +223,7 @@ export function buildPgArea(viewer: Viewer, notify: Notify, link: Link): HTMLEle
   }
   function renderParts(): void {
     const s = scene();
+    physics.refresh();
     undo.disabled = !history.length || mismatch();
     if (selected !== 'base' && !s.refs.some((r) => r.id === selected)) selected = 'base';
     used.replaceChildren();

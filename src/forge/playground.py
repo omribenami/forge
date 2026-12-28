@@ -30,6 +30,8 @@ SHAPES: dict[str, dict[str, Any]] = {
     "model": {"label": "library model used as context"},
 }
 MAX_REFS = 12
+# What a part is made of in the physics check. The HUD holds the properties (web/src/physics/sim.ts).
+MATERIALS = ("pla", "petg", "abs", "tpu", "rubber", "wood", "steel", "ferrite", "n35", "n42", "n52")
 
 
 class PlaygroundError(ValueError):
@@ -70,14 +72,14 @@ def _vec3(value: Any, key: str, default: tuple[float, float, float] = (0.0, 0.0,
     return [round(_finite(value[i], f"{key}[{i}]"), 3) for i in range(3)]
 
 
-def _flag(value: Any) -> bool:
+def _flag(value: Any, key: str = "visible") -> bool:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)) and value in (0, 1):
         return bool(value)
     if isinstance(value, str) and value.lower() in ("true", "false", "on", "off", "yes", "no", "1", "0"):
         return value.lower() in ("true", "on", "yes", "1")
-    raise PlaygroundError("visible must be true or false")
+    raise PlaygroundError(f"{key} must be true or false")
 
 
 def _text(value: Any, key: str, limit: int = 120) -> str | None:
@@ -148,6 +150,14 @@ class PlaygroundHub:
                 "scale": _positive(raw.get("scale", 1), "model_transform.scale"),
                 "visible": _flag(raw.get("visible", True)),
             }
+        if data.get("physics") is not None:
+            candidate["physics"] = self._physics(data["physics"])
+        if "physics" in candidate:
+            # Settings follow their part: a removed one takes its own along and frees what was glued to it.
+            ids = {"base", *(r["id"] for r in candidate["refs"])}
+            candidate["physics"] = {
+                key: {k: v for k, v in part.items() if k != "glued_to" or v in ids}
+                for key, part in candidate["physics"].items() if key in ids}
         self._state = candidate
         if self._state != before:
             self._publish_state()
@@ -228,6 +238,28 @@ class PlaygroundHub:
                 raise PlaygroundError(f"refs[{index}] is a model reference; give model_id")
             ref["model_id"] = await self._existing(str(ident).strip())
         return ref
+
+    @staticmethod
+    def _physics(value: Any) -> dict[str, dict[str, Any]]:
+        """{scene id or "base": {material?, held?, glued_to?, flip?}}; only given fields are kept."""
+        if not isinstance(value, dict) or not all(isinstance(p, dict) for p in value.values()):
+            raise PlaygroundError("physics must be an object of part settings by scene id")
+        out: dict[str, dict[str, Any]] = {}
+        for key, raw in value.items():
+            part: dict[str, Any] = {}
+            if raw.get("material") is not None:
+                part["material"] = str(raw["material"]).strip().lower()
+                if part["material"] not in MATERIALS:
+                    raise PlaygroundError(f"material must be one of: {', '.join(MATERIALS)}")
+            for flag in ("held", "flip"):
+                if raw.get(flag) is not None:
+                    part[flag] = _flag(raw[flag], flag)
+            if raw.get("glued_to"):
+                part["glued_to"] = str(raw["glued_to"])
+                if part["glued_to"] == key:
+                    raise PlaygroundError("A part cannot be glued to itself")
+            out[str(key)] = part
+        return out
 
     def _publish_state(self) -> None:
         self.bus.publish("playground.state", self.snapshot())

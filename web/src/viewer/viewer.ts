@@ -69,6 +69,8 @@ export class Viewer {
   private lost = false;
   private frameTimer = 0;
   readonly pickRay = new THREE.Raycaster();
+  /** Runs before the camera and overlays use this frame's part poses. */
+  onPose: ((dt: number) => void) | null = null;
   onFrame: ((dt: number, now: number) => void) | null = null;
   notify: Notify = () => {};
 
@@ -904,6 +906,7 @@ export class Viewer {
     }
     this.rig.update(dt, now);
     this.model?.update(dt, now);
+    this.onPose?.(dt);
     if (env.projector && (env.playground || env.onPlate)) this.fitProjection(now);
     this.toolpath?.update(dt, now);
     if (this.standby.visible) {

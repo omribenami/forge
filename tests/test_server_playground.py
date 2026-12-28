@@ -212,3 +212,20 @@ async def test_align_rotates_off_center_point_and_rejects_stale_focus(connection
     assert scene["refs"][0]["rotation"] == [0,90,0]
     with pytest.raises(HTTPException):
         await mate(connection, action)
+
+
+async def test_physics_settings_follow_their_parts(hub):
+    refs = [{"id": "mag", "shape": "cylinder"}, {"id": "lid", "shape": "box"}]
+    scene = await hub.set_scene({"refs": refs, "physics": {
+        "base": {"material": "PETG", "held": True}, "mag": {"material": "n42", "glued_to": "lid", "flip": 1},
+        "gone": {"held": True}}})
+    assert scene["physics"] == {"base": {"material": "petg", "held": True},
+                                "mag": {"material": "n42", "glued_to": "lid", "flip": True}}
+    assert (await hub.set_scene({"name": "x"}))["physics"] == scene["physics"]
+    scene = await hub.set_scene({"refs": refs[:1]})
+    assert scene["physics"]["mag"] == {"material": "n42", "flip": True}
+    for bad in ([], {"mag": 1}, {"mag": {"material": "cheese"}}, {"mag": {"held": "maybe"}}, {"mag": {"glued_to": "mag"}}):
+        with pytest.raises(PlaygroundError):
+            await hub.set_scene({"physics": bad})
+    assert hub.snapshot() == scene
+    assert "physics" not in await hub.clear()

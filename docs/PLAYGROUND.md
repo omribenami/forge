@@ -35,6 +35,21 @@ Under **Adjust selected model**, pick 1, 5 or 10 mm and tap a direction. The dir
 - For corrections read the current scene, then call playground with ref_id (exact ref id or base), direction and positive distance_mm. Fixed workspace directions are left −X, right +X, front −Y, back +Y, up +Z, down −Z. They stay fixed when the camera turns. Clarify ambiguous screen or object directions. For “the other way” reverse the last verified axis sign. For “undo” return to before_mm.
 - Example spoken instruction “Move the bracket 5 mm toward Front”. Report the part and actual before_mm → after_mm. A target or display acknowledgement alone proves no movement. Never retry a relative move blindly after a timeout. Read the scene and compare first.
 
+## Physics check
+
+**Physics** in the assembly list swaps the placement controls for a simulation on this display. The saved assembly stays as it is unless you choose **Keep this pose**.
+
+- **Play** lets loose parts fall, slide, tip and bounce. **Drop** lifts them first. Drag a part to push or pull it; the force you use is shown.
+- Each part has a material (weight, grip, bounce, magnetism). **Held in place** clamps it, and **Glued to** makes it move with another part, such as a magnet pressed into a pocket. Surfaces start held.
+- Magnets are magnetised along their local Z: the axis of a cylinder. **Flip poles** turns one around. Steel is attracted, not magnetised.
+- **Pull test** clamps everything else and pulls the selected part until it lets go. Pull a magnet up for its holding force, or sideways for its grip.
+- **Tilt** leans gravity towards +X to find where something slides or tips.
+- **Hardest hit** compares an impact with a rough limit for printed plastic: the energy it absorbs elastically (strength² / 2 × stiffness) in 3 % of the part.
+
+Limits: parts are rigid, so clips and flexible parts do not bend. The primary model moves as one body even when it has several parts. Library models use the estimated filament weight in plastic and are solid in other materials. A magnet that is a library model counts as a block magnetised along Z. Touching magnets read about 5 to 25 % under the ideal value, close to coated magnets. Compare designs with it; do not rate a load by it.
+
+The model is in `web/src/physics/sim.ts`. `npm run verify:physics` checks it against known results and drives the panel.
+
 ## Pointing and inspection
 
 In Assembly Space, select a part or choose **Pick surface A** and tap the visible surface. Repeat with **Pick surface B** on the other part. Tell Omarchy which part to move. For example, “Keep the housing fixed, align the cover to these points and check for interference.” Clear points removes the markers. The last selection is shared for five minutes or until the scene changes. Pick again after manual scene changes if needed.

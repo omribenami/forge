@@ -16,6 +16,10 @@ const icons = {
   measure: 'M3 15L15 3l6 6L9 21zM7 11l2 2M10 8l3 3M13 5l2 2', frame: 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5', lab: 'M9 3h6M10 3v6L4 20h16L14 9V3M7 15h10', reset: 'M5 5v5h5M5 10a8 8 0 1 1-1 5',
   live: 'M4 12h4l2-6 4 12 2-6h4', turn: 'M20 12a8 8 0 1 1-3-6M17 2v4h-4', call: 'M9 4h6v9H9zM6 11a6 6 0 0 0 12 0M12 17v4', exit: 'M10 4H4v16h6M14 8l5 4-5 4M19 12H9', camera: 'M3 7h4l2-3h6l2 3h4v12H3zM9 13a3 3 0 1 0 6 0 3 3 0 1 0-6 0',
   pin: 'M9 3h6M10 3v7l-4 4h12l-4-4V3M12 14v7',
+  physics: 'M12 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 1 0 0-3M3 12a9 3.6 0 1 0 18 0 9 3.6 0 1 0-18 0M7.5 4.2a9 3.6 60 1 0 9 15.6 9 3.6 60 1 0-9-15.6',
+  test: 'M12 14l4-5M4 18a9 9 0 1 1 16 0zM12 5v2M5.5 12l1.5 1M18.5 12L17 13', material: 'M12 3l8 4-8 4-8-4zM4 7v10l8 4 8-4V7M12 11v10M4 12l8 4 8-4',
+  drop: 'M8 3h8v7H8zM12 12v4M10 14l2 2 2-2M4 20h16', pull: 'M7 14h10v7H7zM12 12V3M8 7l4-4 4 4', tilt: 'M4 20h16L4 11zM11 9l5 3 2-4-5-3z', slow: 'M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18M12 7v5l4 2',
+  joint: 'M10 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0M3 9h6v6H3zM15.5 10l5-4M15 14l5 4', gravity: 'M12 3v12M7 10l5 5 5-5M4 20h16',
   minus: 'M5 12h14', plus: 'M5 12h14M12 5v14',
 };
 const paths = new Map<string, Path2D>();

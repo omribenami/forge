@@ -206,7 +206,20 @@ export interface PlaygroundTransform {
   visible: boolean;
 }
 
+/** How a part behaves in the physics check. Missing fields use the defaults in physics/sim.ts. */
+export interface PartPhysics {
+  material?: string;
+  /** clamped in place */
+  held?: boolean;
+  /** scene id of the part it moves with */
+  glued_to?: string | null;
+  /** magnets: north on local -Z instead of +Z */
+  flip?: boolean;
+}
+
 export interface PlaygroundScene {
+  /** by scene id; the primary model is 'base' */
+  physics?: Record<string, PartPhysics>;
   model_transform?: PlaygroundTransform;
   model_id: string | null;
   name: string | null;

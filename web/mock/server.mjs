@@ -382,6 +382,7 @@ function setPlayground(body) {
   const data = body && typeof body === 'object' ? body : {};
   if ('model_id' in data) playground.model_id = data.model_id || null;
   if ('model_transform' in data) playground.model_transform = data.model_transform;
+  if (data.physics) playground.physics = data.physics;
   if ('name' in data) playground.name = data.name || null;
   if ('refs' in data) playground.refs = (data.refs || []).map((r, i) => ({ ...r, id: r.id || 'r' + (i + 1) }));
   publish('playground.state', playground);
@@ -389,6 +390,7 @@ function setPlayground(body) {
 }
 function clearPlayground() {
   delete playground.model_transform;
+  delete playground.physics;
   playground.model_id = null;
   playground.name = null;
   playground.refs = [];

@@ -1,0 +1,317 @@
+// Physics mode in the headset workshop, driven by synthetic hands on the production bundle: a planetary fidget
+// that spins, and a mount whose magnets hold it, and what hangs in it, under steel.
+// MODELS=<json>: use real models instead of the ones made here: {fidget:{glb}, mount:{glb}, pad:{glb,position,rotation}}.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+import * as T from 'three';
+
+const port = +(process.env.PORT || 18561), base = 'http://127.0.0.1:' + port, SHOT = process.env.SHOT || '/tmp/forge-quest-physics';
+fs.mkdirSync(SHOT, { recursive: true });
+
+// ---------------------------------------------------------------- models
+function glb(parts) {
+  const chunks = [], views = [], accessors = [];
+  let at = 0;
+  const put = (array, type, componentType, extra = {}) => {
+    const b = Buffer.from(array.buffer, array.byteOffset, array.byteLength);
+    views.push({ buffer: 0, byteOffset: at, byteLength: b.length }); chunks.push(b); at += b.length;
+    return accessors.push({ bufferView: views.length - 1, componentType, count: array.length / (type === 'VEC3' ? 3 : 1), type, ...extra }) - 1;
+  };
+  const meshes = parts.map(({ geo }) => {
+    const p = geo.attributes.position.array, box = new T.Box3().setFromBufferAttribute(geo.attributes.position);
+    const index = geo.index ? Uint32Array.from(geo.index.array) : Uint32Array.from({ length: p.length / 3 }, (_, i) => i);
+    return { primitives: [{ attributes: { POSITION: put(Float32Array.from(p), 'VEC3', 5126, { min: box.min.toArray(), max: box.max.toArray() }) }, indices: put(index, 'SCALAR', 5125) }] };
+  });
+  const bin = Buffer.concat(chunks), json = Buffer.from(JSON.stringify({ asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: parts.map((_, i) => i) }],
+    nodes: parts.map((p, i) => ({ mesh: i, name: p.name })), meshes, accessors, bufferViews: views, buffers: [{ byteLength: bin.length }] }));
+  const text = Buffer.concat([json, Buffer.alloc((4 - json.length % 4) % 4, 32)]), head = Buffer.alloc(20), mid = Buffer.alloc(8);
+  head.write('glTF', 0); head.writeUInt32LE(2, 4); head.writeUInt32LE(28 + text.length + bin.length, 8); head.writeUInt32LE(text.length, 12); head.write('JSON', 16);
+  mid.writeUInt32LE(bin.length, 0); mid.write('BIN\0', 4);
+  return Buffer.concat([head, text, mid, bin]);
+}
+/** A closed solid from a predicate on a grid: only faces between inside and outside. */
+function carve(xs, ys, zs, inside) {
+  const v = [], solid = (i, j, k) => i >= 0 && j >= 0 && k >= 0 && i < xs.length - 1 && j < ys.length - 1 && k < zs.length - 1
+    && inside((xs[i] + xs[i + 1]) / 2, (ys[j] + ys[j + 1]) / 2, (zs[k] + zs[k + 1]) / 2);
+  const g = [xs, ys, zs];
+  for (let i = 0; i < xs.length - 1; i++) for (let j = 0; j < ys.length - 1; j++) for (let k = 0; k < zs.length - 1; k++) if (solid(i, j, k))
+    for (let a = 0; a < 3; a++) for (const s of [0, 1]) {
+      const n = [i, j, k]; n[a] += s ? 1 : -1;
+      if (solid(...n)) continue;
+      const b = (a + 1) % 3, c = (a + 2) % 3, at = (u, w) => { const p = [i, j, k]; p[a] += s; p[b] += u; p[c] += w; return p.map((q, d) => g[d][q]); };
+      const quad = [at(0, 0), at(1, 0), at(1, 1), at(0, 1)];
+      for (const t of s ? [0, 1, 2, 0, 2, 3] : [0, 2, 1, 0, 3, 2]) v.push(...quad[t]);
+    }
+  return new T.BufferGeometry().setAttribute('position', new T.Float32BufferAttribute(v, 3));
+}
+const gear = (teeth, r, depth, turn, x, y, hole, h = 10) => {
+  const line = Array.from({ length: teeth * 12 }, (_, i) => { const a = i / teeth / 12 * 2 * Math.PI, q = r + depth * Math.tanh(3 * Math.cos(teeth * (a - turn))) / 1.0; return new T.Vector2(q * Math.cos(a), q * Math.sin(a)); });
+  const shape = new T.Shape(line);
+  if (hole) shape.holes.push(new T.Path().absarc(0, 0, hole, 0, 7, true));
+  return new T.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false }).translate(x, y, 0);
+};
+function fidget() {
+  const m = .75, zs = 14, zp = 22, zr = 58, d = m * (zs + zp), out = [];
+  const ring = new T.Shape(Array.from({ length: 4 }, (_, i) => new T.Vector2(...[[-1, -1], [1, -1], [1, 1], [-1, 1]][i].map((s) => s * 50))));
+  ring.holes.push(new T.Path(Array.from({ length: zr * 12 }, (_, i) => { const a = i / zr / 12 * 2 * Math.PI, q = m * zr + .3 + .6 * Math.tanh(3 * Math.cos(zr * a)); return new T.Vector2(q * Math.cos(a), q * Math.sin(a)); })));
+  out.push({ name: 'p0', geo: new T.ExtrudeGeometry(ring, { depth: 10, bevelEnabled: false }) }, { name: 'p1', geo: gear(zs, m * zs - .3, .6, Math.PI / zs, 0, 0, 4) });
+  for (let i = 0; i < 3; i++) { const a = i / 3 * 2 * Math.PI; out.push({ name: 'p' + (i + 2), geo: gear(zp, m * zp - .3, .6, a, d * Math.cos(a), d * Math.sin(a), 4) }); }
+  return out;
+}
+const mount = () => [{ name: 'p0', geo: carve([-35, -23.2, -2.8, 2.8, 23.2, 35], [-60, -53, -42.6, -27, -16.6, 0, 6, 42, 46], [0, 5, 15, 64.2, 69.4, 70], (x, y, z) => {
+  if (z > 64.2 && y < 6) return !(z < 69.4 && Math.abs(x) > 2.8 && Math.abs(x) < 23.2 && ((y > -53 && y < -42.6) || (y > -27 && y < -16.6)));
+  return (y > 0 && y < 6) || (z < 5 && y > 0) || (z < 15 && y > 42);
+}) }];
+function pad() {    // a shell with its back missing, in several pieces, as reference models are
+  const body = new T.BoxGeometry(90, 32, 60, 6, 3, 4), index = [...body.index.array].slice(0, -36);
+  body.setIndex(index);
+  return [{ name: 'p0', geo: body }, { name: 'p1', geo: new T.SphereGeometry(12, 20, 12).translate(-40, 0, 10) }, { name: 'p2', geo: new T.SphereGeometry(12, 20, 12).translate(40, 0, 10) }];
+}
+/** Links in a row, each with an eye round the pin of the one before: 0.4 mm of play, as printed in place. */
+function chain() {
+  const ring = new T.Shape().absarc(0, 0, 6, 0, 2 * Math.PI), block = (x0, x1, z0, z1) => new T.BoxGeometry(x1 - x0, 12, z1 - z0).translate((x0 + x1) / 2, 0, (z0 + z1) / 2);
+  ring.holes.push(new T.Path().absarc(0, 0, 3.4, 0, 2 * Math.PI, true));
+  const pieces = [new T.ExtrudeGeometry(ring, { depth: 4, bevelEnabled: false, curveSegments: 32 }).translate(0, 0, 4), block(4.5, 25, 4, 8), block(20, 25, 0, 12), block(20, 36, 0, 3.6), block(20, 36, 8.4, 12),
+    new T.CylinderGeometry(3, 3, 12, 48).rotateX(Math.PI / 2).translate(32, 0, 6)].map((g) => (g.index ? g.toNonIndexed() : g).attributes.position.array);
+  const link = new Float32Array(pieces.reduce((n, a) => n + a.length, 0));
+  pieces.reduce((n, a) => { link.set(a, n); return n + a.length; }, 0);
+  return [0, 1, 2, 3].map((i) => ({ name: 'p' + i, geo: new T.BufferGeometry().setAttribute('position', new T.BufferAttribute(link.slice(), 3)).translate(i * 32, 0, 0) }));
+}
+const real = process.env.MODELS && JSON.parse(fs.readFileSync(process.env.MODELS, 'utf8'));
+const files = real ? Object.fromEntries(['fidget', 'mount', 'pad', 'toy'].map((k) => [k, fs.readFileSync(real[k].glb)]))
+  : { fidget: glb(fidget()), mount: glb(mount()), pad: glb(pad()), toy: glb(chain()) };
+const names = { fidget: 'Planetary fidget', mount: 'Magnetic mount', pad: 'Game controller', toy: 'Flexi chain' };
+const seat = real?.pad || { position: [0, 24.5, 36], rotation: [0, 0, 0] };
+const count = (b) => JSON.parse(b.subarray(20, 20 + b.readUInt32LE(12))).meshes.length;
+const scenes = { mount: { model_id: 'm_mount', refs: [{ id: 'pad', shape: 'model', model_id: 'm_pad', label: names.pad, ...seat, glb: undefined, scale: 1, visible: true }] }, fidget: { model_id: 'm_fidget', refs: [] },
+  toy: { model_id: 'm_toy', refs: [{ id: 'cube', shape: 'box', label: 'Cube', size: [30, 30, 30], position: [0, 90, 15], rotation: [0, 0, 0], scale: 1, visible: true }] } };
+
+// ---------------------------------------------------------------- headset
+const server = spawn(process.execPath, [fileURLToPath(new URL('../mock/server.mjs', import.meta.url)), '--static', '--port', String(port)], { stdio: 'ignore' });
+const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=gl-egl', '--enable-gpu', '--ignore-gpu-blocklist'] });
+const errors = [];
+async function enter(kind) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 960 } });
+  page.setDefaultTimeout(30000);
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => { if (m.type() === 'error' && !/404|401/.test(m.text())) errors.push(m.text()); });
+  const sample = await (await fetch(base + '/api/models/m_knob0003')).json(), writes = [];
+  page.on('request', (r) => { if (r.method() !== 'GET') writes.push(r.method() + ' ' + r.url()); });
+  await page.route('**/api/quest/voice', (r) => r.fulfill({ json: { enabled: false, paired: false } }));
+  await page.route('**/api/playground', (r) => r.fulfill({ json: { scene: scenes[kind] } }));
+  await page.route('**/api/models/m_{fidget,mount,pad,toy}**', (r) => {
+    const [, id, rest] = r.request().url().match(/m_(fidget|mount|pad|toy)(\/glb)?/);
+    return rest ? r.fulfill({ body: files[id], contentType: 'model/gltf-binary' }) : r.fulfill({ json: { ...sample, id: 'm_' + id, title: names[id], glb_url: `/api/models/m_${id}/glb`,
+      parts: Array.from({ length: count(files[id]) }, (_, i) => ({ ...sample.parts[0], id: 'p' + i, name: 'p' + i })) } });
+  });
+  await page.addInitScript(() => {
+    const identity = { x: 0, y: 0, z: 0, w: 1 };
+    window.XRWebGLBinding = undefined;
+    WebGL2RenderingContext.prototype.makeXRCompatible = async () => {};
+    window.XRWebGLLayer = class { framebufferWidth = 1280; framebufferHeight = 960; framebuffer = null; getViewport() { return { x: 0, y: 0, width: 1280, height: 960 }; } };
+    const away = { x: .4, y: -.2, z: -.3, down: false };
+    window.hands = { right: { ...away }, left: null };
+    const sources = { right: { handedness: 'right', hand: { get: (n) => ['right', n] }, targetRaySpace: ['right'] }, left: { handedness: 'left', hand: { get: (n) => ['left', n] }, targetRaySpace: ['left'] } };
+    const session = new EventTarget(), a = -.3, cos = Math.cos(a), sin = Math.sin(a);
+    const transform = { position: { x: 0, y: 0, z: 0 }, orientation: { x: Math.sin(a / 2), y: 0, z: 0, w: Math.cos(a / 2) }, matrix: [1, 0, 0, 0, 0, cos, sin, 0, 0, -sin, cos, 0, 0, 0, 0, 1] };
+    const frame = { session, getViewerPose: () => ({ transform, views: [{ transform, projectionMatrix: [1.6, 0, 0, 0, 0, 2.13, 0, 0, 0, 0, -1, -1, 0, 0, -.028, 0] }] }),
+      getJointPose: ([side, name]) => { const h = hands[side]; return { transform: { position: { x: h.x + (name === 'thumb-tip' && !h.down ? .05 : 0), y: h.y, z: h.z }, orientation: h.turn || identity } }; },
+      getPose: () => ({ transform: { position: { x: 3, y: 3, z: 0 }, orientation: identity } }) };
+    Object.assign(session, { visibilityState: 'visible', environmentBlendMode: 'alpha-blend', requestReferenceSpace: async () => ({}), updateRenderState() {},
+      requestAnimationFrame: (cb) => requestAnimationFrame((t) => { window.framesXR = (window.framesXR || 0) + 1; window.each?.(t); cb(t, frame); }), cancelAnimationFrame: (id) => cancelAnimationFrame(id),
+      end: async () => session.dispatchEvent(new Event('end')) });
+    Object.defineProperty(session, 'inputSources', { get: () => Object.entries(hands).filter(([, h]) => h).map(([s]) => sources[s]) });
+    Object.defineProperty(navigator, 'xr', { value: { isSessionSupported: async () => true, requestSession: async () => session } });
+  });
+  await page.goto(base + '/?quest=1&boot=0&quality=low&playground=1');
+  await page.getByText('Enter workshop').click();
+  await page.waitForFunction(() => window.framesXR > 6 && window.__quest.content.parts.length > 0 && !window.__quest.loading, null, { polling: 50 });
+  await page.addStyleTag({ content: '#app > :not(.stage), .stage > :not(canvas.gl), dialog { display: none !important; }' });
+  await page.waitForTimeout(1500);
+  await page.evaluate(() => {
+    const q = window.__quest, v = q.bench.position;
+    /** Point the hand at a bench position (metres). */
+    window.reach = (side, p, down) => { const w = q.bench.localToWorld(v.clone().fromArray(p)); hands[side] = { ...hands[side], x: w.x, y: w.y, z: w.z, down }; };
+    /** Move it there in a straight line, in real time. */
+    window.glide = (side, to, ms) => new Promise((done) => { const h = hands[side], a = { x: h.x, y: h.y, z: h.z }, w = q.bench.localToWorld(v.clone().fromArray(to)), t0 = performance.now();
+      window.each = () => { const k = Math.min(1, (performance.now() - t0) / ms); for (const c of 'xyz') h[c] = a[c] + (w[c] - a[c]) * k; if (k === 1) { window.each = undefined; done(); } }; });
+    window.poses = () => q.content.parts.map((p) => [...p.position.toArray(), ...p.quaternion.toArray()].map((n) => +n.toFixed(6)));
+    window.seen = (id) => q.physics.rigs.find((r) => r.id === id).seen;
+    q.content.actual(); q.content.settle();
+    const d = q.dial; d.rest.position.copy(d.dock.position); d.root.position.copy(d.dock.position); d.pinned = true;
+  });
+  await page.waitForTimeout(600);
+  const press = (label) => page.evaluate((l) => { const d = window.__quest.dial, item = [...d.items, d.centre].find((i) => i.label === l); if (!item) throw Error('No ' + l + ' in ' + d.items.map((i) => i.label)); item.act(); }, label);
+  const before = await page.evaluate(() => poses()), t = Date.now();
+  await press('Physics');
+  await page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 });
+  console.log(kind, 'ready after', Date.now() - t, 'ms');
+  const stop = async () => {
+    await press('Stop');
+    assert.deepEqual(await page.evaluate(() => poses()), before, 'The layout must come back exactly');
+    assert.equal(await page.evaluate(() => window.__quest.content.dirty), false, 'Physics must not leave unsaved changes');
+    assert.deepEqual(writes, [], 'Physics must not write to Forge');
+  };
+  const say = (id) => page.evaluate((k) => { const q = window.__quest; return q.physics.say(q.content.parts.find((p) => p.owner === k)); }, id);
+  const shot = (name) => page.screenshot({ path: `${SHOT}/${name}.png` });
+  return { page, press, stop, say, shot, before };
+}
+
+async function magnets() {
+  const { page, press, stop, say, shot, before } = await enter('mount');
+  const built = await page.evaluate(() => window.__quest.physics.built);
+  console.log('magnets', built.magnets.length, built.magnets[0].size.join('×'), 'overlaps', JSON.stringify(built.crossing));
+  assert.equal(built.magnets.length, real ? 6 : 4);
+  assert.deepEqual(built.magnets[0].size.slice().sort((a, b) => a - b), [5, 10, 20]);
+  assert(built.plate, 'Steel for the magnets to hold on to');
+  await page.waitForTimeout(2500);
+  const drift = await page.evaluate((was) => { const q = window.__quest; return Object.fromEntries(['base', 'pad'].map((id) => { const i = q.content.parts.findIndex((p) => p.owner === id), p = q.content.parts[i].position; return [id, Math.hypot(p.x - was[i][0], p.y - was[i][1], p.z - was[i][2]) * 1000]; })); }, before);
+  console.log('after 2.5 s of gravity, mm moved:', JSON.stringify(drift), '|', await say('base'), '|', await say('pad'));
+  assert(drift.base < 1, 'The magnets must hold the mount');
+  assert(drift.pad < 4, 'The mount must hold the controller');
+  assert((await page.evaluate(() => seen('base'))).holding);
+  assert((await page.evaluate(() => seen('pad'))).on.includes('base'), 'The controller rests in the mount');
+  await shot('mount-holding');
+  // Without its magnets it falls, and the controller with it.
+  await press('Magnets in');
+  await page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 });
+  await page.waitForTimeout(1500);
+  const fell = await page.evaluate((was) => (was[0][1] - window.__quest.content.parts[0].position.y) * 1000, before);
+  console.log('without magnets it drops', fell.toFixed(0), 'mm'); assert(fell > 30);
+  await shot('mount-no-magnets');
+  await press('No magnets');
+  await page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 });
+  await page.waitForTimeout(800);
+  // A hand on the plate: a light pull does nothing, a hard one takes it off, and it snaps back on.
+  const grip = await page.evaluate(() => { const q = window.__quest.physics, r = q.rigs[0]; const m = r.extras.children[0].position.clone().applyQuaternion(r.extras.quaternion).add(r.extras.position); return m.toArray(); });
+  await page.evaluate((p) => reach('right', p, false), grip); await page.waitForTimeout(120);
+  await page.evaluate((p) => reach('right', p, true), grip); await page.waitForTimeout(150);
+  assert.equal(await page.evaluate(() => window.__quest.physics.held('right')?.owner), 'base', 'Could not take hold of the mount');
+  await page.evaluate((p) => glide('right', [p[0], p[1] - .02, p[2]], 250), grip); await page.waitForTimeout(350);
+  const light = await page.evaluate(() => ({ ...seen('base'), n: window.__quest.physics.handN })), said = await say('base');
+  console.log('pulled', light.n.toFixed(0), 'N:', said); assert(light.holding && light.n > 10);
+  await shot('mount-pulling');
+  await page.evaluate((p) => glide('right', [p[0], p[1] - .2, p[2]], 900), grip);
+  await page.waitForFunction(() => !seen('base').holding, null, { polling: 50, timeout: 8000 }).catch(() => assert.fail('A hard pull must take it off'));
+  console.log('pulled hard:', await say('base'));
+  await page.evaluate((p) => glide('right', [p[0], p[1] - .005, p[2]], 700), grip); await page.waitForTimeout(250);
+  await page.evaluate((p) => reach('right', [p[0], p[1] - .005, p[2]], false), grip); await page.waitForFunction(() => seen('base').holding, null, { polling: 50, timeout: 6000 }).catch(() => {});
+  const back = await page.evaluate(() => seen('base'));
+  console.log('brought back near the steel:', await say('base')); assert(back.holding, 'It must snap back on');
+  // The pull test, from the dial: it ends by itself and says how much it took.
+  await press('Restart'); await page.waitForTimeout(500);
+  await page.evaluate(() => { const c = window.__quest.content; c.selected = c.parts[0]; });
+  await press('Tests'); await page.waitForTimeout(80); await press('Pull off');
+  await page.waitForFunction(() => /lets go|holds  \//.test(window.__quest.note), null, { polling: 50, timeout: 25000 });
+  const pulled = await page.evaluate(() => window.__quest.note); console.log('pull test:', pulled); assert.match(pulled, /lets go/);
+  await press('Back'); await page.waitForTimeout(80);
+  await stop();
+  console.log('PASS: magnets hold the mount and the controller');
+  await page.close();
+}
+
+async function spin() {
+  const { page, stop, say, shot, press } = await enter('fidget');
+  const { gears } = await page.evaluate(() => window.__quest.physics.built);
+  console.log('gears', JSON.stringify(gears)); assert.deepEqual(gears[0]?.teeth, { sun: 14, planet: 22, ring: 58 });
+  const [sun, planet] = gears[0].pieces;
+  await page.waitForTimeout(700);
+  const hub = (i) => page.evaluate((k) => { const b = window.__quest.content.parts[k].box(); return [(b.min.x + b.max.x) / 2, b.max.y, (b.min.z + b.max.z) / 2, (b.max.x - b.min.x) / 2]; }, i);
+  const angle = (i) => page.evaluate((k) => { const q = window.__quest.content.parts[k].quaternion; return 2 * Math.atan2(q.y, q.w); }, i);
+  const frame0 = await page.evaluate(() => window.__quest.content.parts[0].position.toArray());
+  // Pinch the rim of the middle gear, swipe, let go.
+  const [x, y, z, r] = await hub(sun), a = [await angle(sun), await angle(planet)];
+  await page.evaluate((p) => reach('right', p, false), [x, y, z + r * .8]); await page.waitForTimeout(120);
+  await page.evaluate((p) => reach('right', p, true), [x, y, z + r * .8]); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => window.__quest.content.parts.indexOf(window.__quest.physics.held('right'))), sun, 'Could not pinch the middle gear');
+  await page.evaluate((p) => glide('right', p, 40), [x + r * .35, y, z + r * .7]);
+  const b = [await angle(sun), await angle(planet)];
+  console.log('gears follow the hand: sun', (b[0] - a[0]).toFixed(2), 'planet', (b[1] - a[1]).toFixed(2));
+  await page.evaluate((p) => glide('right', p, 70), [x + r * 1.6, y, z + r * .1]);
+  await page.evaluate(() => { hands.right.down = false; }); await page.waitForTimeout(80);
+  await page.evaluate(() => { hands.right.x += .3; });
+  const rpm = () => page.evaluate(() => Math.abs(seen('base').rpm));
+  const fast = await rpm(); console.log('let go:', await say('base')); assert(fast > 40, 'It must keep spinning after the swipe');
+  // Geared: the planets turn the other way, by the ratio of the teeth.
+  const turned = await page.evaluate(() => new Promise((done) => { const m = () => seen('base').inner.map((g) => Math.atan2(g[1], g[0])); let last = m(), sum = [0, 0], n = 0;
+    const go = () => { const now = m(); for (const k of [0, 1]) { const d = now[k] - last[k]; sum[k] += Math.atan2(Math.sin(d), Math.cos(d)); } last = now; ++n < 25 ? requestAnimationFrame(go) : done(sum); }; go(); }));
+  console.log('turned while coasting: sun', turned[0].toFixed(2), 'planet', turned[1].toFixed(2), 'ratio', (turned[1] / turned[0]).toFixed(3));
+  assert(Math.abs(turned[1] / turned[0] + 14 / 72 * (58 / 22 - 1)) < .03, 'The gears must keep their ratio');
+  await shot('fidget-spinning');
+  await page.waitForTimeout(600); const later = await rpm(); console.log('a little later', later.toFixed(0), 'rpm'); assert(later < fast);
+  await page.waitForFunction(() => Math.abs(seen('base').rpm) < 1, null, { polling: 100 });
+  // An open hand flicks a planet with a fingertip.
+  const [px, py, pz, pr] = await hub(planet), out = Math.hypot(px - x, pz - z), dir = [(px - x) / out, (pz - z) / out];
+  await page.evaluate((p) => reach('right', p, false), [px - dir[1] * pr * .9, py + .003, pz + dir[0] * pr * .9]); await page.waitForTimeout(60);
+  await page.evaluate((p) => glide('right', p, 110), [px + dir[1] * pr * .9, py + .003, pz - dir[0] * pr * .9]);
+  await page.evaluate(() => { hands.right.x += .3; }); await page.waitForTimeout(60);
+  const flick = await rpm(); console.log('fingertip flick:', flick.toFixed(0), 'rpm'); assert(flick > 25, 'A fingertip must spin it');
+  const moved = await page.evaluate((f) => { const p = window.__quest.content.parts[0].position; return Math.hypot(p.x - f[0], p.y - f[1], p.z - f[2]) * 1000; }, frame0);
+  console.log('frame moved', moved.toFixed(2), 'mm'); assert(moved < 3, 'The frame stays while its gears turn');
+  // Picked up by the frame, it comes along and still spins.
+  const [fx, fy, fz, fr] = await hub(0);
+  await page.evaluate((p) => reach('left', p, false), [fx - fr * .97, fy, fz + fr * .9]); await page.waitForTimeout(100);
+  await page.evaluate((p) => reach('left', p, true), [fx - fr * .97, fy, fz + fr * .9]); await page.waitForTimeout(80);
+  await page.evaluate((p) => glide('left', p, 350), [fx - fr * .97, fy + .12, fz + fr * .9]); await page.waitForTimeout(250);
+  const lifted = await page.evaluate((f) => (window.__quest.content.parts[0].position.y - f[1]) * 1000, frame0);
+  console.log('lifted', lifted.toFixed(0), 'mm:', await say('base')); assert(lifted > 100, 'The frame can be carried');
+  const from = await page.evaluate(() => framesXR), t = Date.now(); await page.waitForTimeout(700);
+  console.log('frames per second', Math.round((await page.evaluate(() => framesXR) - from) / (Date.now() - t) * 1000));
+  await shot('fidget-in-hand');
+  await page.evaluate(() => { hands.left.down = false; }); await page.waitForTimeout(100); await press('Restart'); await page.waitForTimeout(200);
+  await stop();
+  console.log('PASS: the fidget spins');
+  await page.close();
+}
+
+async function suite() {
+  const { page, stop, say, shot, press } = await enter('toy');
+  const ready = () => page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 });
+  const spots = () => page.evaluate(() => window.__quest.content.parts.filter((p) => p.owner === 'base').map((p) => { const b = p.box(); return [(b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2, (b.min.z + b.max.z) / 2, b.max.x - b.min.x]; }));
+  const pick = (id) => page.evaluate((k) => { const c = window.__quest.content; c.select?.(c.parts.find((p) => p.owner === k)); c.selected = c.parts.find((p) => p.owner === k); }, id);
+  const note = (what, timeout = 15000) => page.waitForFunction((w) => window.__quest.note?.includes(w), what, { polling: 50, timeout }).then(() => page.evaluate(() => window.__quest.note));
+  const { links } = await page.evaluate(() => window.__quest.physics.built);
+  console.log('joints', JSON.stringify(links)); assert.deepEqual(links[0].kinds.length, count(files.toy) - 1); assert(links[0].kinds.every((k) => k === 'hinge' || k === 'ball'));
+  // Picked up by its first link, the rest follows and bends.
+  await page.waitForTimeout(400);
+  const a = (await spots())[0], n = links[0].groups.length;
+  await page.evaluate((p) => reach('right', p, false), a); await page.waitForTimeout(120);
+  await page.evaluate((p) => reach('right', p, true), a); await page.waitForTimeout(120);
+  assert.equal(await page.evaluate(() => window.__quest.physics.held('right')?.owner), 'base');
+  await page.evaluate((p) => glide('right', p, 700), [a[0], a[1] + .15, a[2]]); await page.waitForTimeout(700);
+  const b = await spots(), last = b.length - 1;
+  console.log('lifted by link 1: heights', b.map((p) => ((p[1] - a[1]) * 1000).toFixed(0)).join(), 'mm |', await say('base'));
+  assert(b[0][1] - a[1] > .12 && b[last][1] - a[1] > (real ? .01 : .11), 'The whole chain comes along'); void n;
+  await shot('chain-in-hand');
+  await page.evaluate(() => { hands.right.down = false; }); await page.waitForTimeout(100);
+  await page.evaluate(() => { hands.right.x += .3; });
+  await press('Restart');
+  // Material: heavier, live gravity, clamp.
+  await pick('cube'); const plastic = await say('cube');
+  await press('Material'); await page.waitForTimeout(60); await press('Steel'); await ready(); await page.waitForTimeout(300);
+  console.log('cube:', plastic, '->', await say('cube')); assert.match(await say('cube'), /212 G STEEL/);
+  await pick('cube'); await page.waitForTimeout(60); await press('Clamp'); await page.waitForTimeout(100); assert.match(await say('cube'), /CLAMPED/);
+  await page.waitForTimeout(60); await press('Clamped');
+  // The tests report by themselves.
+  await page.waitForTimeout(60); await press('Tests'); await page.waitForTimeout(100); await shot('tests-dial');
+  await press('Tilt'); console.log('tilt:', await note('At ')); await page.waitForTimeout(100);
+  await press('Drop 25 cm'); console.log('drop:', await note('Hardest hit')); await page.waitForTimeout(100); await shot('dropped');
+  await pick('cube'); await press('Pull off'); console.log('pull:', await note('is loose'));
+  await press('Back'); await page.waitForTimeout(100);
+  await press('Earth'); await page.waitForTimeout(100); await press('Mars'); await page.waitForTimeout(100);
+  assert.equal(await page.evaluate(() => window.__quest.dial.items.at(-1).label), 'Moon');
+  await stop();
+  console.log('PASS: joints, materials and tests');
+  await page.close();
+}
+
+try {
+  for (let i = 0; i < 60; i++) { try { if ((await fetch(base + '/api/health')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 100)); }
+  const results = [];
+  for (const check of [magnets, spin, suite]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
+  for (const r of results) if (r.status === 'rejected') console.error(r.reason);
+  assert(results.every((r) => r.status === 'fulfilled')); assert.deepEqual(errors, []);
+} finally { await browser.close(); server.kill(); }
