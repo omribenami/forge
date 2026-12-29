@@ -11,12 +11,13 @@ import logging
 import re
 from pathlib import Path
 
+import manifold3d as m3
 import numpy as np
 import trimesh
 from trimesh.visual import TextureVisuals
 from trimesh.visual.material import PBRMaterial
 
-from .mesh import Body
+from .mesh import Body, from_manifold, manifold
 from .render import render, to_jpeg
 
 log = logging.getLogger(__name__)
@@ -24,6 +25,9 @@ log = logging.getLogger(__name__)
 PALETTE = ["#22d3ee", "#f472b6", "#a3e635", "#fbbf24", "#a78bfa", "#fb923c", "#34d399", "#60a5fa",
            "#f87171", "#e879f9", "#facc15", "#2dd4bf", "#c084fc", "#4ade80", "#fda4af", "#93c5fd"]
 MAX_PARTS = 32
+# The viewer GLB only: files, slicing, analysis and fit checks keep every triangle.
+DISPLAY_FACES = 300_000
+DISPLAY_STEPS_MM = (0.01, 0.03, 0.08)
 TEXT_FIELDS = ("name", "description", "function", "print_notes")
 
 
@@ -120,10 +124,43 @@ def describe(pieces: list[tuple[str, trimesh.Trimesh]], previous: list[dict] | N
     return parts
 
 
+def lighten(meshes: list[trimesh.Trimesh]) -> list[trimesh.Trimesh]:
+    """Meshes for display with fewer triangles, once a model has more than displays draw smoothly. The coarser steps
+    are taken only when a finer one leaves too many. A part that is no closed solid stays as it is."""
+    out = meshes
+    for tolerance in DISPLAY_STEPS_MM:
+        if sum(len(m.faces) for m in out) <= DISPLAY_FACES:
+            break
+        out = [_simpler(m, tolerance) for m in meshes]
+    return out
+
+
+def _simpler(mesh: trimesh.Trimesh, tolerance: float) -> trimesh.Trimesh:
+    mf = manifold(mesh)
+    if mf.status() != m3.Error.NoError:
+        return mesh
+    less = from_manifold(mf.simplify(tolerance))
+    return less if less is not None and len(less.faces) < len(mesh.faces) else mesh
+
+
+def _creased(mesh: trimesh.Trimesh, angle: float = np.pi / 6) -> trimesh.Trimesh:
+    """With normals of its own that stay sharp at edges: long triangles would smear a smooth shading over flat faces."""
+    groups = trimesh.graph.connected_component_labels(mesh.face_adjacency[mesh.face_adjacency_angles <= angle],
+                                                      node_count=len(mesh.faces))
+    corners = np.stack([mesh.faces.ravel(), np.repeat(groups, 3)], axis=1)
+    keys, index = np.unique(corners[:, 0].astype(np.int64) * len(mesh.faces) + corners[:, 1], return_inverse=True)
+    # Every face counts with its area and its angle there, so a sliver beside a large face does not tilt it.
+    weight = mesh.face_angles.ravel() * np.repeat(mesh.area_faces, 3)
+    normals = np.stack([np.bincount(index, weight * np.repeat(mesh.face_normals[:, k], 3)) for k in range(3)], axis=1)
+    normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    return trimesh.Trimesh(mesh.vertices[keys // len(mesh.faces)], index.reshape(-1, 3), vertex_normals=normals,
+                           process=False)
+
+
 def export_glb(pieces: list[tuple[str, trimesh.Trimesh]], parts: list[dict], path: Path) -> None:
     scene = trimesh.Scene()
-    for (_, m), p in zip(pieces, parts):
-        mesh = trimesh.Trimesh(m.vertices, m.faces, process=False)
+    for (_, full), m, p in zip(pieces, lighten([m for _, m in pieces]), parts):
+        mesh = trimesh.Trimesh(m.vertices, m.faces, process=False) if m is full else _creased(m)
         c = p["color"].lstrip("#")
         rgba = [int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16), 255]
         mesh.visual = TextureVisuals(material=PBRMaterial(name=p["id"], baseColorFactor=rgba,

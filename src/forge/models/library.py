@@ -583,7 +583,7 @@ def _fit_as_they_are(groups: list[list[Body]]) -> bool:
     def solid(i: int):
         if i not in solids:
             try:
-                mf = meshmod._manifold(meshmod.combined(groups[i]))      # not repaired, which takes seconds a file
+                mf = meshmod.manifold(meshmod.combined(groups[i]))      # not repaired, which takes seconds a file
                 solids[i] = mf if mf.status() == meshmod.m3.Error.NoError and mf.volume() > 0 else None
             except Exception:  # noqa: BLE001 - an open mesh is an error or a status, by manifold3d version
                 solids[i] = None                                         # it is judged by its box

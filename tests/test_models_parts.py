@@ -140,3 +140,26 @@ def test_pretty_names():
     assert P.pretty("hinge_pin") == "Hinge pin"
     assert P.pretty("post_0") == "Post 1"
     assert P.pretty("") == ""
+
+
+def test_dense_models_get_a_lighter_glb_of_the_same_shape(tmp_path, monkeypatch):
+    ball = trimesh.creation.icosphere(subdivisions=5, radius=20)
+    monkeypatch.setattr(P, "DISPLAY_FACES", 9_000)
+    light, = P.lighten([ball])
+    assert len(light.faces) <= 9_000 < len(ball.faces) and light.is_watertight
+    assert np.abs(np.linalg.norm(light.vertices, axis=1) - 20).max() < 0.1
+    opened = trimesh.Trimesh(ball.vertices, ball.faces[5:], process=False)
+    assert P.lighten([opened])[0] is opened      # no closed solid: left alone
+    pieces = P.split([Body("ball", ball)])
+    parts = P.describe(pieces)
+    P.export_glb(pieces, parts, tmp_path / "current.glb")
+    js = glb_json((tmp_path / "current.glb").read_bytes())
+    assert js["accessors"][js["meshes"][0]["primitives"][0]["indices"]]["count"] // 3 == len(light.faces)
+    assert parts[0]["triangles"] == len(ball.faces) == len(pieces[0][1].faces)
+    assert "NORMAL" in js["meshes"][0]["primitives"][0]["attributes"]
+
+
+def test_a_lighter_mesh_keeps_its_edges_sharp():
+    cube = P._creased(box(10, 10, 10))
+    assert len(cube.vertices) == 24 and len(cube.faces) == 12
+    assert np.abs(cube.vertex_normals).max(axis=1) == pytest.approx(1)      # flat sides, no smooth corners

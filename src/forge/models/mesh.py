@@ -146,7 +146,7 @@ def export_stl(bodies: list[Body], path: Path) -> Path:
 
 # ------------------------------------------------------------------------------- manifold
 
-def _manifold(mesh: trimesh.Trimesh) -> m3.Manifold:
+def manifold(mesh: trimesh.Trimesh) -> m3.Manifold:
     mm = m3.Mesh64(vert_properties=np.ascontiguousarray(mesh.vertices, dtype=np.float64),
                    tri_verts=np.ascontiguousarray(mesh.faces, dtype=np.uint64))
     mm.merge()
@@ -155,11 +155,11 @@ def _manifold(mesh: trimesh.Trimesh) -> m3.Manifold:
 
 def to_manifold(mesh: trimesh.Trimesh) -> m3.Manifold:
     """Closed solid for booleans; repairs the mesh once if needed."""
-    mf = _manifold(mesh)
+    mf = manifold(mesh)
     if mf.status() == m3.Error.NoError and not mf.is_empty():
         return mf
     fixed, _ = repair_mesh(mesh)
-    mf = _manifold(fixed)
+    mf = manifold(fixed)
     if mf.status() == m3.Error.NoError and not mf.is_empty():
         return mf
     raise MeshError("the mesh is not a closed solid even after repair (open or non-manifold edges); "
@@ -273,7 +273,10 @@ def repair_mesh(mesh: trimesh.Trimesh) -> tuple[trimesh.Trimesh, list[str]]:
 
 def _edge_stats(mesh: trimesh.Trimesh) -> tuple[int, int]:
     """(open edges, non-manifold edges)."""
-    _, counts = np.unique(mesh.edges_sorted, axis=0, return_counts=True)
+    # One number per edge: np.unique over rows holds the interpreter, and with it all of Forge, for as long as it sorts.
+    e = np.sort(mesh.edges, axis=1).astype(np.int64)
+    keys = np.sort(e[:, 0] * len(mesh.vertices) + e[:, 1])
+    counts = np.diff(np.flatnonzero(np.r_[True, keys[1:] != keys[:-1], True]))
     return int((counts == 1).sum()), int((counts > 2).sum())
 
 

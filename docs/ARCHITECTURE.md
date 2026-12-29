@@ -192,7 +192,7 @@ Models (models owner):
   back. `script` = raw Forma-Pipe from the caller, evaluated without an LLM. OpenSCAD is the fallback.
   The script (.forma/.scad) is kept as the version file so `edit`/`set_param` re-render.
 - `GET /models` → [Model]; `GET /models/{id}` → Model; `DELETE /models/{id}`
-- `GET /models/{id}/glb` → the current version as binary glTF; one mesh node per part, node.name = part id; units mm, Z up as in the printer (the viewer rotates to Y-up itself)
+- `GET /models/{id}/glb` → the current version as binary glTF, for display: above 300,000 triangles it is simplified (0.01 mm, at most 0.08 mm), while the model's files, slicing and analysis keep every triangle; one mesh node per part, node.name = part id; units mm, Z up as in the printer (the viewer rotates to Y-up itself)
 - `GET /models/{id}/stl` → current version STL; `GET /models/{id}/thumb.png`
 - `POST /models/{id}/transform` `{ops:[Op]}` → Model (new version). Op is one of
   `{op:"scale", factor?:num, size_mm?:{x?,y?,z?}, uniform?:true}`, `{op:"rotate", axis:"x|y|z", degrees}`,
