@@ -65,6 +65,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=forma /usr/local/bin/forma /usr/local/bin/forma
+# Runs the physics of the Quest workshop (src/forge/api/physics.py).
+COPY --from=web /usr/local/bin/node /usr/local/bin/node
 
 WORKDIR /app
 

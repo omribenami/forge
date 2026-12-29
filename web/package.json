@@ -9,10 +9,10 @@
     "mock": "node mock/server.mjs",
     "typecheck": "tsc --noEmit",
     "prebuild": "node scripts/fetch-hand-model.mjs",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && vite build -c vite.physics.config.ts",
     "preview": "node mock/server.mjs --static",
     "verify": "node scripts/verify.mjs",
-    "verify:physics": "node scripts/test-physics.mjs && node scripts/test-clips.mjs && node scripts/verify-physics.mjs",
+    "verify:physics": "node scripts/test-physics.mjs && node scripts/test-clips.mjs && node scripts/test-bench.mjs && node scripts/verify-physics.mjs",
     "verify:quest": "node scripts/test-quest.mjs && node scripts/verify-quest.mjs && node scripts/verify-quest-physics.mjs"
   },
   "dependencies": {

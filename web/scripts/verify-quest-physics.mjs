@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createInterface } from 'node:readline';
 import { chromium } from 'playwright';
 import * as T from 'three';
 
@@ -110,6 +111,15 @@ async function enter(kind) {
   page.on('console', (m) => { if (!m.location().url.includes('/slice?') && m.type() === 'error' && !/404|401/.test(m.text())) errors.push(m.text()); });
   const sample = await (await fetch(base + '/api/models/m_knob0003')).json(), writes = [];
   page.on('request', (r) => { if (r.method() !== 'GET' && !r.url().endsWith('/quest/note')) writes.push(r.method() + ' ' + r.url()); });
+  // Physics on Forge's computer (COMPUTER=1), or refused, so that the headset runs its own.
+  await page.routeWebSocket('**/api/quest/physics*', (ws) => {
+    if (!process.env.COMPUTER) return void ws.close();
+    const bench = spawn(process.execPath, [fileURLToPath(new URL('../../src/forge/static/physics/bench-node.mjs', import.meta.url))], { stdio: ['pipe', 'pipe', 'inherit'] });
+    createInterface({ input: bench.stdout }).on('line', (line) => ws.send(line));
+    ws.onMessage((piece) => bench.stdin.write(piece));
+    ws.onClose(() => bench.kill());
+    page.on('close', () => bench.kill());
+  });
   await page.route('**/api/quest/note', (r) => r.fulfill({ status: 204 }));
   await page.route('**/api/quest/voice', (r) => r.fulfill({ json: { enabled: false, paired: false } }));
   await page.route('**/api/playground', (r) => r.fulfill({ json: { scene: scenes[kind] } }));

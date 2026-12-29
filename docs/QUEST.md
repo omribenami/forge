@@ -70,8 +70,9 @@ N42 at the size of their pocket. A pocket is recognised by its shape. Joints are
 of a model (about 0.05 to 0.9 mm at the model's design size; enlarging it keeps them), so parts have to be separate in the file; the first run of a dense model takes
 several seconds, and later ones are quick until the page is reloaded. Of planetary gears, the exact ratio turns them, not the contact of their teeth. A model made of several
 pieces comes apart when it is hit harder than its material should take; a single piece does not break. Parts do not bend
-or stretch: TPU is grippy and bouncy but stiff, snap-fits do not flex, and threads do not screw. A slow
-headset shows slow motion instead of dropping frames.
+or stretch: TPU is grippy and bouncy but stiff, snap-fits do not flex, and threads do not screw. Physics
+runs on the computer Forge runs on, which needs Node (the Docker image has it), and in the headset when that is not
+possible. A slow one shows slow motion instead of dropping frames.
 
 `npm run verify:physics` checks the engine and `npm run verify:quest` the headset.
 

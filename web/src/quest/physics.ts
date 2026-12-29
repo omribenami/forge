@@ -1,9 +1,9 @@
-// Physics on the bench: what the hands pick up has weight, magnets pull, gears turn. The simulation runs in
-// a worker; here its poses are shown and the hands are passed on. The layout itself is never changed.
+// Physics on the bench: what the hands pick up has weight, magnets pull, gears turn. The simulation runs
+// elsewhere (bench-link.ts); here its poses are shown and the hands are passed on. The layout itself is never changed.
 import * as T from 'three';
 import { store } from '../store';
 import { MATERIALS, partPhysics } from '../physics/sim';
-import type { News, Order } from '../physics/bench-worker';
+import { Bench } from '../physics/bench-link';
 import type { Act, Built, Report, Setup, State, Thing, Turn } from '../physics/workbench';
 import { bounds, type Content } from './content';
 import { PALM, type Bone } from './grasp';
@@ -21,8 +21,8 @@ export type World = { magnets: boolean; /** magnets per model, where not every p
 /** Where things are by now, relative to the view, for the next run: after an edit physics goes on from there. */
 export type Kept = { things: Map<string, { /** as laid out: only what was not edited itself stays */ laid: string; groups: T.Matrix4[]; pieces: Map<string, T.Matrix4> }>;
   clamped: string[]; /** design metres */ ground: number };
-/** One worker for all runs, and the shapes it has read already. */
-let worker: Worker | undefined, runs = 0;
+/** One for all runs, and the shapes it has read already. */
+let worker: Bench | undefined, runs = 0;
 const read = new Set<string>();
 const retire = () => { worker?.terminate(); worker = undefined; read.clear(); };
 
@@ -61,7 +61,7 @@ export class Physics {
 
   constructor(readonly content: Content, private world: World, private kept?: Kept, /** see `ground` */ ground = kept?.ground) {
     content.settle();
-    worker ??= new Worker(new URL('../physics/bench-worker.ts', import.meta.url), { type: 'module' });
+    worker ??= new Bench();
     const full = read.size > 12;
     if (full) read.clear();
     const view = this.view(), sent: string[] = [];
@@ -105,7 +105,7 @@ export class Physics {
       this.decor.push(extras);
       this.rigs.push({ id, pieces, gears: [], real, groups: [], material: physics.material, extras, rest });
     }
-    worker.onmessage = ({ data }: MessageEvent<News>) => {
+    worker.onnews = (data) => {
       if (data.run !== this.run || this.over) return;      // news still on its way when it ended
       if ('error' in data) { retire(); this.onerror?.(data.error); }
       else if ('doing' in data) this.doing = content.owners.get(data.doing)?.title || '';
@@ -123,10 +123,9 @@ export class Physics {
         this.told = report;
       }
     };
-    worker.onerror = (e) => { retire(); this.onerror?.(e.message || 'Physics could not start'); };
-    const order: Order = { run: this.run, forget: full, setup: { things, magnets: world.magnets, gravity: world.gravity, moving: world.moving, plate: world.plate, floor: world.floor, surface: DESK_Y / this.k, place: this.placed(),
-      ground: ground === undefined ? undefined : (ground * content.view.scale.y + content.view.position.y) / this.k } };
-    worker.postMessage(order, things.flatMap((t) => t.solids.flatMap((s) => [s.vertices.buffer, s.indices.buffer])) as Transferable[]);
+    worker.onerror = (why) => { retire(); if (!this.over) this.onerror?.(why); };
+    worker.send({ run: this.run, forget: full, setup: { things, magnets: world.magnets, gravity: world.gravity, moving: world.moving, plate: world.plate, floor: world.floor, surface: DESK_Y / this.k, place: this.placed(),
+      ground: ground === undefined ? undefined : (ground * content.view.scale.y + content.view.position.y) / this.k } });
   }
 
   // Bench metres, Y up, and simulation millimetres, Z up.
@@ -310,7 +309,7 @@ export class Physics {
   flush() {
     // What is asked for while the models are being prepared waits for them.
     if (!this.ready) { this.acts = this.acts.filter((a) => a.do !== 'touch' && a.do !== 'hand'); return; }
-    if (this.acts.length) worker?.postMessage({ run: this.run, act: this.acts } satisfies Order);
+    if (this.acts.length) worker?.send({ run: this.run, act: this.acts });
     this.acts = [];
   }
   restart() { this.holds.clear(); this.steel(true); this.acts.push({ do: 'reset' }); }
@@ -415,7 +414,7 @@ export class Physics {
   dispose(abandon = false) {
     this.over = true;
     // Ended while it was being prepared: nobody waits for that any more.
-    if (!this.ready && abandon) retire(); else worker?.postMessage({ run: this.run, stop: true } satisfies Order);
+    if (!this.ready && abandon) retire(); else worker?.send({ run: this.run, stop: true });
     this.content.view.position.y -= this.up;
     for (const [p, at, turn, scale] of this.poses) { p.position.copy(at); p.quaternion.copy(turn); p.scale.copy(scale); }
     for (const o of this.decor) {
