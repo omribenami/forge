@@ -54,7 +54,7 @@ MMF_SEARCH = {"total_count": 1, "items": [{"id": 4242, "name": "Dragon Benchy", 
                                            "licenses": [{"type": "creative-commons", "value": "CC BY"}]}]}
 
 
-def config(tmp_path, thingiverse=False, mmf=False) -> Config:
+def config(tmp_path, thingiverse=False, mmf=False, makerworld=False, mw_token=False) -> Config:
     cfg = Config(data_dir=str(tmp_path / "data"))
     if thingiverse:
         (tmp_path / "tv.key").write_text("tv-token-for-tests\n")
@@ -62,6 +62,13 @@ def config(tmp_path, thingiverse=False, mmf=False) -> Config:
     if mmf:
         (tmp_path / "mmf.key").write_text("mmf-key-for-tests\n")
         cfg.sources.myminifactory_key_file = str(tmp_path / "mmf.key")
+    if makerworld:
+        (tmp_path / "mw.pw").write_text("mw-password-for-tests\n")
+        cfg.sources.makerworld_email = "member@example.test"
+        cfg.sources.makerworld_password_file = str(tmp_path / "mw.pw")
+    if mw_token:
+        (tmp_path / "mw.token").write_text("mw-access-token-for-tests\n")
+        cfg.sources.makerworld_token_file = str(tmp_path / "mw.token")
     return cfg
 
 
@@ -238,15 +245,28 @@ def test_pick_and_thumbs():
 PACKAGE = "341c96cd-f967-4540-8ed1-d3fc56d31f12"
 
 
+MW_DESIGN = {"id": 660899, "modelId": "USabc123", "title": "Cable holder", "designCreator": {"name": "maker"},
+             "likeCount": 5, "downloadCount": 9, "license": "BY-NC", "cover": "https://cdn.example.test/c.jpg",
+             "summary": "<p>Holds it</p>"}
+MW_PROFILE = {"id": 111, "profileId": 222, "title": "0.2mm", "extention": {"modelInfo": {"f3mf": {"size": 7}}}}
+
+
 def open_sites(request: httpx.Request) -> httpx.Response:
     host, path = request.url.host, request.url.path
     if host == "makerworld.com":
-        design = {"id": 660899, "title": "Cable holder", "designCreator": {"name": "maker"}, "likeCount": 5,
-                  "downloadCount": 9, "license": "BY-NC", "cover": "https://cdn.example.test/c.jpg", "summary": "<p>Holds it</p>"}
         if path.endswith("/design2"):
-            return httpx.Response(200, json={"hits": [design, {"id": 2, "title": "x", "nsfw": True}]})
-        profile = {"title": "0.2mm", "extention": {"modelInfo": {"f3mf": {"size": 7}}}}
-        return httpx.Response(200, json={**design, "instances": [profile]})
+            return httpx.Response(200, json={"hits": [MW_DESIGN, {"id": 2, "title": "x", "nsfw": True}]})
+        return httpx.Response(200, json={**MW_DESIGN, "instances": [MW_PROFILE]})
+    if host == "api.bambulab.com":
+        if path == "/v1/user-service/user/login":
+            assert json.loads(request.content) == {"account": "member@example.test", "password": "mw-password-for-tests"}
+            return httpx.Response(200, json={"accessToken": "mw-access-token-for-tests", "refreshToken": "mw-refresh-for-tests"})
+        if path == "/v1/iot-service/api/user/profile/222":
+            assert request.headers["authorization"] == "Bearer mw-access-token-for-tests"
+            assert request.url.params["model_id"] == "USabc123"
+            return httpx.Response(200, json={"url": "https://cdn.example.test/0.2mm.3mf", "name": "0.2mm.3mf"})
+    if host == "cdn.example.test":
+        return httpx.Response(200, content=CUBE_STL)
     if host == "api.github.com":
         paths = ("3D Printing/Moon Rovers/rover.stl", "3D Printing/Moon Rovers/rover.png", "README.md")
         return httpx.Response(200, json={"tree": [{"path": p, "size": 684} for p in paths]})
@@ -272,7 +292,7 @@ async def test_the_open_sites_need_no_key(tmp_path):
     [found] = await src.search("cable holder", "makerworld")
     assert (found["id"], found["url"]) == ("660899", "https://makerworld.com/en/models/660899")
     assert (await src.detail("makerworld", "660899"))["files"][0]["name"] == "0.2mm.3mf"
-    with pytest.raises(SourceError, match="refused the download.*signed in"):
+    with pytest.raises(SourceError, match="signed-in members"):
         await src.fetch_url("https://makerworld.com/en/models/660899-cable-holder", tmp_path / "mw")
 
     [rover] = await src.search("moon rover", "nasa")
@@ -287,6 +307,64 @@ async def test_the_open_sites_need_no_key(tmp_path):
     assert got.filename == "mammoth.stl" and got.info["title"] == "Woolly mammoth"
     with pytest.raises(NotFound):
         await src.detail("smithsonian", "nothing")
+    await src.aclose()
+
+
+async def test_makerworld_downloads_with_a_bambu_account(tmp_path):
+    src = Sources(config(tmp_path, makerworld=True), transport=httpx.MockTransport(open_sites))
+    assert src.sources["makerworld"].downloads and src.available()["makerworld"]
+    got = await src.fetch("makerworld", "660899", None, tmp_path / "mw")
+    assert got.path.read_bytes() == CUBE_STL and got.filename == "0.2mm.3mf"
+    assert got.info["title"] == "Cable holder" and got.info["source_id"] == "660899"
+    assert got.info["source_url"] == "https://makerworld.com/en/models/660899"
+    # the session is kept, so the next download does not sign in again
+    session = json.loads((tmp_path / "data" / "makerworld-session.json").read_text())
+    assert session["access"] == "mw-access-token-for-tests" and session["refresh"] == "mw-refresh-for-tests"
+    got = await src.fetch("makerworld", "660899", None, tmp_path / "mw2")
+    assert got.path.read_bytes() == CUBE_STL
+    await src.aclose()
+
+
+async def test_makerworld_token_file_skips_signing_in(tmp_path):
+    src = Sources(config(tmp_path, mw_token=True), transport=httpx.MockTransport(open_sites))
+    assert src.sources["makerworld"].downloads
+    got = await src.fetch("makerworld", "660899", None, tmp_path / "mw")
+    assert got.path.read_bytes() == CUBE_STL
+    await src.aclose()
+
+
+async def test_makerworld_refreshes_an_expired_token(tmp_path):
+    seen = {"login": 0, "refresh": 0, "profile": 0}
+
+    def sites(request: httpx.Request) -> httpx.Response:
+        host, path = request.url.host, request.url.path
+        if host == "makerworld.com":
+            return httpx.Response(200, json={**MW_DESIGN, "instances": [MW_PROFILE]})
+        if host == "api.bambulab.com":
+            if path == "/v1/user-service/user/login":
+                seen["login"] += 1
+                return httpx.Response(200, json={"accessToken": "mw-access-token-for-tests", "refreshToken": "mw-refresh-for-tests"})
+            if path == "/v1/user-service/user/refreshtoken":
+                seen["refresh"] += 1
+                assert json.loads(request.content)["refreshToken"] == "mw-refresh-for-tests"
+                return httpx.Response(200, json={"accessToken": "mw-fresh-token", "refreshToken": "mw-refresh-for-tests"})
+            if path == "/v1/iot-service/api/user/profile/222":
+                seen["profile"] += 1
+                if request.headers["authorization"] == "Bearer mw-access-token-for-tests":
+                    return httpx.Response(401, json={"error": "token expired"})
+                assert request.headers["authorization"] == "Bearer mw-fresh-token"
+                return httpx.Response(200, json={"url": "https://cdn.example.test/0.2mm.3mf"})
+        if host == "cdn.example.test":
+            return httpx.Response(200, content=CUBE_STL)
+        return httpx.Response(404)
+
+    src = Sources(config(tmp_path, makerworld=True), transport=httpx.MockTransport(sites))
+    got = await src.fetch("makerworld", "660899", None, tmp_path / "mw")
+    assert got.path.read_bytes() == CUBE_STL
+    assert seen == {"login": 1, "refresh": 1, "profile": 2}
+    # the refreshed session is what the next import uses
+    got = await src.fetch("makerworld", "660899", None, tmp_path / "mw2")
+    assert got.path.read_bytes() == CUBE_STL and seen["login"] == 1 and seen["refresh"] == 1
     await src.aclose()
 
 

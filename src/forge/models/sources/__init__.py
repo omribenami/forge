@@ -1,5 +1,6 @@
 """Model sources: search Printables / Thingiverse / MyMiniFactory / MakerWorld / NASA /
-Smithsonian and download from them (MakerWorld: search only) or from any URL (direct STL/3MF/OBJ, or a zip of them).
+Smithsonian and download from them (MakerWorld: with a Bambu account from the config) or from
+any URL (direct STL/3MF/OBJ, or a zip of them).
 
 `search()` queries the configured sources concurrently with a per-source timeout and never fails
 as a whole because one source failed; sources without credentials are skipped.

@@ -83,3 +83,8 @@ notify: []
 sources:                            # optional API keys for model sites (Printables needs none)
   thingiverse_token_file: ""
   myminifactory_key_file: ""
+  # MakerWorld gives its files only to signed-in members. With your Bambu/MakerWorld account
+  # Forge signs in by itself (api.bambulab.com) and downloads without a human in the loop.
+  makerworld_email: ""              # the account's e-mail
+  makerworld_password_file: ""      # e.g. /config/secrets/makerworld-password
+  makerworld_token_file: ""         # or skip signing in: a ready Bambu access token

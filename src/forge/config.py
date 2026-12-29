@@ -81,6 +81,9 @@ class NotifierConfig(BaseModel):
 class SourcesConfig(BaseModel):
     thingiverse_token_file: str = ""
     myminifactory_key_file: str = ""
+    makerworld_email: str = ""             # Bambu/MakerWorld account; Forge signs in to download its files
+    makerworld_password_file: str = ""     # file holding that account's password
+    makerworld_token_file: str = ""        # or a ready Bambu access token instead of signing in
 
 
 class Config(BaseModel):
