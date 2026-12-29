@@ -301,6 +301,7 @@ export class Workbench {
       const start = (test: Report['test'], id = '') => { this.test = { report: { test, done: false, id, value: 0 }, from: sim.time, deg: 0 }; };
       this.test = undefined;
       sim.gravity(this.g, 0);
+      this.next = 0;      // who holds on to what is news again
       if (a.do === 'reset') sim.reset();
       else if (a.do === 'drop') {
         sim.reset(a.mm);

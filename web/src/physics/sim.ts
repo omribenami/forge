@@ -604,6 +604,7 @@ export class Sim {
     const p = this.parts.get(id), b = p?.body;
     if (!p || !b?.held) return;
     const to = new THREE.Matrix4().compose(position.clone().divideScalar(10), quaternion, new V(1, 1, 1)).multiply(p.local.clone().invert());
+    if (!this.clinging) this.findClinging();
     b.start = to;      // a restart leaves it there
     // From far away, as after a drop test, it comes at once.
     if (tmp.a.setFromMatrixPosition(this.matrix(b)).distanceTo(tmp.b.setFromMatrixPosition(to)) > 300) { this.moving.delete(b); this.place(b, to); }
@@ -657,6 +658,17 @@ export class Sim {
       this.world.contactPair(a.rb.collider(i), b.rb.collider(k), (c) => { met ||= c.numContacts() > 0; });
     return met;
   }
+  /** What hangs on something held, the steel, soon after the start: a restart puts it back there, wherever that was carried. */
+  private clinging?: { to: Body; first: THREE.Matrix4; bodies: Body[] }[];
+  private findClinging(): void {
+    const taken = new Set<Body>();
+    this.clinging = this.bodies.filter((b) => b.held).map((to) => {
+      const bodies: Body[] = [], find = (at: Body) => { for (const b of this.bodies) if (b.rb.isDynamic() && !taken.has(b) && (at.chain?.includes(b) || this.meets(at, b))) { taken.add(b); bodies.push(b); find(b); } };
+      if (this.magnets.length) find(to);
+      return { to, first: to.start.clone(), bodies };
+    });
+  }
+
   /** Out of the way until the next reset. */
   banish(id: string): void {
     const b = this.parts.get(id)?.body;
@@ -672,6 +684,7 @@ export class Sim {
     for (const hand of [...this.palms.keys()]) this.hand(hand, null);
     this.tips.clear();
     this.leaving.clear();
+    this.freed.clear();
     this.pulled = null;
     this.handN = 0;
     this.knock = null;
@@ -680,7 +693,9 @@ export class Sim {
       if (b.debris) { for (const rb of b.debris) this.world.removeRigidBody(rb); b.debris = undefined; b.rb.setEnabled(true); }
       if (b.gears) b.gears.angle = b.gears.speed = 0;
       if (!b.held && b.rb.isFixed()) b.rb.setBodyType(this.R.RigidBodyType.Dynamic, true);
-      this.place(b, b.held ? b.start : new THREE.Matrix4().makeTranslation(0, 0, liftMm / 10).multiply(b.start));
+      const on = !liftMm && this.clinging?.find((c) => c.bodies.includes(b));
+      this.place(b, b.held ? b.start : on ? on.to.start.clone().multiply(on.first.clone().invert()).multiply(b.start)
+        : new THREE.Matrix4().makeTranslation(0, 0, liftMm / 10).multiply(b.start));
       b.rb.resetForces(true); b.rb.resetTorques(true);
       for (const p of b.parts) { p.hit = 0; p.pull.set(0, 0, 0); }
     }
@@ -1150,6 +1165,7 @@ export class Sim {
     this.moveHands();
     this.world.step();
     this.time += dt;
+    if (!this.clinging && this.time > 0.15) this.findClinging();
     this.bodies.forEach((b, i) => {
       if (!before[i] || b.rb.isFixed() || b.rb.isSleeping()) return;
       // Whatever the known forces do not explain came from a collision.

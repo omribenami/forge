@@ -242,6 +242,9 @@ try {
     for (let i = 1; i <= steps; i++) { turn.setFromAxisAngle(new T.Vector3(1, 0, 0), i / steps * Math.PI / 6); b.act({ do: 'plate', position: [60, 0, at[2] + 100], quaternion: turn.toArray() }); live(1 / 60, b); }
     live(1.5, b); const under = new T.Vector3(0, 0, -1).applyQuaternion(turn), off = here().sub(new T.Vector3(60, 0, at[2] + 100)).dot(under);
     near(off, 4.5, .03, 'on the leaning plate, mm'); assert.deepEqual(b.state()[0].on, ['steel']);
+    // A restart puts it back on the plate where that is now, not in the air where the plate used to be.
+    b.act({ do: 'reset' }); live(1.5, b);
+    near(here().sub(new T.Vector3(60, 0, at[2] + 100)).dot(under), 4.5, .03, 'after a restart, on the leaning plate, mm'); assert.deepEqual(b.state()[0].on, ['steel']);
     b.act({ do: 'reset' }); live(.5, b); assert(new T.Quaternion(...b.plate().quaternion).angleTo(turn) < 1e-3, 'it stays after a restart');
   }
   // An open hand pushes and carries, but never tosses or presses anything through the floor.
