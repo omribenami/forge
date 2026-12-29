@@ -1,13 +1,18 @@
 import * as T from 'three';
 import type { Content } from './content';
+import { Grasp, JOINTS, read, Skin, TIPS, type Contact, type Pose } from './grasp';
 import type { Stick } from './magnet';
 import type { Physics } from './physics';
-import { Grab, pick, pinched, type Grip, type Side, type Piece } from './manipulation';
+import { Grab, pick, pinched, Piece, type Grip, type Side } from './manipulation';
 
 const V = T.Vector3;
 const sides = ['left', 'right'] as const;
 /** Release faster than this and the part leaves the bench. */
 const THROW = 1.35;
+/** A ray that meets nothing: only what the hand itself reaches counts. */
+const NOWHERE = new T.Ray(new V(99, 99, 99), new V(1, 1, 1).normalize());
+/** The joints that are solid for physics: fingertips, the joints below them, and the palm. */
+const SOLID = [4, 3, 9, 8, 7, 14, 13, 12, 19, 18, 17, 24, 23, 22, 6, 11, 16, 21, 10, 15];
 
 export type Target = {
   point: T.Vector3;
@@ -23,6 +28,8 @@ export interface Host {
   measuring: boolean;
   /** The user's right, in bench axes, while they look at the open gallery. */
   browsing?: T.Vector3;
+  /** Nothing else shows the user's hands. */
+  virtual?: boolean;
   /** While it runs, hands push and pull instead of placing. */
   physics?: Physics;
   waved(side: number, speed: number): void;
@@ -52,6 +59,11 @@ class Hand {
   /** `p` in the bench frame, `w` on the same axes but fixed to the room (the bench may move). */
   trail: { t: number; p: T.Vector3; w: T.Vector3 }[] = [];
   palm?: { position: T.Vector3; since: number };
+  /** The whole hand around something. From then on the hand itself carries it, not the fingertips. */
+  readonly grasp = new Grasp();
+  rigid?: T.Vector3;
+  pose?: Pose;
+  readonly skin = new Skin();
   /** Waving: when the hand last moved fast sideways and which way, and the way it last scrolled. */
   fast = -1e9;
   stroke = 0;
@@ -86,7 +98,7 @@ export class Hands {
   get reach() { return sides.filter(s => this.pair[s].grab).map(s => this.pair[s].trail.at(-1)!.p); }
 
   constructor(private host: Host) {
-    for (const h of Object.values(this.pair)) this.nodes.add(h.ring, h.line);
+    for (const h of Object.values(this.pair)) this.nodes.add(h.ring, h.line, h.skin.root);
   }
 
   private begin(side: Side, grip: Grip) {
@@ -119,6 +131,20 @@ export class Hands {
     this.prime(hand.grab!);
   }
 
+  /** What a point of the hand touches: a part, or something with a handle. */
+  private feel(at: T.Vector3, reach: number): Contact | undefined {
+    let best: Contact | undefined;
+    for (const part of this.host.content.parts) {
+      if (!part.visible || part.box().distanceToPoint(at) > reach) continue;
+      const c = part.touch(at, reach);
+      if (c && (!best || c.distance < best.distance)) best = { part, ...c };
+    }
+    // Handles, miniatures and the steel are taken by the fist, which asks for a longer reach.
+    const t = !best && reach > .02 ? this.host.aim(NOWHERE, at) : undefined;
+    if (t && !t.press) best = { part: t, at: t.point, distance: 0, normal: new V(0, 1, 0) };
+    return best;
+  }
+
   private prime(grab: Grab) {
     if (!this.magnet || grab.hands.size > 1 || this.host.content.grip === 'All') return;
     const [moving] = this.sides(grab);
@@ -130,6 +156,8 @@ export class Hands {
     this.host.physics?.release(side);
     h.grab = undefined;
     h.down = false;
+    h.rigid = undefined;
+    h.grasp.kind = undefined;
     h.hover = undefined;
     h.drag = undefined;
     const { carry } = h;
@@ -195,7 +223,12 @@ export class Hands {
       if (!source || !index || !thumb || !wrist || frame.session.visibilityState !== 'visible') {
         this.release(side);
         hand.armed = false;
-        hand.palm = undefined;
+        hand.palm = hand.pose = undefined;
+        hand.grasp.reset();
+        hand.skin.show(undefined, [], 0, false);
+        this.host.physics?.hand(side);
+        this.host.physics?.touch(side, undefined, now);
+        for (const f of ['2', '3']) this.host.physics?.touch(side, undefined, now, f);
         continue;
       }
       this.tracked++;
@@ -203,8 +236,26 @@ export class Hands {
       const gap = point.distanceTo(thumb.position);
       // A hand that reappears already closed must open before it can click again.
       if (!pinched(gap, true)) hand.armed = true;
-      const down = hand.armed && pinched(gap, hand.down);
+      const radius: number[] = [], pose = hand.pose = read(JOINTS.map(name => {
+        const id = source.hand!.get(name), j = id && frame.getJointPose?.(id, space);
+        radius.push(j?.radius || .008);
+        return j ? new V().copy(j.transform.position).applyMatrix4(inverse) : undefined;
+      }), side);
+      const turned = new T.Quaternion().copy(wrist.orientation).premultiply(rotation);
+      let down = hand.armed && pinched(gap, hand.down && !hand.rigid), started: Contact | undefined;
       point.lerp(thumb.position, .5).applyMatrix4(inverse);
+      if (pose) {
+        const keep = (at: T.Vector3) => { hand.rigid = at.clone().sub(pose.palm).applyQuaternion(turned.clone().invert()); };
+        if (hand.down) {
+          if (!hand.grasp.kind && hand.grasp.adopt(pose)) keep(hand.trail.at(-1)?.p || point);
+          if (hand.rigid) down = hand.grasp.holding(pose) || down;
+        } else if (!loading && !hand.palm && !this.host.measuring) {
+          const hold = hand.grasp.closing(pose, now, (at, reach) => this.feel(at, reach));
+          // A pinch that comes at the same moment is part of the same grip.
+          if (hold) { started = hold.on; down = true; keep(hold.point); }
+        }
+        if (hand.rigid) point.copy(hand.rigid).applyQuaternion(turned).add(pose.palm);
+      }
       const previous = hand.trail.at(-1)?.w, room = point.clone().applyMatrix4(bench.matrixWorld).applyQuaternion(rotation);
       hand.trail.push({ t: now, p: point.clone(), w: room });
       while (now - hand.trail[0].t > 260) hand.trail.shift();
@@ -212,15 +263,17 @@ export class Hands {
       if (side === 'left') this.watchPalm(hand, eye, inverse, gap, now, joint);
       if (!down && !hand.palm && !hand.grab && !hand.carry && !hand.drag) this.watchWave(hand, now);
 
-      const grip = { point, wrist: new T.Quaternion().copy(wrist.orientation).premultiply(rotation) };
+      const grip = { point, wrist: turned };
       const aim = frame.getPose(source.targetRaySpace, space)?.transform;
-      const ray = aim ? new T.Ray(new V().copy(aim.position),
+      const ray = started ? NOWHERE : aim ? new T.Ray(new V().copy(aim.position),
         new V(0,0,-1).applyQuaternion(new T.Quaternion().copy(aim.orientation))).applyMatrix4(inverse)
         : new T.Ray(point, point.clone().sub(new V().copy(wrist.position).applyMatrix4(inverse)).normalize());
       const { physics } = this.host, free = !hand.palm && !hand.grab && !hand.drag && !hand.carry && !physics?.held(side);
-      const poking = free && !down && now - hand.fast > 200 && this.host.poke(side, tip);
-      const target = free && (!this.busy || !!physics) && !poking ? this.host.aim(ray, point) : undefined;
-      hand.hover = free && !loading && !target && !poking ? pick(content.parts, point, ray, hand.surface) : undefined;
+      const poking = free && !down && !(pose && Grasp.fist(pose)) && now - hand.fast > 200 && this.host.poke(side, tip);
+      const taken = started?.part instanceof Piece ? started.part : undefined;
+      const target = free && !taken && (!this.busy || !!physics) && !poking ? this.host.aim(ray, point) : undefined;
+      if (taken) hand.surface.copy(started!.at);
+      hand.hover = taken || (free && !loading && !target && !poking ? pick(content.parts, point, ray, hand.surface) : undefined);
 
       hand.ring.visible = !hand.palm;
       hand.ring.position.copy(target ? target.point : point);
@@ -236,7 +289,7 @@ export class Hands {
       if (down && !hand.down && !hand.palm) {
         if (target?.drag) hand.drag = target.drag;
         else if (target?.hold) { hand.carry = target; hand.holding.copy(point); target.hold(point, grip.wrist); }
-        else if (target) target.press?.();
+        else if (target) { if (!started) target.press?.(); }
         else if (!loading && !poking) this.begin(side, grip);
       } else if (!down && hand.down) this.release(side, true);
       else if (down) {
@@ -245,7 +298,14 @@ export class Hands {
         if (hand.carry) { hand.holding.copy(point); hand.carry.hold?.(point, grip.wrist); }
         if (hand.drag && previous) hand.drag(room.clone().sub(previous));
       }
-      physics?.touch(side, down || hand.palm || physics.held(side) ? undefined : tip, now);
+      const idle = !down && !hand.palm && !poking && !physics?.held(side);
+      physics?.touch(side, idle ? tip : undefined, now);
+      if (pose) {
+        for (const f of [2, 3]) physics?.touch(side, idle ? pose.joints[TIPS[f]] : undefined, now, String(f));
+      }
+      physics?.hand(side, idle && pose ? SOLID.map(i => pose.joints[i]) : undefined, SOLID.map(i => T.MathUtils.clamp(radius[i], .006, .014)));
+      const busy = down && !!(hand.grab || hand.carry || physics?.held(side));
+      hand.skin.show(pose, radius, this.host.virtual ? .55 : busy || physics?.felt[side] || (hand.hover && hand.surface.distanceTo(point) < .06) ? .3 : .12, busy);
       hand.down = down;
     }
     this.host.physics?.flush();
@@ -289,7 +349,8 @@ export class Hands {
     const [w, i, p, m] = (['wrist', 'index-finger-metacarpal', 'pinky-finger-phalanx-proximal', 'middle-finger-phalanx-proximal'] as XRHandJoint[])
       .map(name => joint(name)).map(t => t && new V().copy(t.position).applyMatrix4(inverse));
     let open = false;
-    if (w && i && p && m && !hand.grab && !hand.drag && !hand.carry) {
+    // What lies in the hand is looked at too: that is no call for the dial.
+    if (w && i && p && m && !this.host.physics?.held('left') && (hand.palm || !this.host.physics?.felt.left) && !hand.grab && !hand.drag && !hand.carry) {
       const normal = p.clone().sub(w).cross(i.clone().sub(w));      // out of a left palm
       const at = m.clone().lerp(w, .35), look = eye.clone().sub(at).normalize();
       // Entering takes a deliberate turn. Leaving tolerates some wobble.
@@ -303,6 +364,7 @@ export class Hands {
     for (const h of Object.values(this.pair)) {
       h.ring.geometry.dispose(); h.line.geometry.dispose();
       h.ring.material.dispose(); h.line.material.dispose();
+      h.skin.dispose();
     }
   }
 }

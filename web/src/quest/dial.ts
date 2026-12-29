@@ -21,6 +21,7 @@ const icons = {
   test: 'M12 14l4-5M4 18a9 9 0 1 1 16 0zM12 5v2M5.5 12l1.5 1M18.5 12L17 13', material: 'M12 3l8 4-8 4-8-4zM4 7v10l8 4 8-4V7M12 11v10M4 12l8 4 8-4',
   drop: 'M8 3h8v7H8zM12 12v4M10 14l2 2 2-2M4 20h16', pull: 'M7 14h10v7H7zM12 12V3M8 7l4-4 4 4', tilt: 'M4 20h16L4 11zM11 9l5 3 2-4-5-3z', slow: 'M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18M12 7v5l4 2',
   joint: 'M10 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0M3 9h6v6H3zM15.5 10l5-4M15 14l5 4', gravity: 'M12 3v12M7 10l5 5 5-5M4 20h16',
+  print: 'M4 4h16v4H4zM12 8v4M9.500 12h5L12 15zM8 19h8v-2H8zM3 21h18',
   minus: 'M5 12h14', plus: 'M5 12h14M12 5v14',
 };
 const paths = new Map<string, Path2D>();

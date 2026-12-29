@@ -95,27 +95,70 @@ function freedoms(points: Touch[]) {
   return { c, size, free: eigen(m).filter((e) => e.value < 0.012).map(({ vector: x }) => ({ r: new V(x[0], x[1], x[2]).divideScalar(size), t: new V(x[3], x[4], x[5]), turn: Math.hypot(x[0], x[1], x[2]) })) };
 }
 
+/** Trying turns takes time. When this much of it is gone, ms, what was not tried counts as free. */
+const PATIENCE = 6000;
+/** Points spread evenly over a surface. */
+function spread(vertices: Float32Array, ix: Uint32Array, count: number): THREE.Vector3[] {
+  const [p, q, r] = [new V(), new V(), new V()], areas = new Float64Array(ix.length / 3), out: THREE.Vector3[] = [];
+  let total = 0, owed = 0;
+  const corner = (i: number) => { p.fromArray(vertices, ix[i * 3] * 3); q.fromArray(vertices, ix[i * 3 + 1] * 3).sub(p); r.fromArray(vertices, ix[i * 3 + 2] * 3).sub(p); };
+  for (let i = 0; i < areas.length; i++) { corner(i); total += areas[i] = q.clone().cross(r).length(); }
+  for (let i = 0; i < areas.length; i++) {
+    owed += areas[i] * count / total;
+    if (owed < 1) continue;
+    corner(i);
+    for (let k = 0; owed >= 1; k++, owed--) {
+      let u = (0.5 + k * 0.7548777) % 1, w = (0.5 + k * 0.5698403) % 1;
+      if (u + w > 1) { u = 1 - u; w = 1 - w; }
+      out.push(p.clone().addScaledVector(q, u).addScaledVector(r, w));
+    }
+  }
+  return out;
+}
+type Hits = (move: THREE.Matrix4) => boolean;
+/** Do two shapes cross when one is moved? Dense meshes are compared at points of their surfaces: every pair of
+ * triangles takes minutes, and a crossing smaller than the spacing of the points is no reason for a joint to stop. */
+function crossing(a: Float32Array, ia: Uint32Array, b: Float32Array, ib: Uint32Array): Hits {
+  const still = new MeshBVH(geometry(a, ia.slice())), moving = geometry(b, ib.slice()), tree = moving.boundsTree = new MeshBVH(moving);
+  const exact: Hits = (m) => still.intersectsGeometry(moving, m);
+  if (ia.length + ib.length < 3 * 6000) return exact;
+  const REACH = 1, at = new V(), [p, q, r] = [new V(), new V(), new V()], hit = { point: new V(), distance: 0, faceIndex: 0 };
+  const inside = (t: MeshBVH) => {
+    const { index, attributes: { position } } = t.geometry, box = t.getBoundingBox(new THREE.Box3());
+    return (x: THREE.Vector3, m: THREE.Matrix4) => {
+      if (!box.containsPoint(at.copy(x).applyMatrix4(m)) || !t.closestPointToPoint(at, hit, 0, REACH) || hit.distance < 0.03) return false;
+      const f = hit.faceIndex * 3;
+      p.fromBufferAttribute(position, index!.getX(f)); q.fromBufferAttribute(position, index!.getX(f + 1)).sub(p); r.fromBufferAttribute(position, index!.getX(f + 2)).sub(p);
+      return at.sub(hit.point).dot(q.cross(r).normalize()) < -0.7 * hit.distance;
+    };
+  };
+  const inA = inside(still), inB = inside(tree), own = spread(a, ia, 1200), other = spread(b, ib, 1200);
+  // Faces inside a wall make a point look wrong where it is not: only the triangles can say that they cross. They
+  // are quick to find a crossing and slow to find none, and that part the points take over.
+  return (m) => { const back = m.clone().invert(); return (other.some((x) => inA(x, m)) || own.some((x) => inB(x, back))) && exact(m); };
+}
 /** How far b swings before the shapes around the joint meet. */
-function sweep(still: MeshBVH, moving: THREE.BufferGeometry, move: (x: number) => THREE.Matrix4, step: number, most: number): [number, number] {
+function sweep(hits: Hits, move: (x: number) => THREE.Matrix4, step: number, most: number, spent: { ms: number }): [number, number] {
+  const start = performance.now();
   const go = (sign: number) => {
     let x = 0;
     // Big strides, then a small one where it stopped.
-    for (const s of [step * 4, step]) while (x + s <= most + 1e-6 && !still.intersectsGeometry(moving, move(sign * (x + s)))) x += s;
+    for (const s of [step * 4, step]) while (x + s <= most + 1e-6 && (spent.ms + performance.now() - start > PATIENCE || !hits(move(sign * (x + s))))) x += s;
     return sign * x;
   };
-  return [go(-1), go(1)];
+  const limits: [number, number] = [go(-1), go(1)];
+  spent.ms += performance.now() - start;
+  return limits;
 }
 
 export function joints(parts: Solid[]): Joint[] {
-  const boxes = parts.map((p) => new THREE.Box3().setFromArray(p.vertices)), found: Joint[] = [];
+  const boxes = parts.map((p) => new THREE.Box3().setFromArray(p.vertices)), found: Joint[] = [], spent = { ms: 0 };
   for (let a = 0; a < parts.length; a++) for (let b = a + 1; b < parts.length; b++) {
     const box = boxes[a].clone().expandByScalar(LOOSE).intersect(boxes[b].clone().expandByScalar(LOOSE));
     if (box.isEmpty()) continue;
     const ia = near(parts[a], box), ib = near(parts[b], box);
     if (!ia.length || !ib.length) continue;
-    const own = geometry(parts[b].vertices, ib.slice());
-    own.boundsTree = new MeshBVH(own);
-    if (new MeshBVH(geometry(parts[a].vertices, ia.slice())).intersectsGeometry(own, new THREE.Matrix4())) {
+    if (crossing(parts[a].vertices, ia, parts[b].vertices, ib)(new THREE.Matrix4())) {
       found.push({ a, b, kind: 'fixed', at: box.getCenter(new V()), axis: new V(0, 0, 1) });
       continue;
     }
@@ -124,13 +167,12 @@ export function joints(parts: Solid[]): Joint[] {
     const { c, free } = freedoms(points), close = points.map((x) => x.gap).sort((x, y) => x - y)[Math.floor(points.length * 0.1)];
     const span = new THREE.Box3().setFromPoints(points.map((x) => x.p)), around = span.clone().expandByScalar(span.getSize(new V()).length() * 0.35 + 1);
     const base: Joint = { a, b, kind: 'fixed', at: c, axis: new V(0, 0, 1) };
-    const still = new MeshBVH(geometry(parts[a].vertices, near(parts[a], around))), rest = near(parts[b], around), moving = geometry(parts[b].vertices, rest);
-    moving.boundsTree = new MeshBVH(moving);
     if (close < TIGHT) { found.push(base); continue; }
+    const hits = crossing(parts[a].vertices, near(parts[a], around), parts[b].vertices, near(parts[b], around));
     const about = (at: THREE.Vector3, axis: THREE.Vector3) => (x: number) => new THREE.Matrix4().makeTranslation(at.x, at.y, at.z)
       .multiply(new THREE.Matrix4().makeRotationAxis(axis, x)).multiply(new THREE.Matrix4().makeTranslation(-at.x, -at.y, -at.z));
     const hinge = (at: THREE.Vector3, axis: THREE.Vector3): Joint => {
-      const limits = sweep(still, moving, about(at, axis), Math.PI / 45, Math.PI);
+      const limits = sweep(hits, about(at, axis), Math.PI / 45, Math.PI, spent);
       return { ...base, kind: 'hinge', at, axis, limits: limits[1] - limits[0] > 6.2 ? undefined : limits };
     };
     const turns = free.filter((f) => f.turn > 0.35), pivot = (f: { r: THREE.Vector3; t: THREE.Vector3 }) => c.clone().add(f.r.clone().cross(f.t).divideScalar(f.r.lengthSq()));
@@ -149,7 +191,7 @@ export function joints(parts: Solid[]): Joint[] {
       if (axis.length() < 0.5) axis.set(0, 0, 1);
       axis.normalize();
       const side = new V(Math.abs(axis.x) < 0.8 ? 1 : 0, Math.abs(axis.x) < 0.8 ? 0 : 1, 0).cross(axis).normalize(), up = side.clone().cross(axis);
-      const most = Math.min(...[side, up].flatMap((way) => sweep(still, moving, about(at, way), Math.PI / 45, Math.PI / 2).map(Math.abs)));
+      const most = Math.min(...[side, up].flatMap((way) => sweep(hits, about(at, way), Math.PI / 45, Math.PI / 2, spent).map(Math.abs)));
       found.push({ ...base, kind: 'ball', at, axis, limits: [0, most] });
     } else if (free.length > 2) continue;       // flat faces lying on each other: two separate things
     else if (turns.length) {
@@ -157,7 +199,7 @@ export function joints(parts: Solid[]): Joint[] {
       found.push(hinge(pivot(f), f.r.clone().normalize()));
     } else if (free.length) {
       const axis = free[0].t.clone().normalize(), long = span.getSize(new V()).length();
-      found.push({ ...base, kind: 'slide', axis, limits: sweep(still, moving, (x) => new THREE.Matrix4().makeTranslation(axis.x * x, axis.y * x, axis.z * x), long / 40, long) });
+      found.push({ ...base, kind: 'slide', axis, limits: sweep(hits, (x) => new THREE.Matrix4().makeTranslation(axis.x * x, axis.y * x, axis.z * x), long / 40, long, spent) });
     } else {
       // Rattling hooks and loops, as in articulated animals: they swing about whichever axis gives most room.
       const best = [new V(0, 0, 1), new V(0, 1, 0), new V(1, 0, 0)].map((axis) => hinge(c, axis))

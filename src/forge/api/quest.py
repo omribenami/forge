@@ -145,7 +145,10 @@ ACTIONS = {
     "add": "bring a library model onto the bench; model = its name",
     "model": "show one model alone; model = its name", "playground": "the assembly space with several models",
     "plate": "put the model on the printer's build plate, as a view: this prints nothing",
-    "sliced": "the sliced toolpath", "layer": "show slice layer number index", "live": "the running print",
+    "slice": "slice a model for printing, on the server, and show the result here, layer by layer. Without part or model it is the one they mean. value = what they asked for, any of: supports, no supports, brim, "
+             "no brim, largest (as big as fits the printer), as shown (its size on the bench), 0.2 mm (layer height), infill 20. What is not said stays as in the print menu (at first no supports, no brim). It prints nothing and needs no approval: just do it",
+    "print_menu": "open the print menu in front of the user for the slice that is shown. You cannot start a print: they press Start print twice themselves. Tell them that",
+    "sliced": "the sliced toolpath of a model, sliced first if it never was", "layer": "show slice layer number index", "live": "the running print",
     "select": "choose a part", "isolate": "show only this part", "show_all": "show every part again",
     "move": "move a part by delta_mm", "rotate": "turn a part by rotation", "scale": "resize a part by factor",
     "put": "place a part against another: part, to, side", "duplicate": "copy a part",
@@ -165,6 +168,7 @@ ACTIONS = {
                    "or what a part is made of: pla, petg, abs, tpu, rubber, wood, steel, ferrite, n35, n42, n52",
     "surface": "the work surface (table, bench, desk) with a scale under the models; value = 120 x 60 cm or 48 x 24 in (its size), height 75 cm (above the floor), up 5 cm, down 5 cm, larger, smaller, "
                "recommended (the best size and height for this room), lock (fix it in place), unlock, cm, inches (its scale), or empty to hear its size and the recommended one. Locked, it must be unlocked before it changes; do that when they ask for a change",
+    "note": "write something down in Forge's log for later: a complaint, a fault, an idea. value = what they said, in their words. Whenever they ask to log, note or report something about the workshop; never say it is noted without this",
     "physics_off": "stop it, everything returns to its place",
     "grab": "what a hand picks up; value = part, model, group or all",
     "zoom": "show everything larger or smaller by factor; no part changes size", "actual": "true size, real size, original size, life-size: everything as large as the real thing, and any resized part back to its design size",
@@ -182,7 +186,7 @@ PARAMETERS = {
         "to": {"type": "string", "description": "put, gap: the other part, by id or name"},
         "side": {"type": "string", "enum": list(SIDES), "description": "put: where on the other part, as the user sees it"},
         "model": {"type": "string", "description": "A library model, by name or id"},
-        "value": {"type": "string", "description": "style, grab, physics_try, surface"},
+        "value": {"type": "string", "description": "style, grab, physics_try, surface, note, slice"},
         "delta_mm": {"type": "array", "items": {"type": "number"}, "description": "move: [right, away from the user, up]"},
         "rotation": {"type": "array", "items": {"type": "number"},
                      "description": "rotate: degrees about [right, away, up]; up turns it like a turntable"},
@@ -205,8 +209,10 @@ INSTRUCTIONS = """Around them float 3D models at a workbench. They hold parts wi
   If the measurements and the user disagree, say what was measured and between which parts.
 - Do it, then say in a few words what changed. Do not announce it first, do not ask permission for anything undo can take back.
   Do several actions one after the other when the request needs them. Use the result: if it says it did not work, say so.
-- Printing is different: slicing and starting, pausing or cancelling a print go through the forge tool with its own checks and
-  the user's explicit yes. Making or changing a model is the forge tool too; then `add` brings the result here.
+- To print something: `slice`, then `print_menu`. Both are here, never the forge tool or its projection stages, and there are no approval
+  ids. Slicing takes from seconds to minutes; it is done only when the workshop says so and the layers are in view. A print starts
+  when the user presses Start print twice, not by your word: never say that it was started. Pausing or cancelling a running print
+  goes through the forge tool with its own checks and the user's explicit yes. Making or changing a model is the forge tool too; then `add` brings the result here.
 - "Our library", "the one we have", "my" model is the library: gallery_find shows it, `add` brings it, by a few words of its name.
   Never search the internet for those.
 - A steel or iron plate, sheet or surface to try magnets on is part of physics, not a model: `physics_try` with steel below, steel
@@ -238,7 +244,7 @@ class Command(BaseModel):
     to: str = Field(default="", max_length=240)
     side: Literal[SIDES] | None = None
     model: str = Field(default="", max_length=200)
-    value: str = Field(default="", max_length=40)
+    value: str = Field(default="", max_length=600)
     question: str = Field(default="", max_length=600)
     query: str = Field(default="", max_length=200)
     by: int | None = Field(default=None, ge=-200, le=200)
@@ -398,6 +404,26 @@ class WakeReport(BaseModel):
 @router.post("/wake/report", status_code=204)
 async def wake_report(body: WakeReport):
     log.info("headset wake word: %s", body.model_dump(exclude_defaults=True))
+
+
+class Note(BaseModel):
+    text: str = Field(min_length=1, max_length=600)
+    state: str = Field(default="", max_length=1500)
+    by: Literal["user", "workshop"] = "user"
+
+
+@router.post("/note", status_code=204)
+async def note(request: Request, body: Note):
+    """Something to look into later, said by the user or noticed by the workshop. It outlives the server's own log."""
+    log.info("headset note (%s): %s | %s", body.by, body.text, body.state)
+    path = services(request).config.data / "state" / "quest-notes.jsonl"
+    line = json.dumps({"at": time.time(), **body.model_dump()}, ensure_ascii=False)
+
+    def write():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    await asyncio.to_thread(write)
 
 
 @router.get("/wake/{name}.onnx")

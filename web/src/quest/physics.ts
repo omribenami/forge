@@ -34,7 +34,7 @@ export class Physics {
   private decor: T.Object3D[] = [];
   private acts: Act[] = [];
   private holds = new Map<Side, { rig: Rig; piece: Piece; offset: T.Vector3 }>();
-  private tips = new Map<Side, number>();
+  private tips = new Map<string, number>();
   /** design millimetres to bench metres */
   private readonly k: number;
   built?: Built;
@@ -43,6 +43,11 @@ export class Physics {
   onfeel?: (f: Feel) => void;
   onready?: () => void;
   onreport?: (r: Report) => void;
+  /** Being prepared since then, and what is being read at the moment. */
+  readonly since = performance.now();
+  doing = '';
+  /** Joints of each open hand that feel something. */
+  felt = { left: 0, right: 0 };
   pace = 1;
   private clamped = new Set<Piece>();
   private marks = new Map<Piece, T.Object3D>();
@@ -100,9 +105,11 @@ export class Physics {
     worker.onmessage = ({ data }: MessageEvent<News>) => {
       if (data.run !== this.run || this.over) return;      // news still on its way when it ended
       if ('error' in data) { retire(); this.onerror?.(data.error); }
-      else if ('built' in data) this.show(data.built);
+      else if ('doing' in data) this.doing = content.owners.get(data.doing)?.title || '';
+      else if ('built' in data) { for (const shape of sent) read.add(shape); this.show(data.built); }
       else {
         this.handN = data.handN;
+        this.felt = data.felt;
         this.follow(data.state);
         // Seen where the simulation has it, with what clings to it, a little behind a fast hand.
         if (data.plate && this.plate?.visible) { this.plate.position.copy(this.into(data.plate.position)); this.plate.quaternion.copy(this.intoTurn(data.plate.quaternion)); }
@@ -114,7 +121,6 @@ export class Physics {
       }
     };
     worker.onerror = (e) => { retire(); this.onerror?.(e.message || 'Physics could not start'); };
-    for (const shape of sent) read.add(shape);
     const order: Order = { run: this.run, forget: full, setup: { things, magnets: world.magnets, gravity: world.gravity, moving: world.moving, plate: world.plate, floor: world.floor, surface: DESK_Y / this.k, place: this.placed(),
       ground: kept && (kept.ground * content.view.scale.y + content.view.position.y) / this.k } };
     worker.postMessage(order, things.flatMap((t) => t.solids.flatMap((s) => [s.vertices.buffer, s.indices.buffer])) as Transferable[]);
@@ -275,17 +281,24 @@ export class Physics {
   }
   release(side: Side) { if (this.holds.delete(side)) this.acts.push({ do: 'release', hand: side }); }
   /** An open hand brushes past: its fingertip can flick a gear. */
-  touch(side: Side, tip: T.Vector3 | undefined, now: number) {
-    const was = this.tips.get(side);
-    if (!tip) { if (was !== undefined) { this.tips.delete(side); this.acts.push({ do: 'touch', hand: side, point: null, seconds: 0 }); } return; }
-    this.tips.set(side, now);
-    this.acts.push({ do: 'touch', hand: side, point: this.out(tip).toArray(), seconds: was === undefined ? 1 / 72 : (now - was) / 1000 });
+  touch(side: Side, tip: T.Vector3 | undefined, now: number, finger = '') {
+    const hand = side + finger, was = this.tips.get(hand);
+    if (!tip) { if (was !== undefined) { this.tips.delete(hand); this.acts.push({ do: 'touch', hand, point: null, seconds: 0 }); } return; }
+    this.tips.set(hand, now);
+    this.acts.push({ do: 'touch', hand, point: this.out(tip).toArray(), seconds: was === undefined ? 1 / 72 : (now - was) / 1000 });
   }
+  /** The open hand itself, solid. Undefined when it is busy or gone. */
+  hand(side: Side, joints?: T.Vector3[], radius?: number[]) {
+    if (!joints && !this.open.has(side)) return;
+    if (joints) this.open.add(side); else { this.open.delete(side); this.felt[side] = 0; }
+    this.acts.push({ do: 'hand', hand: side, balls: joints ? joints.flatMap((p, i) => [...this.out(p).toArray(), radius![i] / this.k]) : null });
+  }
+  private open = new Set<Side>();
   held(side: Side) { return this.holds.get(side)?.piece; }
   /** Once a frame, after the hands. */
   flush() {
     // What is asked for while the models are being prepared waits for them.
-    if (!this.ready) { this.acts = this.acts.filter((a) => a.do !== 'touch'); return; }
+    if (!this.ready) { this.acts = this.acts.filter((a) => a.do !== 'touch' && a.do !== 'hand'); return; }
     if (this.acts.length) worker?.postMessage({ run: this.run, act: this.acts } satisfies Order);
     this.acts = [];
   }
@@ -362,7 +375,7 @@ export class Physics {
   get spinning() { return this.rigs.some((r) => Math.abs(r.seen?.rpm || 0) > 3); }
   /** In words, for Omarchy: what everything is made of, and what holds, is clamped or came apart. */
   summary(): string {
-    if (!this.ready) return 'Physics is being prepared.';
+    if (!this.ready) return `Physics is NOT on yet: it is still being prepared, for ${Math.round((performance.now() - this.since) / 1000)} s now${this.doing ? `, reading "${this.doing}"` : ''}. Things have no weight until it is ready.`;
     const { built, world } = this, title = (r: Rig) => this.content.owners.get(r.id)?.title || r.id;
     return 'Physics is on. ' + this.rigs.map((r) => {
       const n = built!.magnets.filter((m) => m.id === r.id).length, clamped = [...this.clamped].filter((p) => r.pieces.includes(p)), [middle, ...rest] = r.gears.map((i) => r.pieces[i]);
@@ -386,9 +399,10 @@ export class Physics {
   }
 
   /** Everything back where it was before. */
-  dispose() {
+  dispose(abandon = false) {
     this.over = true;
-    worker?.postMessage({ run: this.run, stop: true } satisfies Order);
+    // Ended while it was being prepared: nobody waits for that any more.
+    if (!this.ready && abandon) retire(); else worker?.postMessage({ run: this.run, stop: true } satisfies Order);
     for (const [p, at, turn, scale] of this.poses) { p.position.copy(at); p.quaternion.copy(turn); p.scale.copy(scale); }
     for (const o of this.decor) {
       o.removeFromParent();

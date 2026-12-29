@@ -26,7 +26,9 @@ _STATUS = re.compile(r"^\s*(\d{1,3})\s*=>\s*(.+?)\s*$")
 _PATH = re.compile(r"\s*(?:to\s+)?/\S+")
 _ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 TIMEOUT_S = 30 * 60
-OVERRIDE_KEYS = {"layer_height", "infill_percent", "supports", "brim", "nozzle_temp", "bed_temp"}
+OVERRIDE_KEYS = {"layer_height", "infill_percent", "supports", "brim", "nozzle_temp", "bed_temp", "scale"}
+MARGIN_MM = 5         # kept free around a model scaled to fill the bed, besides the brim
+BRIM_MM = 5
 
 
 class SlicerError(UpstreamError):
@@ -87,12 +89,16 @@ def override_args(overrides: dict | None) -> tuple[list[str], dict]:
         settings["supports"] = on
     if "brim" in o:
         on = bool(o["brim"])
-        args += ["--brim-width", "5" if on else "0"]
+        args += ["--brim-width", str(BRIM_MM) if on else "0"]
         settings["brim"] = on
     if "nozzle_temp" in o:
         v = num("nozzle_temp", 150, 320)
         args += ["--temperature", f"{v:g}", "--first-layer-temperature", f"{v:g}"]
         settings["nozzle_temp"] = v
+    if "scale" in o and o["scale"] != "fit":      # "fit" becomes a number once the size is known
+        v = num("scale", 0.01, 100)
+        args += ["--scale", f"{v:.5g}"]
+        settings["scale"] = v
     if "bed_temp" in o:
         v = num("bed_temp", 0, 130)
         args += ["--bed-temperature", f"{v:g}", "--first-layer-bed-temperature", f"{v:g}"]
@@ -186,6 +192,12 @@ class Slicer:
                *args, "--center", f"{cx:g},{cy:g}", "--output", str(out), str(stl)]
         return cmd, settings
 
+    def fill_scale(self, size: list[float], brim: bool) -> float:
+        """How much larger (or smaller) a model of this size becomes when it fills the printer's volume as it lies."""
+        bed, edge = self.config.printer.bed, 2 * (MARGIN_MM + (BRIM_MM if brim else 0))
+        room = (bed.x - edge, bed.y - edge, bed.z - MARGIN_MM)
+        return int(min(r / max(s, 1e-3) for r, s in zip(room, size)) * 1000) / 1000
+
     def _publish(self, type: str, data) -> None:
         if self.bus is not None:
             self.bus.publish(type, data)
@@ -246,6 +258,9 @@ class Slicer:
             out = Path(tmp) / "out.gcode"
             bodies = await asyncio.to_thread(library.plate_bodies, model_id)
             await asyncio.to_thread(meshmod.export_stl, bodies, stl)
+            if (overrides or {}).get("scale") == "fit":
+                size = [float(v) for v in (await asyncio.to_thread(meshmod.combined, bodies)).extents]
+                overrides = {**overrides, "scale": self.fill_scale(size, bool(overrides.get("brim")))}
             cmd, settings = self.build_command(stl, out, ppath, overrides)
             log.info("slicing %s: %s", model_id, " ".join(cmd))
             self._progress(model_id, 0.05, "slicing")

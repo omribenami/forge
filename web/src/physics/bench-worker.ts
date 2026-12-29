@@ -5,7 +5,7 @@ import { forget, Workbench, type Act, type Built, type Report, type Setup, type 
 
 /** `run` counts the runs, so that news of an earlier one is not mistaken for this one's. */
 export type Order = { run: number } & ({ setup: Setup; forget?: boolean } | { act: Act[] } | { stop: true });
-export type News = { run: number } & ({ built: Built } | { state: State[]; plate?: { position: number[]; quaternion: Turn }; handN: number; report?: Report; knock?: { id: string; joules: number } | null } | { error: string });
+export type News = { run: number } & ({ built: Built } | { /** being prepared: this thing, now */ doing: string } | { state: State[]; plate?: { position: number[]; quaternion: Turn }; handN: number; felt: { left: number; right: number }; report?: Report; knock?: { id: string; joules: number } | null } | { error: string });
 const post = (news: News) => (self as unknown as Worker).postMessage(news);
 let bench: Workbench | undefined, last = 0, run = 0, timer = 0;
 
@@ -14,11 +14,12 @@ const tick = () => {
   const now = performance.now();
   bench!.run((now - last) / 1000);
   last = now;
-  post({ run, state: bench!.state(), plate: bench!.plate(), handN: bench!.handN, report: bench!.report, knock: bench!.knock() });
+  post({ run, state: bench!.state(), plate: bench!.plate(), handN: bench!.handN, felt: { left: bench!.felt('left'), right: bench!.felt('right') }, report: bench!.report, knock: bench!.knock() });
 };
 /** One order after the other: preparing the engine takes a moment the first time. */
-let queue = Promise.resolve();
+let queue = Promise.resolve(), latest = 0;
 self.onmessage = ({ data }: MessageEvent<Order>) => {
+  if ('setup' in data) latest = data.run;
   queue = queue.then(async () => {
     try {
       if ('act' in data) { if (data.run === run) for (const a of data.act) bench?.act(a); return; }
@@ -27,7 +28,10 @@ self.onmessage = ({ data }: MessageEvent<Order>) => {
       run = data.run;
       if (data.forget) forget();
       await RAPIER.init();
-      bench = new Workbench(RAPIER, data.setup);
+      // Orders that came in meanwhile are read first: a scene that has changed again is not worth preparing.
+      await new Promise((done) => setTimeout(done));
+      if (data.run !== latest) return;
+      bench = new Workbench(RAPIER, data.setup, (doing) => post({ run: data.run, doing }));
       post({ run, built: bench.built });
       last = performance.now();
       timer = self.setInterval(() => { try { tick(); } catch (e) { clearInterval(timer); bench = undefined; post({ run, error: String(e) }); } }, 8);

@@ -15,9 +15,31 @@ try {
     return pieces[crossing(pairs.map(q => ({ a: all.find(s => s.mesh.geometry.uuid === q.a).tree, b: q.shapes[1], tag: q.tag, relative: new T.Matrix4().fromArray(q.relative) })))];
   };
   const V = T.Vector3, Q = T.Quaternion;
+  const near3 = (t, d, y) => assert(Math.abs(t.distance - d) < 1e-5 && Math.abs(t.normal.y - y) < 1e-5, JSON.stringify(t));
   const part = (id, x, geo = new T.BoxGeometry(30,30,30)) =>
     new Piece(id, id, '#00aaff').build([new T.Mesh(geo)], new T.Matrix4().makeTranslation(x,0,0));
   const a = part('a', 100), b = part('b', 140), c = part('c', 176);
+  // Whole hands: a fist and a grasp from two sides take hold, opening lets go, and nothing happens in empty air.
+  {
+    const { Grasp, JOINTS, read } = await server.ssrLoadModule('/src/quest/grasp.ts'), { handPose } = await import('./pose.mjs');
+    const hand = (o) => { const j = handPose(o); return read(JOINTS.map((n) => new V(...j[n])), 'right'); };
+    const flat = hand({ at: [0, 0, 0] }); assert(flat.out.y < -.99 && flat.straight.every((s) => s > .99)); assert(Grasp.fist(hand({ at: [0, 0, 0], curl: 1 })));
+    assert.equal(read(JOINTS.map(() => new V()), 'right'), undefined, 'no usable tracking');
+    assert(hand({ at: [0, 0, 0], up: true }).out.y > .99, 'palm up');
+    const cube = part('cube', 0), feel = (p, reach) => { const t = cube.touch(p, reach); return t && { part: cube, ...t }; };
+    near3(cube.touch(new V(0, .02, 0), .01), .005, 1); near3(cube.touch(new V(0, .013, 0), .01), -.002, 1); assert.equal(cube.touch(new V(0, .04, 0), .01), undefined);
+    const play = (poses, sense = feel) => { const g = new Grasp(); let t = 1000, hold; for (const o of poses) { hold ||= g.closing(hand(o), t += 40, sense); if (hold) break; } return { g, hold }; };
+    const steps = (from, to, more, key) => Array.from({ length: 9 }, (_, i) => ({ ...more, [key]: from + (to - from) * i / 8 }));
+    const fist = play(steps(0, 1, { at: [0, .045, 0] }, 'curl')); assert.equal(fist.hold?.kind, 'fist'); assert.equal(fist.hold.on.part, cube);
+    assert.equal(play(steps(0, 1, { at: [0, .3, 0] }, 'curl')).hold, undefined, 'a fist in the air');
+    assert.equal(play(steps(1, 1, { at: [0, .045, 0] }, 'curl')).hold, undefined, 'a fist that comes along closed');
+    assert(fist.g.holding(hand({ at: [0, .5, 0], curl: .95 })), 'carried'); assert(!fist.g.holding(hand({ at: [0, .5, 0], curl: .1 })), 'opened');
+    // Fingers above, thumb below: they stop at the surface, 30 mm apart.
+    const about = { at: [0, .019, .118], curl: 0 }, span = play(steps(.07, .036, about, 'gap')); assert.equal(span.hold?.kind, 'span');
+    assert(span.g.holding(hand({ ...about, gap: .035 }))); assert(span.g.holding(hand({ ...about, gap: .045 }))); assert(!span.g.holding(hand({ ...about, gap: .06 })));
+    assert.equal(play(steps(.036, .036, about, 'gap')).hold, undefined, 'fingers that only rest on it');
+    assert.equal(play(steps(.09, .06, about, 'gap')).hold, undefined, 'only one side touched');
+  }
   // The work surface: what is recommended for a person and a room.
   {
     const { advise, readRoom } = await server.ssrLoadModule('/src/quest/room.ts'), at = (x, z) => new T.Vector2(x, z), near = (a, b, e = .011) => assert(Math.abs(a - b) < e, `${a} is not ${b}`);

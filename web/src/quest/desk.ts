@@ -179,6 +179,18 @@ export class Desk {
       return { point: world, hold: this.held(g) };
     }
   }
+  /** A fingertip pressing a button of the card. True while it is at the card. */
+  poke(side: string, tip: T.Vector3) {
+    const card = this.locked ? this.key : this.card, out = new V(0, 0, 1).applyQuaternion(card.plane.quaternion);
+    const p = this.on(card, new T.Ray(tip.clone().addScaledVector(out, .2), out.clone().negate())), high = p ? tip.clone().sub(p.at).dot(out) : 1, was = this.fingers.get(side) ?? 1;
+    this.fingers.set(side, high);
+    if (!p || high > .05 || high < -.05) return false;
+    const b = this.locked ? { label: 'UNLOCK', act: () => this.host.lock(false) } : p.y > 210 && p.y < 370 ? this.buttons.find(q => p.x > q.x && p.x < q.x + q.w) : undefined;
+    this.hot = b ? b.label : '';
+    if (b && was > .004 && was < .2 && high <= .004) b.act();
+    return true;
+  }
+  private fingers = new Map<string, number>();
   private on(card: Card, ray: T.Ray) {
     card.plane.updateMatrix();
     const m = this.root.matrix.compose(this.root.position, this.root.quaternion, this.root.scale).clone().multiply(card.plane.matrix), q = ray.clone().applyMatrix4(m.clone().invert());

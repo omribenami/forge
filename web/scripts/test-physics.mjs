@@ -244,5 +244,17 @@ try {
     near(off, 4.5, .03, 'on the leaning plate, mm'); assert.deepEqual(b.state()[0].on, ['steel']);
     b.act({ do: 'reset' }); live(.5, b); assert(new T.Quaternion(...b.plate().quaternion).angleTo(turn) < 1e-3, 'it stays after a restart');
   }
+  // An open hand pushes and carries, but never tosses or presses anything through the floor.
+  const palm = (x, y, z) => [-22, 0, 22].flatMap((a) => [-22, 0, 22].flatMap((b) => [x + a, y + b, z, 9]));
+  const glide = (s, from, to, seconds, top = { v: 0 }) => { for (let t = 0; t < seconds; t += s.dt) { const k = t / seconds; s.hand('right', palm(...from.map((v, i) => v + (to[i] - v) * k))); s.step(); const was = top.p, p = at(s, 'a'); if (was) top.v = Math.max(top.v, p.distanceTo(was) / s.dt / 1000); top.p = p; } return top; };
+  sim = new Sim(RAPIER, [box('a', 15, [30, 30, 30])], 0); run(sim, .3);
+  let top = glide(sim, [-80, 0, 20], [40, 0, 20], .8); near(at(sim, 'a').x, 86, .05, 'pushed along, mm'); assert(top.v < .5 && sim.felt('right') > 0, `speed ${top.v} m/s`);
+  sim = new Sim(RAPIER, [box('a', 330, [30, 30, 30])], 0); glide(sim, [0, 0, 185], [0, 0, 185], 1);
+  near(at(sim, 'a').z, 209, .03, 'caught on the palm, mm'); assert(sim.felt('right') > 2);
+  top = glide(sim, [0, 0, 185], [60, 0, 285], .8); near(at(sim, 'a').z, 309, .03, 'carried up, mm'); near(at(sim, 'a').x, 60, .15, 'and along, mm');
+  sim = new Sim(RAPIER, [box('a', 15, [30, 30, 30])], 0); run(sim, .3); top = glide(sim, [0, 0, 80], [0, 0, 5], .5, { v: 0 }); assert(at(sim, 'a').z > 13 && top.v < 1.5, 'pressed on the floor');
+  // A hand that appears inside it, or takes it and lets go, leaves it in peace.
+  sim = new Sim(RAPIER, [box('a', 15, [30, 30, 30])], 0); run(sim, .3); top = glide(sim, [0, 0, 15], [0, 0, 15], .5); assert(top.v < .02 && at(sim, 'a').distanceTo(new T.Vector3(0, 0, 15)) < 1, 'untouched');
+  glide(sim, [0, 0, 15], [0, 0, 150], .4); sim.hand('right', null); assert.equal(sim.felt('right'), 0);
   console.log('PASS: physics');
 } finally { await server.close(); }

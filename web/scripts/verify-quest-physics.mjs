@@ -1,6 +1,7 @@
 // Physics mode in the headset workshop, driven by synthetic hands on the production bundle: a planetary fidget
 // that spins, and a mount whose magnets hold it, and what hangs in it, under steel.
 // MODELS=<json>: use real models instead of the ones made here: {fidget:{glb}, mount:{glb}, pad:{glb,position,rotation}}.
+import { handPose } from './pose.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -98,9 +99,10 @@ async function enter(kind) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 960 } });
   page.setDefaultTimeout(30000);
   page.on('pageerror', (e) => errors.push(e.message));
-  page.on('console', (m) => { if (m.type() === 'error' && !/404|401/.test(m.text())) errors.push(m.text()); });
+  page.on('console', (m) => { if (!m.location().url.includes('/slice?') && m.type() === 'error' && !/404|401/.test(m.text())) errors.push(m.text()); });
   const sample = await (await fetch(base + '/api/models/m_knob0003')).json(), writes = [];
-  page.on('request', (r) => { if (r.method() !== 'GET') writes.push(r.method() + ' ' + r.url()); });
+  page.on('request', (r) => { if (r.method() !== 'GET' && !r.url().endsWith('/quest/note')) writes.push(r.method() + ' ' + r.url()); });
+  await page.route('**/api/quest/note', (r) => r.fulfill({ status: 204 }));
   await page.route('**/api/quest/voice', (r) => r.fulfill({ json: { enabled: false, paired: false } }));
   await page.route('**/api/playground', (r) => r.fulfill({ json: { scene: scenes[kind] } }));
   await page.route('**/api/models/m_{fidget,mount,pad,toy,slab}**', (r) => {
@@ -108,6 +110,7 @@ async function enter(kind) {
     return rest ? r.fulfill({ body: files[id], contentType: 'model/gltf-binary' }) : r.fulfill({ json: { ...sample, id: 'm_' + id, title: names[id], glb_url: `/api/models/m_${id}/glb`,
       parts: Array.from({ length: count(files[id]) }, (_, i) => ({ ...sample.parts[0], id: 'p' + i, name: 'p' + i })) } });
   });
+  await page.addInitScript(`window.handPose = ${handPose}`);
   await page.addInitScript(() => {
     const identity = { x: 0, y: 0, z: 0, w: 1 };
     window.XRWebGLBinding = undefined;
@@ -119,7 +122,7 @@ async function enter(kind) {
     const session = new EventTarget(), a = -.3, cos = Math.cos(a), sin = Math.sin(a);
     const transform = { position: { x: 0, y: 0, z: 0 }, orientation: { x: Math.sin(a / 2), y: 0, z: 0, w: Math.cos(a / 2) }, matrix: [1, 0, 0, 0, 0, cos, sin, 0, 0, -sin, cos, 0, 0, 0, 0, 1] };
     const frame = { session, getViewerPose: () => ({ transform, views: [{ transform, projectionMatrix: [1.6, 0, 0, 0, 0, 2.13, 0, 0, 0, 0, -1, -1, 0, 0, -.028, 0] }] }),
-      getJointPose: ([side, name]) => { const h = hands[side]; return { transform: { position: { x: h.x + (name === 'thumb-tip' && !h.down ? .05 : 0), y: h.y, z: h.z }, orientation: h.turn || identity } }; },
+      getJointPose: ([side, name]) => { const h = hands[side], j = h.joints?.[name]; if (j) return { radius: .009, transform: { position: { x: j[0], y: j[1], z: j[2] }, orientation: identity } }; return { transform: { position: { x: h.x + (name === 'thumb-tip' && !h.down ? .05 : 0), y: h.y, z: h.z }, orientation: h.turn || identity } }; },
       getPose: () => ({ transform: { position: { x: 3, y: 3, z: 0 }, orientation: identity } }) };
     Object.assign(session, { visibilityState: 'visible', environmentBlendMode: 'alpha-blend', requestReferenceSpace: async () => ({}), updateRenderState() {},
       requestAnimationFrame: (cb) => requestAnimationFrame((t) => { window.framesXR = (window.framesXR || 0) + 1; window.each?.(t); cb(t, frame); }), cancelAnimationFrame: (id) => cancelAnimationFrame(id),
@@ -436,6 +439,76 @@ async function session() {
 }
 
 /** The work surface and the steel plate, by hand and by words. */
+// The whole hand: a fist and a grasp from two sides pick up, an open hand pushes and carries, a fingertip presses.
+async function grasp() {
+  const { page, press, stop, shot } = await enter('mount');
+  const ask = (r) => page.evaluate(async (q) => { try { return (await window.__quest.command({ key: 'k', ...q })).said || ''; } catch (e) { return 'NO: ' + e.message; } }, r);
+  // Poses are given about a point of the bench, and played over some time.
+  await page.evaluate(() => {
+    window.pose = (o) => { const q = window.__quest, V = q.bench.position; hands.right.joints = Object.fromEntries(Object.entries(handPose(o)).map(([n, p]) => [n, q.bench.localToWorld(V.clone().fromArray(p)).toArray()])); };
+    window.play = (from, to, ms) => new Promise((done) => { const t0 = performance.now(), mix = (a, b, k) => Array.isArray(a) ? a.map((v, i) => mix(v, b[i], k)) : typeof a === 'number' ? a + (b - a) * k : a;
+      window.each = () => { const k = Math.min(1, (performance.now() - t0) / ms); pose(Object.fromEntries(Object.keys(from).map((n) => [n, mix(from[n], to[n], k)]))); if (k === 1) { window.each = undefined; done(); } }; });
+    window.where = (id) => { const b = window.__quest.content.parts.find((p) => p.owner === id).box(); return { min: b.min.toArray(), max: b.max.toArray(), mid: b.min.clone().add(b.max).multiplyScalar(.5).toArray() }; };
+  });
+  const play = (from, to, ms) => page.evaluate(([a, b, t]) => play(a, b, t), [from, to, ms]), where = (id) => page.evaluate((k) => where(k), id);
+  const held = () => page.evaluate(() => !!window.__quest.physics.held('right')), wait = (ms) => page.waitForTimeout(ms);
+  await wait(1500);
+  const a = await where('pad'), over = [a.mid[0], a.max[1] + .03, a.mid[2]], up = [over[0], over[1] + .1, over[2]];
+  await play({ at: up, curl: 0 }, { at: over, curl: 0 }, 400); await play({ at: over, curl: 0 }, { at: over, curl: 1 }, 350); await wait(80);
+  assert(await held(), 'A closing hand takes the part'); await play({ at: over, curl: 1 }, { at: up, curl: 1 }, 500); await wait(150); await shot('grasp-fist');
+  const b = await where('pad'); console.log('fist: lifted, mm', ((b.mid[1] - a.mid[1]) * 1000).toFixed(0)); assert(b.mid[1] - a.mid[1] > .06, 'It comes along');
+  await play({ at: up, curl: 1 }, { at: up, curl: 0 }, 250); await wait(80); assert(!await held(), 'An open hand lets go');
+  await play({ at: up, curl: 0 }, { at: [up[0], up[1] + .15, up[2] + .15], curl: 0 }, 400); await wait(1500);
+  const c = await where('pad'); console.log('let go, moved sideways, mm', (Math.hypot(c.mid[0] - b.mid[0], c.mid[2] - b.mid[2]) * 1000).toFixed(0)); assert(Math.hypot(c.mid[0] - b.mid[0], c.mid[2] - b.mid[2]) < .15, 'It is not tossed');
+  // Pushed with the open hand.
+  const y = (c.min[1] + c.max[1]) / 2, near = [c.max[0] + .07, y, c.mid[2] + .04], far = [near[0] - .09, y, near[2]];
+  await play({ at: [near[0] + .1, near[1] + .1, near[2]], curl: 0 }, { at: near, curl: 0 }, 400); await wait(250); await play({ at: near, curl: 0 }, { at: far, curl: 0 }, 900); await wait(100); await shot('grasp-push');
+  const d = await where('pad'), felt = await page.evaluate(() => window.__quest.physics.felt.right); console.log('pushed, mm', ((c.mid[0] - d.mid[0]) * 1000).toFixed(0), 'felt by', felt); assert(c.mid[0] - d.mid[0] > .015 && !await held(), 'An open hand pushes');
+  await play({ at: far, curl: 0 }, { at: [far[0] + .2, far[1] + .3, far[2]], curl: 0 }, 400);
+  // A fingertip on the card of the work surface.
+  await ask({ action: 'surface', value: 'adjust' });
+  const button = await page.evaluate(() => { const q = window.__quest, d = q.desk, b = d.buttons.find((x) => /LOCK/i.test(x.label)); const m = d.card.plane, V = q.bench.position; m.updateMatrix(); d.root.updateMatrix();
+    const at = (z) => V.clone().set(((b.x + b.w / 2) / d.card.canvas.width - .5) * m.geometry.parameters.width, (.5 - 290 / d.card.canvas.height) * m.geometry.parameters.height, z).applyMatrix4(m.matrix).applyMatrix4(d.root.matrix).toArray(); return [at(.08), at(-.006)]; });
+  await page.evaluate(([from, to]) => new Promise((done) => { const q = window.__quest, base = handPose({ at: [0, 0, 0], curl: 0 }), tip = base['index-finger-tip'], t0 = performance.now();
+    window.each = () => { const k = Math.min(1, (performance.now() - t0) / 500), p = from.map((v, i) => v + (to[i] - v) * k - tip[i]); pose({ at: p, curl: 0 }); if (k === 1) { window.each = undefined; done(); } }; }), button);
+  await wait(150); assert(await page.evaluate(() => window.__quest.desk.locked), 'A fingertip presses LOCK');
+  // Notes reach the server; the lab shows the hands.
+  assert.match(await ask({ action: 'note', value: 'it got stuck' }), /written down/); assert.match(await ask({ action: 'note' }), /^NO/);
+  await ask({ action: 'lab_on' }); await page.evaluate(() => pose({ at: [0, .1, .1], curl: .3 })); await wait(300); await shot('grasp-lab');
+  assert(await page.evaluate(() => window.__quest.hands.pair.right.skin.root.visible), 'The hand is visible');
+  await page.evaluate(() => { hands.right.joints = undefined; }); await stop();
+  // While it is being prepared nobody is told that it is on, and it never takes for ever.
+  assert.match(await ask({ action: 'physics_on' }), /NOT on yet/);
+  const late = await page.evaluate(async () => { const q = window.__quest, was = q.physics; was.ready = false; const again = (await q.command({ key: 'k', action: 'physics_on' })).said; was.since -= 100000; await new Promise((d) => setTimeout(d, 300)); return { again, off: !q.physics, note: q.note }; });
+  assert.match(late.again, /NOT on yet: it is still being prepared/); assert(late.off && /gave up/.test(late.note), JSON.stringify(late));
+  await press('Physics'); await page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 }); await stop();
+}
+
+// From the bench to the printer: slice, look at the layers, and start only on two presses of the user's.
+async function printing() {
+  const { page, press, stop, shot } = await enter('mount'); await stop();
+  const asked = [], jobs = [], job = await (await fetch(base + '/api/jobs/current')).json(), files = await (await fetch(base + '/api/gcode')).json(), g = files.find((x) => x.id === job?.gcode_id) || files[0]; console.log('mock prints', job?.gcode_id, job?.state, 'slice', g.id);
+  await page.route('**/slice?wait=1', async (r) => { asked.push(r.request().postDataJSON().overrides); await new Promise((d) => setTimeout(d, 1500)); if (asked.length === 3) return r.fulfill({ status: 502, json: { detail: 'The model is empty' } }); await r.fulfill({ json: { ...g, model_id: new URL(r.request().url()).pathname.split('/')[3] } }); });
+  await page.route('**/api/jobs', (r) => { if (r.request().method() !== 'POST') return r.continue(); jobs.push(r.request().postDataJSON()); return r.fulfill({ json: { id: 'j' } }); });
+  const ask = (r) => page.evaluate(async (q) => { try { const a = await window.__quest.command({ key: 'k', ...q }); return a.said || a.stage; } catch (e) { return 'NO: ' + e.message; } }, r);
+  const see = () => page.evaluate(() => { const q = window.__quest; return { stage: q.content.stage, note: q.note, items: q.dial.items.map((i) => i.label), layers: q.content.path?.meta.layer_count }; });
+  assert.match(await ask({ action: 'print_menu' }), /^NO: Nothing sliced/);
+  await page.evaluate(() => { const d = window.__quest.dial; d.rest.position.set(-.12, .12, .12); });
+  await page.waitForTimeout(900); await shot('print-root'); await press('Print'); await page.waitForTimeout(300); await shot('print-menu');
+  assert(!(await see()).items.includes('Start print'), 'nothing to print yet');
+  const said = await ask({ action: 'slice', value: 'largest, no supports and no brim, infill 15' }); console.log(said); assert.match(said, /layers are in view/); assert.deepEqual(asked[0], { supports: false, brim: false, layer_height: .2, infill_percent: 15, scale: 'fit' });
+  assert.equal((await see()).stage, 'Sliced'); assert((await see()).layers > 1);
+  assert.match(await ask({ action: 'print_menu' }), /Nothing is printing yet/); await page.waitForTimeout(400); await shot('print-start');
+  await press('Start print'); await page.waitForTimeout(200); await press('Sure? Print'); await page.waitForTimeout(200); assert.equal(jobs.length, 0, 'a double tap starts nothing');
+  await page.waitForTimeout(700); await press('Sure? Print'); await page.waitForTimeout(300); assert.deepEqual(jobs, [{ gcode_id: g.id }]);
+  // Other settings are another slice; a resized model is sliced as it is on the bench; a failure is told.
+  if (job) await page.waitForFunction(() => window.__quest.content.stage === 'Live' && !window.__quest.busy, null, { polling: 50 }); else await page.waitForTimeout(5200);
+  await ask({ action: 'sliced' }); assert.equal((await see()).stage, 'Sliced'); assert.equal(asked.length, 1, 'the slice is still there'); await ask({ action: 'print_menu' }); await page.waitForTimeout(100); await press('No brim'); await page.waitForTimeout(100); await press('Start print'); await page.waitForTimeout(100); assert.match((await see()).note, /Slice again/); assert.equal(jobs.length, 1);
+  await ask({ action: 'playground' }); await ask({ action: 'scale', part: 'base', factor: 1.5 }); await page.waitForTimeout(900);
+  console.log(await ask({ action: 'slice', part: 'base', value: 'as shown, supports, no brim, 0.12 mm' })); assert.deepEqual(asked[1], { supports: true, brim: false, layer_height: .12, infill_percent: 15, scale: 1.5 });
+  assert.match(await ask({ action: 'slice' }), /^NO: The model is empty/); assert.match(await ask({ action: 'status' }), /./);
+}
+
 async function surface() {
   const { page, press, stop, shot } = await enter('mount');
   const ask = (r) => page.evaluate(async (q) => { try { return (await window.__quest.command({ key: 'k', ...q })).said || ''; } catch (e) { return 'NO: ' + e.message; } }, r);
@@ -489,7 +562,7 @@ async function surface() {
 try {
   for (let i = 0; i < 60; i++) { try { if ((await fetch(base + '/api/health')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 100)); }
   const results = [];
-  for (const check of [magnets, spin, suite, voice, session, dense, tidy, surface]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
+  for (const check of [magnets, spin, suite, voice, session, dense, tidy, surface, grasp, printing]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
   for (const r of results) if (r.status === 'rejected') console.error(r.reason);
   assert(results.every((r) => r.status === 'fulfilled')); assert.deepEqual(errors, []);
 } finally { await browser.close(); server.kill(); }

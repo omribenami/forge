@@ -122,6 +122,10 @@ export type Reading = {
 
 /** Who collides with whom. On flat ground a hollow part behaves exactly like its convex hull, and its many
  * triangles would only cost time and snag, so `ground` hulls meet the floor in place of the surface. */
+/** Balls that make up a user's hand meet everything but the ground, gears and each other. */
+const HAND = 0x1000;
+/** Mass of each, g, and its top speed, cm/s. Together they limit how hard a hand can push. */
+const PALM = { mass: 20, speed: 250 };
 const GROUPS = { floor: 0x8000, ground: 0x4000, parts: 0x3fff };
 const meets = (member: number, others: number) => ((member << 16) | others) >>> 0;
 /** How fast a printed joint stops moving by itself, 1/s. */
@@ -255,6 +259,7 @@ export class Sim {
   time = 0;
   private holds = new Map<string, Hold>();
   private tips = new Map<string, { at: THREE.Vector3; was: THREE.Vector3; speed: THREE.Vector3 }>();
+  private palms = new Map<string, { rb: RAPIER.RigidBody; c: RAPIER.Collider; to: THREE.Vector3; /** seconds it has been clear of everything; solid from then on */ clear: number }[]>();
   /** hands that just let go of a gear: opening over it must not brake it */
   private leaving = new Set<string>();
   /** magnet forces between parts that have not moved against each other */
@@ -330,7 +335,7 @@ export class Sim {
     }
     const chains = [...new Set(this.bodies.flatMap((b) => (b.chain ? [b.chain] : [])))];
     chains.forEach((chain, i) => {
-      const bit = 1 << Math.min(i, 13);
+      const bit = 1 << Math.min(i, 11);
       for (const b of chain) {
         b.rb.setAngularDamping(3);      // printed joints rub
         for (const p of b.parts) for (const c of p.colliders) c.setCollisionGroups(meets(bit, c.collisionGroups() & 0xffff & ~bit));
@@ -385,6 +390,7 @@ export class Sim {
           const c = place(R.ColliderDesc.cylinder(gear.half / 10, gear.radius / 10)), mid = tmp.a.copy(gear.center).divideScalar(10);
           c.setTranslationWrtParent(mid.applyQuaternion(turn).add(at));
           c.setRotationWrtParent(turn.clone().multiply(new Q().setFromUnitVectors(new V(0, 1, 0), p.train!.axis)));
+          c.setCollisionGroups(meets(GROUPS.parts, 0xffff & ~HAND));      // fingers drive gears by `touch`
           volumes.push(Math.abs(meshVolume(raw)) / 1000);
           continue;
         }
@@ -640,6 +646,7 @@ export class Sim {
     this.moving.clear();
     this.stopPull();
     this.holds.clear();
+    for (const hand of [...this.palms.keys()]) this.hand(hand, null);
     this.tips.clear();
     this.leaving.clear();
     this.pulled = null;
@@ -700,7 +707,7 @@ export class Sim {
   release(hand = 'mouse'): void {
     const h = this.holds.get(hand);
     this.holds.delete(hand);
-    if (h?.gear) { h.part.body.gears!.speed = h.gear.swing; this.leaving.add(hand); }
+    if (h?.gear) { h.part.body.gears!.speed = h.gear.swing; for (const k of [hand, hand + '2', hand + '3']) this.leaving.add(k); }
     if (h?.turn && !h.gear) this.letGo(h);
     if (h) this.brace(h.part.body);
     if (!this.holds.size) this.handN = 0;
@@ -743,6 +750,47 @@ export class Sim {
       t.was.copy(t.at); t.at.copy(at);
       t.speed.copy(t.at).sub(t.was).divideScalar(Math.max(seconds, 1e-3));
     }
+  }
+
+  /** An open hand is solid: it pushes, scoops and carries. `balls`: x, y, z and radius of each, mm; null when it
+   * holds something or is out of sight. A ball that appears inside something passes through until it is out. */
+  hand(hand: string, balls: ArrayLike<number> | null): void {
+    let palm = this.palms.get(hand);
+    if (palm && (!balls || palm.length !== balls.length / 4)) { for (const { rb } of palm) this.world.removeRigidBody(rb); this.palms.delete(hand); palm = undefined; }
+    if (!balls || this.test) return;
+    const { R, world } = this;
+    if (!palm) this.palms.set(hand, palm = Array.from({ length: balls.length / 4 }, (_, i) => {
+      const to = new V(balls[i * 4], balls[i * 4 + 1], balls[i * 4 + 2]).divideScalar(10);
+      const rb = world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(to.x, to.y, to.z).setGravityScale(0).lockRotations().setCcdEnabled(true));
+      const c = world.createCollider(R.ColliderDesc.ball(balls[i * 4 + 3] / 10).setMass(PALM.mass).setFriction(0.9).setRestitution(0)
+        .setRestitutionCombineRule(R.CoefficientCombineRule.Min).setCollisionGroups(meets(HAND, GROUPS.parts & ~HAND)).setSensor(true), rb);
+      return { rb, c, to, clear: 0 };
+    }));
+    palm.forEach((b, i) => b.to.set(balls[i * 4], balls[i * 4 + 1], balls[i * 4 + 2]).divideScalar(10));
+  }
+  private moveHands(): void {
+    const { dt } = this;
+    for (const palm of this.palms.values()) for (const b of palm) {
+      const way = tmp.a.copy(b.to).sub(b.rb.translation()), far = way.length();
+      // Lost and found elsewhere, or stuck behind something: it does not sweep up what lies between.
+      if (far > 6) { b.rb.setTranslation(b.to, true); b.rb.setLinvel({ x: 0, y: 0, z: 0 }, true); b.c.setSensor(true); b.clear = 0; continue; }
+      b.rb.setLinvel(way.multiplyScalar(Math.min(0.35 / dt, PALM.speed / Math.max(far, 1e-6))), true);
+      if (!b.c.isSensor()) continue;
+      let inside = false;
+      this.world.intersectionPairsWith(b.c, () => { inside = true; });
+      b.clear = inside ? 0 : b.clear + dt;
+      if (b.clear > 0.12) b.c.setSensor(false);
+    }
+  }
+  /** How many balls of a hand something rests on or leans against. */
+  felt(hand: string): number {
+    let n = 0;
+    for (const b of this.palms.get(hand) || []) {
+      let met = false;
+      if (!b.c.isSensor()) this.world.contactPairsWith(b.c, (o) => { if (!met) this.world.contactPair(b.c, o, (m) => { met ||= m.numContacts() > 0; }); });
+      if (met) n++;
+    }
+    return n;
   }
 
   /** Where a gear is now, relative to the body it runs in (cm). */
@@ -829,6 +877,7 @@ export class Sim {
     const part = this.parts.get(id);
     if (!part) return;
     this.stopPull();
+    for (const hand of [...this.palms.keys()]) this.hand(hand, null);
     this.holds.clear();
     this.handN = 0;
     this.pulled = null;
@@ -1008,6 +1057,7 @@ export class Sim {
       }
     }
     this.hurry();
+    this.moveHands();
     this.world.step();
     this.time += dt;
     this.bodies.forEach((b, i) => {

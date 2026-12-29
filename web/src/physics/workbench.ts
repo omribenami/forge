@@ -88,6 +88,8 @@ export type Act =
   | { do: 'move'; hand: string; point: number[]; turn: Turn }
   | { do: 'release'; hand: string }
   | { do: 'touch'; hand: string; point: number[] | null; seconds: number }
+  /** an open hand: x, y, z and radius of its joints, mm; null when it holds something or is gone */
+  | { do: 'hand'; hand: string; balls: number[] | null }
   | { do: 'gravity'; g: number }
   | { do: 'clamp'; id: string; piece: number; on: boolean }
   | { do: 'pace'; pace: number }
@@ -144,17 +146,19 @@ export class Workbench {
   private things: { thing: Thing; groups: { id: string; pieces: number[] }[]; off?: THREE.Vector3; magnets: string[]; pieces: number[]; holding: boolean; on: string[] }[];
   private next = 0;
 
-  constructor(R: typeof RAPIER, { things: given, magnets, gravity, moving, plate: mode = 'auto', floor = 0, ground, place, surface }: Setup) {
+  constructor(R: typeof RAPIER, { things: given, magnets, gravity, moving, plate: mode = 'auto', floor = 0, ground, place, surface }: Setup, /** what is being prepared now */ doing?: (id: string) => void) {
     const plate = place ? 'none' : mode;
     const parts: SimPart[] = [], built: Built = this.built = { magnets: [], pockets: {}, floor: 0, low: 0, base: 0, gears: [], links: [], crossing: [] }, links: Link[] = [];
     this.g = gravity;
     const box = new THREE.Box3(), found: { thing: Thing; pocket: Pocket }[] = [];
     const infos = new Map<Thing, Known>(), things = given.map((t) => {
+      if (t.solids.length) doing?.(t.id);
       const info = read(t), zoom = t.zoom ?? 1, thing = { ...t, solids: zoom === 1 ? info.solids : info.solids.map((s) => larger(s, zoom)) };
       infos.set(thing, info);
       return thing;
     });
     this.things = things.map((thing) => {
+      if (thing.solids.length > 1 && !infos.get(thing)!.joints) doing?.(thing.id);
       const info = infos.get(thing)!, { shell } = info, zoom = thing.zoom ?? 1, position = vec(thing.position), quaternion = quat(thing.quaternion);
       const gears = info.gears && { ...info.gears, center: info.gears.center.clone().multiplyScalar(zoom),
         members: info.gears.members.map((m) => ({ ...m, center: m.center.clone().multiplyScalar(zoom), radius: m.radius * zoom, half: m.half * zoom })) };
@@ -287,6 +291,7 @@ export class Workbench {
     } else if (a.do === 'move') sim.pullTo(vec(a.point), a.hand, quat(a.turn));
     else if (a.do === 'release') sim.release(a.hand);
     else if (a.do === 'touch') sim.touch(a.hand, a.point && vec(a.point), a.seconds);
+    else if (a.do === 'hand') sim.hand(a.hand, a.balls);
     else if (a.do === 'gravity') sim.gravity(this.g = a.g, 0);
     else if (a.do === 'clamp') sim.clamp(this.solid(a.id, a.piece), a.on, this.things.some((t) => t.thing.id === a.id && t.pieces.includes(a.piece)));
     else if (a.do === 'floor') sim.level(this.built.floor = Math.min(this.built.low, a.mm));
@@ -359,6 +364,8 @@ export class Workbench {
     this.judge();
   }
 
+  /** how many joints of an open hand feel something */
+  felt(hand: string) { return this.sim.felt(hand); }
   get handN() { return this.sim.handN; }
   get report() { return this.test?.report; }
   /** The hardest knock since the last call. */

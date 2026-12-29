@@ -68,6 +68,7 @@ HTTPS Omarchy bridge. All routes below use the `/api/quest` prefix.
 - `POST /join` `{code}` is the one route here that needs no API token. The right code pairs the headset as `/pair` does and returns `{paired, token}` with the Forge API token.
 - `POST /look {jpeg, question, scene}` describes a render with `ai.vision_model`: `{seen}`. 503 without a model.
 - `GET /find?q=` searches the model sites for the gallery: `{results: [{source, id, title, author, license, free, picture}]}`, what can be imported (`free`) first. `GET /find/{source}/{id}.jpg` is the small picture of a recent result. The headset imports through `POST /models/import`.
+- `POST /note {text, state, by}` (`by`: `user` or `workshop`) writes a remark about the workshop to the log and appends it to `data/state/quest-notes.jsonl` with the time (`at`). 204.
 - `POST /wake/report` logs how the headset's detector is doing: numbers only.
 - `GET /wake` and `GET /wake/{melspectrogram|embedding|wake}.onnx` pass on the wake word of the paired Omarchy, for detection in the headset.
 - `POST /command` sends the same actions (and `inspect`) over the active call socket with a fresh correlation key. The headset replies with that key and its current workspace state. Only `inspect` includes a base64 JPEG. A second concurrent request returns 409. A missing acknowledgement returns 504 after 15 seconds (45 for `look`). Check status before repeating any relative edit. The socket bypasses shared event history.
@@ -200,7 +201,7 @@ Models (models owner):
   `{op:"set_param", name, value}` (generated/.scad models only), `{op:"edit", instruction}` (LLM edit of a .scad model)
 - `POST /models/{id}/undo` → Model; `GET /models/{id}/analysis` → Analysis
 - `POST /models/{id}/parts/explain` → 202; emits `model.parts` when the LLM has named/explained the parts
-- `POST /models/{id}/slice` `{profile?, overrides?:{layer_height, infill_percent, supports:bool, brim:bool, nozzle_temp, bed_temp}}` → 202 + `slice.progress`/`slice.done`; or `?wait=1` → GcodeFile
+- `POST /models/{id}/slice` `{profile?, overrides?:{layer_height, infill_percent, supports:bool, brim:bool, nozzle_temp, bed_temp, scale:number|"fit"}}` (`scale` enlarges only this print, the model stays as it is; `"fit"` fills the printer's volume) → 202 + `slice.progress`/`slice.done`; or `?wait=1` → GcodeFile
 - `GET /profiles` → `[{id, name, printer, kind}]`
 
 G-code (models owner): `GET /gcode`, `GET /gcode/{id}`, `POST /gcode/upload` (multipart), `DELETE /gcode/{id}`,

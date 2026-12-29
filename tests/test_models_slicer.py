@@ -178,3 +178,22 @@ async def test_background_slice(tmp_path):
     g = await task
     assert svc.gcode.get(g["id"])["model_id"] == m["id"]
     assert os.path.exists(svc.gcode.toolpath_path(g["id"]))
+
+
+async def test_scale_is_for_the_print_only(tmp_path):
+    exe, log = fake_slicer(tmp_path)
+    svc, _ = setup(tmp_path, str(exe))
+    m = await add_model(svc, tmp_path, box(40, 20, 10))
+    size = svc.library.get(m["id"])["analysis"]
+    bed = svc.config.printer.bed
+    for scale, brim, want in ((1.5, False, 1.5), ("fit", False, int((min(bed.x, bed.y * 2) - 10) / 40 * 1000) / 1000), ("fit", True, None)):
+        g = await svc.slicer.slice(m["id"], None, {"scale": scale, "brim": brim})
+        args = json.loads(log.read_text().splitlines()[-1])
+        used = float(args[args.index("--scale") + 1])
+        assert used == g["settings"]["scale"] and args.index("--scale") < args.index("--center")
+        assert want is None or used == pytest.approx(want, abs=2e-3)
+        assert 40 * used <= bed.x - (20 if brim else 10 if scale == "fit" else 0) + .01
+    assert svc.library.get(m["id"])["analysis"] == size and svc.library.get(m["id"])["version"] == m["version"]
+    for bad in (0, -1, "huge"):
+        with pytest.raises(InvalidRequest):
+            await svc.slicer.slice(m["id"], None, {"scale": bad})

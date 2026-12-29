@@ -1,7 +1,7 @@
 import * as T from 'three';
 import { api, authUrl, errText } from '../net/api';
 import { store } from '../store';
-import type { Model } from '../types';
+import type { GcodeFile, Model } from '../types';
 import { shared } from '../viewer/shared';
 import { Card, INK } from './card';
 import { bounds, Content, grips, loadParts, stages, type Stage } from './content';
@@ -28,10 +28,12 @@ const V = T.Vector3;
 const mm = (v: T.Vector3) => v.toArray().map(x => +((x * 1000).toFixed(2)));
 const xyz = ([x,y,z]: number[]) => new V(x, z, -y);
 const clock = (s: number) => Math.floor(s / 3600) + 'h ' + String(Math.floor(s / 60) % 60).padStart(2, '0') + 'm';
-type Menu = 'root' | 'scenes' | 'view' | 'object' | 'tests' | 'material' | 'surfaces' | 'steel' | 'desk';
+type Menu = 'root' | 'scenes' | 'view' | 'object' | 'tests' | 'material' | 'surfaces' | 'steel' | 'desk' | 'print';
 const gravities: [string, number][] = [['Earth', 1], ['Mars', .38], ['Moon', .165], ['Zero g', 0]];
 // Where the user keeps the dial and the gallery, relative to the bench.
 const KEEP = 'forge.quest.places2';
+/** Longest that physics may take to prepare a scene, s. */
+const PATIENCE = 90;
 // The work surface as it was locked: its size and height come back, in front of the user.
 const DESK = 'forge.quest.desk';
 type Fit = { pairs: { id: string; state: string; gap_mm: number; intersection_mm3: number | null }[] };
@@ -119,6 +121,7 @@ export class Workshop implements Host {
   private closed = false;
   private placed = false;
   private immersed = false;
+  get virtual() { return this.immersed; }
   private section: number | null = null;
   private note = '';
   private until = 0;
@@ -318,7 +321,7 @@ export class Workshop implements Host {
     this.tray.open = open;
     // What was found goes with it, and can still be named by its number.
     if (!open) { this.finds.open = false; return; }
-    this.tell('Wave to scroll  /  Pinch a model and pull it onto the bench', 6);
+    this.tell('Wave to scroll  /  Grab a model and pull it onto the bench', 6);
     // Kiosk displays have no desktop library panel to populate this list.
     this.task(() => this.models())();
   }
@@ -359,7 +362,7 @@ export class Workshop implements Host {
     const p = this.physics = new Physics(c, this.world, kept);
     this.kept = undefined;
     this.tell('Preparing physics…', 60);
-    p.onerror = why => { if (this.physics === p) { this.leavePhysics(); this.refuse('Physics stopped: ' + why); } };
+    p.onerror = why => { if (this.physics === p) { this.leavePhysics(); this.refuse('Physics stopped: ' + why); void this.jot('Physics stopped: ' + why, true); } };
     p.onfeel = ({ kind, at, joules = 0 }) => {
       if (kind === 'knock') {
         const now = performance.now();
@@ -390,13 +393,124 @@ export class Workshop implements Host {
       this.sound.play('build');
       this.touched = performance.now();
       this.tell(crossing.length ? `${name(crossing[0][0])} and ${name(crossing[0][1])} overlap  /  They will push apart`
-        : gears.length ? 'Physics on  /  Flick a gear with a fingertip, or pinch and swipe it'
+        : gears.length ? 'Physics on  /  Flick a gear with a fingertip, or take it and swipe'
           : magnets.length ? `Physics on  /  ${magnets.length} magnets ${magnets[0].size.join(' × ')} mm put into the pockets of ${name(magnets[0].id)}`
             : links.length ? `Physics on  /  ${name(links[0].id)} moves in ${links[0].kinds.length} joint${links[0].kinds.length === 1 ? '' : 's'}. Pick it up by one part`
               : 'Physics on  /  Pick up, drop and throw', 9);
     };
   }
-  private leavePhysics() {
+  /** While physics is being prepared the user sees what it is busy with. It never takes for ever. */
+  private waiting(now: number) {
+    const s0 = this.slicing && store.slice.value, step = s0 ? Math.round(s0.progress * 50) : -1;
+    if (s0 && step !== this.stepped) this.tell(`Slicing ${this.slicing!.title}  /  ${Math.round(s0.progress * 100)}%  ${s0.message}`, 60);
+    this.stepped = step;
+    const p = this.physics;
+    if (!p || p.ready) return;
+    const s = Math.floor((now - p.since) / 1000);
+    if (s > PATIENCE) {
+      const what = p.doing ? `"${p.doing}"` : 'this scene';
+      this.again = 0;
+      this.leavePhysics(true);
+      this.refuse(`Physics gave up on ${what}  /  It is too detailed. Take it off the bench and try again`);
+      void this.jot(`Physics gave up after ${s} s, reading ${what}`, true);
+    } else if (s > 1 && s !== this.waited) this.tell(`Preparing physics  /  ${p.doing ? p.doing + ', ' : ''}${s} s`, 3);
+    this.waited = s;
+  }
+  private waited = 0;
+  private stepped = -1;
+  // ------------------------------------------------------------------ slicing and printing
+  /** How the next slice is made. */
+  private plan = { supports: false, brim: false, largest: false, layer: .2, infill: 20 };
+  /** The plan as it was when the shown slice was made: anything else is not what would be printed. */
+  private sliced = '';
+  private slicing?: { id: string; title: string; done: Promise<string> };
+  private sure = -1e9;
+  private planText() { const p = this.plan; return `${p.supports ? 'with' : 'no'} supports, ${p.brim ? 'with a' : 'no'} brim, ${p.largest ? 'as large as fits the printer' : 'size as on the bench'}, ${p.layer} mm layers, ${p.infill}% infill`; }
+  private numbers(g: GcodeFile) {
+    const size = g.settings?.scale as number | undefined;
+    return [g.est_seconds ? clock(g.est_seconds) : '', g.filament_g ? Math.round(g.filament_g) + ' g' : '', g.layer_count ? g.layer_count + ' layers' : '', size && Math.abs(size - 1) > .002 ? Math.round(size * 100) + '% size' : ''].filter(Boolean).join('  ·  ');
+  }
+  /** The library model that is meant, and how large it is on the bench. Undefined size: it is not there. */
+  private printable(id?: string): { id: string; title: string; scale?: number } {
+    const from = this.parked || this.content, p = id ? from.parts.find(q => q.modelId === id) : from.selected?.modelId ? from.selected : from.parts.find(q => q.modelId);
+    const model = id || (this.content.path ? this.content.path.meta.model_id : p?.modelId) || from.modelId, found = store.models.value.find(m => m.id === model);
+    if (!model) throw new Error('Select a model of the library first');
+    const on = p?.modelId === model ? p : from.parts.find(q => q.modelId === model);
+    return { id: model, title: found?.title || 'the model', scale: on && from.editable ? from.target(on).scale.x / from.target(from.view).scale.x : undefined };
+  }
+  /** Slices on the server and shows the layers. The library model stays as it is. */
+  private toLayers(id?: string): Promise<string> {
+    const what = this.printable(id);
+    if (this.slicing) {
+      if (this.slicing.id === what.id) return this.slicing.done;
+      throw new Error(`"${this.slicing.title}" is still being sliced. One at a time`);
+    }
+    const { plan } = this, made = this.planText(), scale = plan.largest ? 'fit' : what.scale && Math.abs(what.scale - 1) > .002 ? +what.scale.toFixed(4) : undefined;
+    store.slice.set({ model_id: what.id, progress: 0, message: 'starting' });
+    const work = async () => {
+      try {
+        const g = await api.post<GcodeFile>(`/api/models/${encodeURIComponent(what.id)}/slice?wait=1`,
+          { overrides: { supports: plan.supports, brim: plan.brim, layer_height: plan.layer, infill_percent: plan.infill, ...(scale ? { scale } : {}) } });
+        if (this.closed) return '';
+        store.gcodes.set([g, ...store.gcodes.value.filter(x => x.id !== g.id)]);
+        await this.idle();
+        await this.open('Sliced', what.id, g.id);
+        this.sliced = made;
+        this.tell(`Sliced  /  ${this.numbers(g)}`, 12);
+        return `"${what.title}" is sliced and its layers are in view: ${this.numbers(g).replace(/  ·  /g, ', ')}; ${made}. Nothing is printing. To print it: print_menu`;
+      } finally { this.slicing = undefined; store.slice.set(null); }
+    };
+    const done = work();
+    done.catch(e => { if (!this.closed) this.refuse('Not sliced: ' + errText(e)); });
+    this.slicing = { ...what, done };
+    return done;
+  }
+  /** The latest slice of a model; made now when there is none. */
+  private async showSlice(id?: string, gcode?: string): Promise<string> {
+    const what = gcode ? undefined : this.printable(id);
+    if (what && !store.gcodes.value.some(g => g.model_id === what.id)) store.gcodes.set(await api.get<GcodeFile[]>('/api/gcode'));
+    if (what && !store.gcodes.value.some(g => g.model_id === what.id)) return this.toLayers(id);
+    await this.open('Sliced', what?.id, gcode);
+    this.sliced = this.planText();
+    const g = this.content.path?.meta;
+    return g ? `a slice made earlier: ${this.numbers(g).replace(/  ·  /g, ', ')}. slice makes a new one` : '';
+  }
+  /** What was said about how to slice. */
+  private planned(what: string) {
+    const { plan } = this, w = what.toLowerCase();
+    for (const part of w.split(/,|;|\band\b|\bwith\b(?!out)/)) {
+      const on = !/\b(no|without|off|none|false)\b/.test(part);
+      if (/support/.test(part)) plan.supports = on;
+      if (/brim/.test(part)) plan.brim = on;
+    }
+    if (/larg|max|big|fit/.test(w)) plan.largest = true; else if (/as shown|as is|actual|original|design|bench/.test(w)) plan.largest = false;
+    const layer = /(\d*\.\d+)/.exec(w), infill = /infill:? ?(\d+)|(\d+) ?%/.exec(w);
+    if (layer) { if (+layer[1] < .08 || +layer[1] > .32) throw new Error('Layers are between 0.08 and 0.32 mm'); plan.layer = +layer[1]; }
+    if (infill) plan.infill = Math.min(100, +(infill[1] || infill[2]));
+  }
+  /** Two presses, apart: a finger that slips through the menu starts nothing. */
+  private async startPrint() {
+    const g = this.content.path?.meta, now = performance.now();
+    if (!g || this.content.stage !== 'Sliced') throw new Error('Slice it first');
+    if (this.sliced !== this.planText()) throw new Error('The settings have changed  /  Slice again first');
+    if (now - this.sure > 8000) { this.sure = now; this.tell(`Is the plate empty?  /  Press again to print  ·  ${this.numbers(g)}`, 8); return; }
+    if (now - this.sure < 700) return;
+    this.sure = -1e9;
+    await api.post('/api/jobs', { gcode_id: g.id });
+    this.tell('Print started', 8);
+    this.menu = 'root';
+    for (const end = performance.now() + 5000; performance.now() < end && store.job.value?.gcode_id !== g.id;) await new Promise(r => setTimeout(r, 200));
+    if (store.job.value?.gcode_id === g.id) await this.open('Live');
+  }
+
+  /** Write something down in Forge's log, with what was going on: for whoever looks into it later. */
+  private async jot(text: string, own = false) {
+    const c = this.content, p = this.physics;
+    const state = [`stage ${c.stage} "${c.title}", ${c.parts.length} parts`, 'models: ' + ([...new Set(c.parts.map(q => c.owners.get(q.owner)?.title || q.owner))].join(', ') || 'none'),
+      'physics ' + (!p ? 'off' : p.ready ? 'on' : `preparing for ${Math.round((performance.now() - p.since) / 1000)} s` + (p.doing ? `, at ${p.doing}` : '')), 'surface ' + this.desk.text() + (this.desk.locked ? ', locked' : '')].join('; ');
+    await api.post('/api/quest/note', { text: text.slice(0, 600), state: state.slice(0, 1500), by: own ? 'workshop' : 'user' }).catch(e => { if (!own) throw e; });
+  }
+  private leavePhysics(abandon = false) {
     const p = this.physics;
     if (!p) return;
     this.hands.cancel();
@@ -404,7 +518,7 @@ export class Workshop implements Host {
     this.verdict?.tell('');
     this.verdict = undefined;
     if (['tests', 'material', 'surfaces', 'steel'].includes(this.menu)) this.menu = 'root';
-    p.dispose();
+    p.dispose(abandon);
   }
   private pausePhysics() {
     if (this.physics) { this.again = performance.now() + 700; this.kept = this.physics.keep(); }
@@ -419,7 +533,7 @@ export class Workshop implements Host {
     this.world.counts.clear();
     this.world.floor = 0;
     this.content.whole = false;
-    this.leavePhysics();
+    this.leavePhysics(true);
   }
   private resume(now: number) {
     if (!this.again || this.closed) return;
@@ -530,7 +644,7 @@ export class Workshop implements Host {
     const shelf = this.tray.hit(ray, point, false) || this.finds.hit(ray, point, false);
     return shelf && !pick(this.content.parts, point, ray, new V()) ? shelf : undefined;
   }
-  poke(side: Side, tip: T.Vector3) { return this.dial.poke(side, tip) || this.tray.poke(side, tip) || this.finds.poke(side, tip); }
+  poke(side: Side, tip: T.Vector3) { return this.dial.poke(side, tip) || this.desk.poke(side, tip) || this.tray.poke(side, tip) || this.finds.poke(side, tip); }
 
   // ------------------------------------------------------------------ work surface
   /** The bench goes somewhere else. The dial and the galleries stay where they are in the room. */
@@ -860,6 +974,7 @@ export class Workshop implements Host {
       this.physics ? this.physics.summary() : '',
       this.crossing ? `Overlapping now: ${this.crossing.map(name).join(' and ')}.` : '',
       this.ruler.points.length === 2 ? `The user's ruler reads ${this.distance()}.` : '',
+      this.slicing ? `"${this.slicing.title}" is being sliced, ${Math.round((store.slice.value?.progress || 0) * 20) * 5}%: not done yet.` : '',
       c.path ? '' : this.sizeText(), c.dirty ? 'Unsaved changes.' : '', c.path ? `Slice layer ${c.path.layerIndex + 1}.` : '',
       c.stage === 'Live' && job ? `Print ${job.name}: ${job.state}, ${(job.progress * 100).toFixed(1)}%, layer ${job.layer + 1} of ${job.layer_count}${job.remaining_s ? ', ' + clock(job.remaining_s) + ' left' : ''}.` : ''].filter(Boolean).join(' ');
   }
@@ -945,6 +1060,12 @@ export class Workshop implements Host {
     }
     const tries = r.action === 'physics_try' || r.action === 'physics_on';
     if (tries) this.verdict = undefined;
+    if (r.action === 'note') {
+      if (!r.value?.trim()) throw new Error('Need value: what to write down');
+      await this.jot(r.value.trim());
+      this.tell('Written down in the log', 5);
+      return { ...this.status(), said: "it is written down in Forge's log, with what was going on in the workshop" };
+    }
     let said = this.arrange(r);
     if (tries && this.verdict) {
       const { found } = this.verdict, result = await Promise.race([found, new Promise<string>(done => setTimeout(done, 15000, ''))]);
@@ -959,7 +1080,7 @@ export class Workshop implements Host {
         this.discard(parts);
         return this.status();
       }
-      if (r.action === 'clear') this.hands.cancel();
+      if (['clear', 'slice', 'print_menu', ...stages.map(s => s.toLowerCase())].includes(r.action)) this.hands.cancel();
       if (this.hands.busy && !['add', 'pick'].includes(r.action)) throw new Error('Release the part before editing');
       said = await this.alter(r);
     }
@@ -987,8 +1108,8 @@ export class Workshop implements Host {
       case 'physics_on':
         // A setting said along with it is meant.
         if (r.value?.trim() && !/^(on|start|physics)$/i.test(r.value.trim())) return this.tryOut(r.value, r.part ? this.meant(r.part)[0] : undefined);
-        if (this.physics) return 'physics was on already and goes on';
-        this.enterPhysics(); return 'physics is on: things have weight, magnets pull and gears turn. It goes on after edits until it is stopped';
+        if (this.physics) return this.physics.ready ? 'physics was on already and goes on' : this.physics.summary();
+        this.enterPhysics(); return 'physics is being prepared, which takes from a second to half a minute with detailed models. It is NOT on yet: status says when it is. Then things have weight, magnets pull and gears turn, until it is stopped';
       case 'physics_try': return this.tryOut(r.value || '', r.part ? this.meant(r.part)[0] : undefined);
       case 'physics_off': this.stopPhysics(); return 'physics is off, the layout is as it was before';
       case 'surface': return this.deskOrder(r.value || '');
@@ -1048,9 +1169,26 @@ export class Workshop implements Host {
   private async alter(r: Request): Promise<string | undefined> {
     const c = this.content, stage = stages.find(s => s.toLowerCase() === r.action);
     if (r.action !== 'select' && r.action !== 'add') this.pausePhysics();
+    if (r.action === 'slice') {
+      const wish = r.model || r.query;
+      this.planned(r.value || '');
+      if (wish || r.model_id) await this.models();
+      const part = r.part || r.part_id ? this.named(r)[0] : undefined;
+      if (part && !part.modelId) throw new Error(part.name + ' is not a model of the library');
+      const work = this.toLayers(r.model_id || (wish ? findModel(wish).id : part?.modelId)), said = await Promise.race([work, new Promise<undefined>(done => setTimeout(done, 11000))]);
+      return said ?? `NOT done yet: "${this.slicing?.title}" is being sliced on the server, ${Math.round((store.slice.value?.progress || 0) * 100)}% so far; ${this.planText()}. Its layers appear in front of the user by themselves. Do not ask again, status tells how far it is`;
+    }
+    if (r.action === 'print_menu') {
+      if (this.slicing) throw new Error(`"${this.slicing.title}" is still being sliced. Print when its layers are in view`);
+      if (c.stage !== 'Sliced') throw new Error('Nothing sliced is in view. Call slice first');
+      this.menu = 'print'; this.dial.pinned = true; this.touched = performance.now();
+      this.tell('Start print is on the menu  /  Press it twice', 10);
+      return `the print menu is open. Nothing is printing yet: the user presses Start print twice. ${this.numbers(c.path!.meta).replace(/  ·  /g, ', ')}`;
+    }
     if (stage) {
       const wish = r.model || r.query;
       if (wish) await this.models();
+      if (stage === 'Sliced') return this.showSlice(r.model_id || (wish ? findModel(wish).id : undefined), r.gcode_id);
       await this.open(stage, r.model_id || (wish ? findModel(wish).id : undefined), r.gcode_id);
       return;
     }
@@ -1258,7 +1396,7 @@ export class Workshop implements Host {
     const need = (fn: (p: Piece) => void) => () => { if (p) fn(p); else this.tell('Grab or point at a part first'); };
     if (this.menu === 'scenes') return ['Scenes', [
       ...stages.map(s => ({ icon: ({ Model: 'object', Playground: 'scenes', Plate: 'frame', Sliced: 'library', Live: 'live' } as const)[s],
-        label: s, on: s === c.stage, act: this.task(() => this.open(s)) })),
+        label: s, on: s === c.stage, act: this.task(() => s === 'Sliced' ? this.showSlice() : this.open(s)) })),
       { icon: 'call', label: this.voice.active ? 'End call' : 'Omarchy', on: this.voice.active, act: () => {
         if (this.paired) void this.voice.toggle();
         else this.tell('Omarchy voice is optional and is not paired yet');
@@ -1278,6 +1416,19 @@ export class Workshop implements Host {
         { icon: 'drop', label: 'Lower', act: go('down') },
         { icon: 'pull', label: 'Higher', act: go('up') },
       ], { ...back, act: to('scenes') }];
+    }
+    if (this.menu === 'print') {
+      const { plan } = this, set = (change: () => void) => () => { change(); this.sure = -1e9; }, ready = c.stage === 'Sliced' && path, asked = performance.now() - this.sure < 8000;
+      const next = (list: number[], v: number) => list[(list.indexOf(v) + 1) % list.length];
+      return [this.slicing ? 'Slicing ' + Math.round((store.slice.value?.progress || 0) * 100) + '%' : 'Print', [
+        ...(ready ? [{ icon: 'print', label: asked ? 'Sure? Print' : 'Start print', on: asked, warn: true, act: this.task(() => this.startPrint()) } as Item] : []),
+        { icon: 'section', label: this.slicing ? 'Slicing…' : ready ? 'Slice again' : 'Slice', on: !!this.slicing, act: () => { try { void this.toLayers().catch(() => {}); } catch (e) { this.refuse(errText(e)); } } },
+        { icon: 'size', label: plan.largest ? 'Largest' : 'As shown', on: plan.largest, act: set(() => { plan.largest = !plan.largest; }) },
+        { icon: 'pull', label: plan.supports ? 'Supports' : 'No supports', on: plan.supports, act: set(() => { plan.supports = !plan.supports; }) },
+        { icon: 'frame', label: plan.brim ? 'Brim' : 'No brim', on: plan.brim, act: set(() => { plan.brim = !plan.brim; }) },
+        { icon: 'scenes', label: plan.layer + ' mm', act: set(() => { plan.layer = next([.12, .16, .2, .28], plan.layer); }) },
+        { icon: 'lab', label: plan.infill + '% infill', act: set(() => { plan.infill = next([10, 15, 20, 30, 50], plan.infill); }) },
+      ], back];
     }
     if (this.menu === 'view') return ['View', [
       { icon: 'style', label: c.style, on: c.style !== 'Solid', act: () => c.restyle() },
@@ -1377,8 +1528,10 @@ export class Workshop implements Host {
       ...[1, 10, -10, -1].map((d): Item => ({ icon: d > 0 ? 'plus' : 'minus', label: Math.abs(d) + (Math.abs(d) > 1 ? ' layers' : ' layer'),
         act: () => path.setLayer(path.layerIndex + d) })),
       { icon: 'turn', label: 'Turn', act: () => this.turn() },
+      { icon: 'print', label: 'Print', act: to('print') },
     ], size];
     if (!c.editable) return [c.stage, [...shared,
+      ...(c.stage === 'Plate' ? [{ icon: 'print', label: 'Print', act: to('print') } as Item] : []),
       { icon: 'turn', label: 'Turn', act: () => this.turn() },
       { icon: 'frame', label: 'Fit', act: () => c.animate(() => c.fit()) },
       { icon: 'lab', label: this.immersed ? 'Room' : 'Lab', on: this.immersed, act: () => { this.immersed = !this.immersed; } },
@@ -1396,6 +1549,7 @@ export class Workshop implements Host {
         this.tell(this.hands.magnet ? 'Magnet on  /  Parts stick when close. Pull gently to take them off' : 'Magnet off  /  Links released');
       } },
       { icon: 'physics', label: 'Physics', act: () => { try { this.enterPhysics(); } catch (e) { this.refuse(errText(e)); } } },
+      { icon: 'print', label: 'Print', act: to('print') },
       { icon: 'undo', label: 'Undo', act: () => this.step(true) },
       { icon: 'save', label: c.stage === 'Playground' ? c.dirty ? 'Save' : 'Saved' : 'Save', on: c.stage === 'Playground' && c.dirty,
         act: this.task(() => this.save()) },
@@ -1574,6 +1728,7 @@ export class Workshop implements Host {
     this.hands.update(frame, space, this.bench, head, now);
     this.watch();
     this.resume(performance.now());
+    this.waiting(performance.now());
     this.follow();
 
     const eye = this.bench.worldToLocal(head.clone()), palm = this.hands.palm, { root, rest } = this.dial;

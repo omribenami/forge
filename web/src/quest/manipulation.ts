@@ -114,6 +114,24 @@ export class Piece extends T.Group {
     }
   }
 
+  /** How far a point is from the surface, negative inside, and which way the surface faces there. */
+  touch(point: T.Vector3, reach: number): { at: T.Vector3; distance: number; normal: T.Vector3 } | undefined {
+    this.updateMatrix();
+    let found: { at: T.Vector3; distance: number; normal: T.Vector3 } | undefined;
+    const [a, b, c] = [new V(), new V(), new V()];
+    for (const { mesh, tree } of this.surfaces) {
+      mesh.updateMatrix();
+      const m = this.matrix.clone().multiply(mesh.matrix), scale = this.scale.x * .001, local = point.clone().applyMatrix4(m.clone().invert());
+      const hit = tree.closestPointToPoint(local, undefined, 0, reach / scale);
+      if (!hit || (found && hit.distance * scale >= Math.abs(found.distance))) continue;
+      const { index, attributes: { position } } = mesh.geometry, f = hit.faceIndex * 3;
+      a.fromBufferAttribute(position, index!.getX(f)); b.fromBufferAttribute(position, index!.getX(f + 1)).sub(a); c.fromBufferAttribute(position, index!.getX(f + 2)).sub(a);
+      const normal = b.clone().cross(c).normalize(), inside = local.sub(hit.point).dot(normal) < 0;
+      found = { at: hit.point.clone().applyMatrix4(m), distance: hit.distance * scale * (inside ? -1 : 1), normal: normal.applyQuaternion(this.quaternion) };
+    }
+    return found;
+  }
+
   box() {
     this.updateMatrix();
     return this.bounds.clone().applyMatrix4(this.matrix);

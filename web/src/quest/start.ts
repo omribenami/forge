@@ -15,7 +15,7 @@ export async function setup(viewer: Viewer, topbar: HTMLElement) {
   const dialog = h('dialog', { class: 'quest-setup' },
     h('small', null, 'F O R G E   /   QUEST 3'),
     h('h1', null, 'Hand workshop'),
-    h('p', null, 'Pinch a model to pick it up and turn it with your wrist. Pinch with both hands to resize. Throw it away to remove it from the Playground.'),
+    h('p', null, 'Pick a model up as you would a real one: with your whole hand, between thumb and finger, or point at it and pinch. Turn it with your wrist, take it with both hands to resize. Throw it away to remove it from the Playground.'),
     h('p', null, 'Open your left palm towards your face for the menu, and touch it with your right hand. Its pin, at the top left, keeps it in place. Size the work surface by its amber corners, set its height, and pinch Lock.'),
     pairing, status, h('footer', null, enter, close));
   const launch = h('button', { class: 'btn quest-launch', onclick: () => dialog.showModal() }, 'QUEST 3');

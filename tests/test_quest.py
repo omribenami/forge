@@ -135,6 +135,16 @@ def test_find_lists_models_with_pictures(tmp_path):
         assert client.post("/api/quest/wake/report", json={"best": .31, "ms": 40}).status_code == 204
 
 
+def test_notes_outlive_the_log(tmp_path):
+    with TestClient(create_app(Config(data_dir=str(tmp_path)), optional_components=False)) as client:
+        for text in ("physics got stuck", "נתקע"):
+            assert client.post("/api/quest/note", json={"text": text, "state": "physics off"}).status_code == 204
+        assert client.post("/api/quest/note", json={"text": ""}).status_code == 422
+    notes = [json.loads(line) for line in (tmp_path / "state" / "quest-notes.jsonl").read_text("utf-8").splitlines()]
+    assert [(n["text"], n["state"], n["by"]) for n in notes] == [("physics got stuck", "physics off", "user"), ("נתקע", "physics off", "user")]
+    assert all(n["at"] > 0 for n in notes)
+
+
 def test_look_describes_the_render(tmp_path, monkeypatch):
     app = create_app(Config(data_dir=str(tmp_path)), optional_components=False)
     asked = {}
