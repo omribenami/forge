@@ -5,8 +5,9 @@ import * as THREE from 'three';
 import type RAPIER from '@dimforge/rapier3d-compat';
 import type { PartPhysics } from '../types';
 import { open, pockets, train, type Pocket, type Train } from './shape';
+import { clip, linked, type Clip } from './clips';
 import { joints, room, type Joint } from './joints';
-import { lean, MATERIALS, meshVolume, resize, Sim, type Lean, type Link, type SimPart, type Solid } from './sim';
+import { lean, MATERIALS, meshVolume, resize, Sim, type Lean, type Link, type SimPart, type Snap, type Solid } from './sim';
 
 const V = THREE.Vector3, Q = THREE.Quaternion;
 export type Turn = [number, number, number, number];
@@ -24,9 +25,11 @@ export type Thing = {
   now?: Pose[];
 };
 /** What is read from a model once: whether it is a shell, its gears, joints, and what collides. At size 1. */
-type Known = { solids: Solid[]; shell: boolean; gears?: Train; joints?: Joint[]; lean?: Lean[]; pockets: Map<number, Pocket[][]> };
+type Known = { solids: Solid[]; shell: boolean; gears?: Train; joints?: (Joint & { clip?: Clip })[]; lean?: Lean[]; pockets: Map<number, Pocket[][]> };
 const known = new Map<string, Known>();
-export const forget = () => known.clear();
+/** What was found between two solids of different models in this position. */
+const met = new Map<string, { at?: THREE.Vector3; c?: ReturnType<typeof clip> }>();
+export const forget = () => { known.clear(); met.clear(); };
 const DETAIL = 40;
 function read({ shape, solids }: Thing): Known {
   const old = shape && known.get(shape);
@@ -66,6 +69,8 @@ export type Built = {
   low: number; base: number; gears: { id: string; pieces: number[]; teeth: { sun: number; planet: number; ring: number } }[];
   /** pieces that move on their own; each group is one solid */
   links: { id: string; groups: number[][]; kinds: string[] }[];
+  /** models with parts that clip together, and pairs of models that hang in each other or are clipped */
+  clips: string[]; joined: { a: string; b: string; how: 'clip' | 'chain' }[];
   /** pairs that already cross */
   crossing: [string, string][];
 };
@@ -75,6 +80,8 @@ export type State = {
   inner?: number[][]; rpm: number;
   /** `inner` now has one matrix for every single piece */
   loose?: boolean;
+  /** clips that hold now */
+  clipped: number;
   /** hardest hit, J, and as a share of what the print should take */
   hitJ: number; load: number | null;
   grams: number;
@@ -121,18 +128,34 @@ export function balanced(at: THREE.Vector3[], n: number): Set<number> {
   choose(0, []);
   return new Set(best);
 }
-/** Which pieces are one solid, and the joints between those solids. A ring of joints is opened at its tightest one. */
-function apart(thing: Thing, found: Joint[]) {
+/** What a clip holds, N: a catch bends out of the way by its depth. A stiff one of 0.3 mm takes a firm pull, as on a small case. */
+const grip = (deep: number, ...of: Thing[]) => (deep ? Math.min(30, Math.max(8, 60 * deep * Math.min(...of.map((t) => MATERIALS[t.physics.material]?.stiffness ?? 3500)) / 3500)) : 5);
+/** Looking for clips takes time. When this much of it is gone, ms, the rest counts as one solid, or as not joined. */
+const PATIENCE = 4000;
+/** Joints, and which of the parts that touch are only clipped together. */
+function hunt(solids: Solid[]): (Joint & { clip?: Clip })[] {
+  const found = joints(solids), start = performance.now();
+  return found.map((j) => {
+    const c = j.kind === 'fixed' && performance.now() - start < PATIENCE ? clip(solids[j.a], solids[j.b]) : undefined;
+    return c ? { ...j, clip: { a: j.a, b: j.b, ...c } } : j;
+  });
+}
+/** Which pieces are one solid, and the joints and clips between those solids. A ring of joints is opened at its tightest one. */
+function apart(thing: Thing, found: (Joint & { clip?: Clip })[]) {
   const forest = () => { const up = thing.solids.map((_, i) => i), top = (i: number): number => (up[i] === i ? i : top(up[i])); return { top, join: (a: number, b: number) => { up[Math.max(top(a), top(b))] = Math.min(top(a), top(b)); } }; };
-  const solid = forest(), chain = forest(), links: Link[] = [];
-  for (const j of found) if (j.kind === 'fixed') { solid.join(j.a, j.b); chain.join(j.a, j.b); }
+  const solid = forest(), chain = forest(), links: Link[] = [], snaps: Snap[] = [], all = forest();
+  for (const j of found) if (!j.clip) { all.join(j.a, j.b); if (j.kind === 'fixed') { solid.join(j.a, j.b); chain.join(j.a, j.b); } }
+  // Held together some other way as well: that never opens.
+  const clips = found.filter((j) => j.clip && (all.top(j.a) !== all.top(j.b) || (solid.join(j.a, j.b), chain.join(j.a, j.b), false)));
   const tops = [...new Set(thing.solids.map((_, i) => solid.top(i)))], name = (i: number) => { const k = tops.indexOf(solid.top(i)); return k ? thing.id + '#' + k : thing.id; };
   for (const j of found.filter((x) => x.kind !== 'fixed').sort((x, y) => room(y) - room(x))) {
     if (chain.top(j.a) === chain.top(j.b)) continue;
     chain.join(j.a, j.b);
     links.push({ a: name(j.a), b: name(j.b), kind: j.kind as Link['kind'], at: new V().copy(j.at), axis: new V().copy(j.axis), limits: j.limits });
   }
-  return { links, groups: tops.map((t, k) => ({ id: k ? thing.id + '#' + k : thing.id, pieces: thing.solids.flatMap((_, i) => (solid.top(i) === t ? [i] : [])) })) };
+  for (const { a, b, clip: c } of clips) if (!snaps.some((s) => [s.a, s.b].includes(name(a)) && [s.a, s.b].includes(name(b))))
+    snaps.push({ a: name(a), b: name(b), out: c!.out.clone(), bump: c!.bump, exit: c!.exit, newtons: grip(c!.deep, thing) });
+  return { links, snaps, groups: tops.map((t, k) => ({ id: k ? thing.id + '#' + k : thing.id, pieces: thing.solids.flatMap((_, i) => (solid.top(i) === t ? [i] : [])) })) };
 }
 const vec = (a: number[]) => new V(a[0], a[1], a[2]), quat = (a: Turn) => new Q(a[0], a[1], a[2], a[3]);
 
@@ -148,7 +171,7 @@ export class Workbench {
 
   constructor(R: typeof RAPIER, { things: given, magnets, gravity, moving, plate: mode = 'auto', floor = 0, ground, place, surface }: Setup, /** what is being prepared now */ doing?: (id: string) => void) {
     const plate = place ? 'none' : mode;
-    const parts: SimPart[] = [], built: Built = this.built = { magnets: [], pockets: {}, floor: 0, low: 0, base: 0, gears: [], links: [], crossing: [] }, links: Link[] = [];
+    const parts: SimPart[] = [], built: Built = this.built = { magnets: [], pockets: {}, floor: 0, low: 0, base: 0, gears: [], links: [], clips: [], joined: [], crossing: [] }, links: Link[] = [], snaps: Snap[] = [];
     this.g = gravity;
     const box = new THREE.Box3(), found: { thing: Thing; pocket: Pocket }[] = [];
     const infos = new Map<Thing, Known>(), things = given.map((t) => {
@@ -168,11 +191,14 @@ export class Workbench {
       let off: THREE.Vector3 | undefined;
       if (moving && !shell && !gears && thing.solids.length > 1) {
         // Read at size 1: what is a narrow gap there is one at any size.
-        const found = info.joints ??= joints(info.solids);
-        const split = apart(thing, found.map((j) => ({ ...j, at: j.at.clone().multiplyScalar(zoom), limits: j.kind === 'slide' && j.limits ? [j.limits[0] * zoom, j.limits[1] * zoom] : j.limits })));
+        const found = info.joints ??= hunt(info.solids);
+        const split = apart(thing, found.map((j) => ({ ...j, at: j.at.clone().multiplyScalar(zoom), limits: j.kind === 'slide' && j.limits ? [j.limits[0] * zoom, j.limits[1] * zoom] : j.limits,
+          clip: j.clip && { ...j.clip, bump: j.clip.bump * zoom, exit: j.clip.exit * zoom } })));
         if (split.groups.length > 1) {
           groups.splice(0, 1, ...split.groups);
           links.push(...split.links);
+          snaps.push(...split.snaps);
+          if (split.snaps.length) built.clips.push(thing.id);
           built.links.push({ id: thing.id, groups: groups.map((g) => g.pieces), kinds: split.links.map((l) => l.kind) });
         }
       }
@@ -204,6 +230,7 @@ export class Workbench {
       }
       return { thing, groups, off, magnets: mine, pieces: gears?.members.map((m) => m.index) || [], holding: false, on: [] };
     });
+    if (moving) this.meet(links, snaps);
     // Magnets need something to hold on to. Without steel in the scene, a plate waits where they face.
     built.low = box.min.z;
     const slab = (at: THREE.Vector3, turn: THREE.Quaternion, size: [number, number, number]) => {
@@ -259,14 +286,42 @@ export class Workbench {
     if (place) slab(vec(place.position), quat(place.quaternion), place.size);
     built.base = Math.min(box.min.z, surface ?? Infinity);
     built.floor = Math.min(built.low, ground ?? built.base + floor);
-    this.sim = new Sim(R, parts, built.floor, 160, DETAIL, links);
+    this.sim = new Sim(R, parts, built.floor, 160, DETAIL, links, snaps);
     this.sim.fragile = true;
     this.sim.gravity(gravity, 0);
     for (const { thing, groups } of this.things) if (thing.now?.length === groups.length) {
       thing.now.forEach((n, i) => this.sim.put(groups[i].id, vec(n.position), quat(n.quaternion)));
       // Its magnets ride along: they are part of the same solid.
     }
+    this.sim.settle();
     built.crossing = this.sim.overlaps.filter((pair) => !pair.some((id) => id.includes('#'))) as [string, string][];
+  }
+
+  /** Parts of different models that the user has put into each other: linked like a chain, or clipped together. */
+  private meet(links: Link[], snaps: Snap[]) {
+    const start = performance.now(), root = (t: Thing): string => { const on = this.things.find((o) => o.thing.id === t.physics.glued_to); return on ? root(on.thing) : t.id; };
+    const boxes = this.things.map(({ thing: t }) => this.corners.get(t)!.map((points) => new THREE.Box3().setFromArray(points).applyMatrix4(new THREE.Matrix4().compose(vec(t.position), quat(t.quaternion), new V(1, 1, 1)))));
+    this.things.forEach((x, i) => this.things.slice(i + 1).forEach((y, k) => {
+      if (root(x.thing) === root(y.thing)) return;
+      const back = new THREE.Matrix4().compose(vec(x.thing.position), quat(x.thing.quaternion), new V(1, 1, 1)).invert().multiply(new THREE.Matrix4().compose(vec(y.thing.position), quat(y.thing.quaternion), new V(1, 1, 1)));
+      // What stands fast, or cradles a hollow thing, may well reach into it.
+      const free = ![x, y].some(({ thing: t }) => t.physics.held || read(t).shell);
+      const seen = new Set<string>(), of = (t: (typeof this.things)[number], n: number) => (t.groups.find((g) => g.pieces.includes(n)) || t.groups[0]).id;
+      x.thing.solids.forEach((a, m) => y.thing.solids.forEach((b, n) => {
+        const pair = of(x, m) + '|' + of(y, n);
+        if (seen.has(pair) || !boxes[i][m].intersectsBox(boxes[i + 1 + k][n]) || performance.now() - start > PATIENCE) return;
+        const key = x.thing.shape && y.thing.shape && [x.thing.shape, y.thing.shape, x.thing.zoom, y.thing.zoom, m, n, ...back.elements.map((e) => e.toFixed(3))].join('|'), before = key ? met.get(key) : undefined;
+        const v = new V(), there = { indices: b.indices, vertices: new Float32Array(b.vertices.length) };
+        if (!before) for (let q = 0; q < b.vertices.length; q += 3) v.fromArray(b.vertices, q).applyMatrix4(back).toArray(there.vertices, q);
+        const c = before ? before.c : clip(a, there), at = before ? before.at : c ? undefined : linked(a, there, free);
+        if (key) met.set(key, { at, c });
+        if (!at && !c) return;
+        seen.add(pair);
+        if (at) links.push({ a: of(x, m), b: of(y, n), kind: 'ball', at, axis: new V(0, 0, 1), across: true });
+        else snaps.push({ a: of(x, m), b: of(y, n), out: c!.out, bump: c!.bump, exit: c!.exit, newtons: grip(c!.deep, x.thing, y.thing) });
+        this.built.joined.push({ a: x.thing.id, b: y.thing.id, how: at ? 'chain' : 'clip' });
+      }));
+    }));
   }
 
   /** The outermost points of each piece, mm, in the frame of its thing. */
@@ -410,7 +465,7 @@ export class Workbench {
       }
       return { id: thing.id, loose, position: p.toArray(), quaternion: q.toArray() as Turn, inner, rpm: g?.rpm || 0, hitJ: worst.hitJ, load: worst.load,
         grams: all.reduce((s, r) => s + r.grams, 0) + magnets.reduce((s, id) => s + sim.reading(id)!.grams, 0),
-        magnetN: magnets.reduce((s, id) => s + sim.reading(id)!.magnetN, 0), holding, moving: all.some((r) => r.moving), on: on.map((id) => (id === FLOOR ? 'steel' : id)) };
+        magnetN: magnets.reduce((s, id) => s + sim.reading(id)!.magnetN, 0), holding, clipped: groups.reduce((n, o) => n + sim.clipped(o.id), 0), moving: all.some((r) => r.moving), on: on.map((id) => (id === FLOOR ? 'steel' : id)) };
     });
   }
   dispose(): void { this.sim.dispose(); }

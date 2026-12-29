@@ -17,7 +17,7 @@ export type Joint = {
 const LOOSE = 0.9, TIGHT = 0.05;
 
 /** Eigenvectors of a symmetric matrix, smallest eigenvalue first (Jacobi). */
-function eigen(m: number[][]) {
+export function eigen(m: number[][]) {
   const n = m.length, a = m.map((r) => [...r]), v = a.map((_, i) => a.map((_, j) => +(i === j)));
   for (let sweep = 0; sweep < 40; sweep++) {
     let off = 0;
@@ -34,10 +34,10 @@ function eigen(m: number[][]) {
   return a.map((_, i) => ({ value: a[i][i], vector: v.map((r) => r[i]) })).sort((x, y) => x.value - y.value);
 }
 
-const geometry = (vertices: Float32Array, index: Uint32Array) => new THREE.BufferGeometry()
+export const geometry = (vertices: Float32Array, index: Uint32Array) => new THREE.BufferGeometry()
   .setAttribute('position', new THREE.BufferAttribute(vertices, 3)).setIndex(new THREE.BufferAttribute(index, 1));
 /** Only the triangles that reach into a box. */
-function near(s: Solid, box: THREE.Box3): Uint32Array {
+export function near(s: Solid, box: THREE.Box3): Uint32Array {
   const { vertices: v, indices: ix } = s, out: number[] = [], { min, max } = box;
   for (let i = 0; i < ix.length; i += 3) {
     let inside = true;
@@ -52,7 +52,7 @@ function near(s: Solid, box: THREE.Box3): Uint32Array {
 
 type Touch = { p: THREE.Vector3; n: THREE.Vector3; w: number; gap: number };
 /** Points of a that face b across a narrow gap. */
-function facing(a: Solid, ia: Uint32Array, b: Solid, ib: Uint32Array, box: THREE.Box3): Touch[] {
+export function facing(a: Solid, ia: Uint32Array, b: Solid, ib: Uint32Array, box: THREE.Box3): Touch[] {
   if (!ia.length || !ib.length) return [];
   const tree = new MeshBVH(geometry(b.vertices, ib.slice())), [p, q, r] = [new V(), new V(), new V()], n = new V(), all: Touch[] = [];
   let total = 0;
@@ -98,7 +98,7 @@ function freedoms(points: Touch[]) {
 /** Trying turns takes time. When this much of it is gone, ms, what was not tried counts as free. */
 const PATIENCE = 6000;
 /** Points spread evenly over a surface. */
-function spread(vertices: Float32Array, ix: Uint32Array, count: number): THREE.Vector3[] {
+export function spread(vertices: Float32Array, ix: Uint32Array, count: number): THREE.Vector3[] {
   const [p, q, r] = [new V(), new V(), new V()], areas = new Float64Array(ix.length / 3), out: THREE.Vector3[] = [];
   let total = 0, owed = 0;
   const corner = (i: number) => { p.fromArray(vertices, ix[i * 3] * 3); q.fromArray(vertices, ix[i * 3 + 1] * 3).sub(p); r.fromArray(vertices, ix[i * 3 + 2] * 3).sub(p); };
@@ -118,7 +118,7 @@ function spread(vertices: Float32Array, ix: Uint32Array, count: number): THREE.V
 type Hits = (move: THREE.Matrix4) => boolean;
 /** Do two shapes cross when one is moved? Dense meshes are compared at points of their surfaces: every pair of
  * triangles takes minutes, and a crossing smaller than the spacing of the points is no reason for a joint to stop. */
-function crossing(a: Float32Array, ia: Uint32Array, b: Float32Array, ib: Uint32Array): Hits {
+export function crossing(a: Float32Array, ia: Uint32Array, b: Float32Array, ib: Uint32Array): Hits {
   const still = new MeshBVH(geometry(a, ia.slice())), moving = geometry(b, ib.slice()), tree = moving.boundsTree = new MeshBVH(moving);
   const exact: Hits = (m) => still.intersectsGeometry(moving, m);
   if (ia.length + ib.length < 3 * 6000) return exact;

@@ -73,7 +73,23 @@ export type SimPart = {
 };
 
 /** Two parts that share a pivot or a rail. `at` (mm) and `axis` are in the frame the parts have in common at the start. */
-export type Link = { a: string; b: string; kind: 'hinge' | 'ball' | 'slide'; at: THREE.Vector3; axis: THREE.Vector3; limits?: [number, number] };
+export type Link = { a: string; b: string; kind: 'hinge' | 'ball' | 'slide'; at: THREE.Vector3; axis: THREE.Vector3; limits?: [number, number];
+  /** between two models that hang in each other: they stay solid to everything but the two parts */
+  across?: boolean };
+/** Two parts that clip together, as they are at the start: b comes off along `out` (in the frame of a), past a catch at
+ * `bump`, clear of a at `exit`, mm. `newtons`: what the catch holds. */
+export type Snap = { a: string; b: string; out: THREE.Vector3; bump: number; exit: number; newtons: number };
+type Catch = { a: Body; b: Body; mate: THREE.Matrix4; out: THREE.Vector3; bump: number; exit: number; most: number;
+  /** how far b is out, cm: 0 when it is clipped in, nothing when the two are apart */
+  s?: number; joint?: RAPIER.ImpulseJoint;
+  /** snapping past the catch, to here */
+  to?: number;
+  /** where a hand brought it, not yet in line */
+  off: THREE.Vector3; turn: THREE.Quaternion;
+  /** just came off, so it does not slip back in at once */
+  shy: boolean;
+  /** both as one body, in their place while the clip holds, and what their parts were like before */
+  whole?: Body; on?: boolean; was?: Pick<Part, 'body' | 'local' | 'colliders' | 'ground'>[] };
 
 type Pole = { at: THREE.Vector3; q: number };
 type Part = SimPart & {
@@ -108,6 +124,9 @@ type Body = { rb: RAPIER.RigidBody; parts: Part[]; held: boolean; start: THREE.M
   heavy: number; calm: number; was: number; inertia: THREE.Vector3; frame: THREE.Quaternion; com: THREE.Vector3; gears?: Gears;
   /** everything that hangs together by joints, and how much more inertia this one has while a hand carries it all */
   chain?: Body[]; hand: number;
+  /** the part of `chain` that never comes apart */
+  own?: Body[];
+
   /** its pieces, flying apart after a hit that was too hard; the body itself is out of the world meanwhile */
   debris?: RAPIER.RigidBody[] };
 /** A ball joint swings this far, radians, about its socket. */
@@ -134,6 +153,8 @@ const meets = (member: number, others: number) => ((member << 16) | others) >>> 
 const JOINT_RUB = 12;
 /** Fastest that a hand throws (cm/s) and spins (rad/s) a part. */
 const THROW = 400, TWIRL = 20;
+/** Clips: how hard a hand pulls for each cm that it is ahead of what it holds, dyn, how fast a catch snaps, cm/s, and how close two parts have to come to slip together, cm and radians. */
+const PULL = 20 * DYN, SNAP = 15, AIM = { ahead: 0.25, side: 0.35, turn: 0.35 };
 const PULL_LIMIT = 500 * DYN;
 /** Share of a printed part that carries a typical corner or edge impact. */
 const LOADED = 0.03;
@@ -273,6 +294,8 @@ export class Sim {
   /** magnet forces between parts that have not moved against each other */
   private still = new Map<string, { rel: number[]; force: THREE.Vector3; torque: THREE.Vector3 }>();
   private cones: Cone[] = [];
+  private catches: Catch[] = [];
+  private across: { a: Body; b: Body; ina: THREE.Vector3; inb: THREE.Vector3; joint?: RAPIER.ImpulseJoint }[] = [];
   private ground: RAPIER.Collider;
   /** things made of several pieces come apart when hit harder than they should take */
   fragile = false;
@@ -287,7 +310,7 @@ export class Sim {
 
   /** `rate`: steps a second while there are magnets. `detail`: how many times the smallest feature that
    * collisions see in a dense mesh fits its size. Lower both for a slow device. */
-  constructor(private R: Rapier, parts: SimPart[], private floorMm: number, rate = 480, private detail = 80, links: Link[] = []) {
+  constructor(private R: Rapier, parts: SimPart[], private floorMm: number, rate = 480, private detail = 80, links: Link[] = [], snaps: Snap[] = []) {
     this.world = new R.World({ x: 0, y: 0, z: -EARTH });
     const ids = new Map(parts.map((p) => [p.id, p]));
     this.dt = parts.some((p) => MATERIALS[p.physics.material]?.magnet) ? 1 / rate : 1 / Math.min(rate, 240);
@@ -295,7 +318,7 @@ export class Sim {
     const solver = this.world.integrationParameters;
     solver.numSolverIterations = 12;
     // A firm hand on one end of a light chain: its joints only keep their limits when solved thoroughly.
-    if (links.length) solver.numInternalPgsIterations = 4;
+    if (links.length || snaps.length) solver.numInternalPgsIterations = 4;
     // A small magnet is pressed on with hundreds of times its weight: contacts must be stiff and seen early.
     solver.normalizedPredictionDistance = 0.02;
     solver.contact_natural_frequency = 0.25 / this.dt;
@@ -310,6 +333,14 @@ export class Sim {
     for (const p of parts) groups.set(find(p.id), [...(groups.get(find(p.id)) || []), p]);
     for (const [id, group] of groups) this.addBody(ids.get(id)!, group);
     this.link(links);
+    for (const { a, b, out, bump, exit, newtons } of snaps) {
+      const p = this.parts.get(a)?.body, q = this.parts.get(b)?.body;
+      if (!p || !q || p === q) continue;
+      const c: Catch = { a: p, b: q, mate: p.start.clone().invert().multiply(q.start), out: out.clone(), bump: bump / 10, exit: exit / 10, most: newtons * DYN, off: new V(), turn: new Q(), shy: false };
+      this.catches.push(c);
+      this.join(c, 0);
+    }
+    this.rechain();
     this.world.step();   // fills contacts; every body is put back below
     this.giveWay();
     for (let i = 0; i < parts.length; i++) for (let j = i + 1; j < parts.length; j++) {
@@ -331,6 +362,11 @@ export class Sim {
       const a = p.body, b = q.body, axis = way(a);
       const joint = l.kind === 'ball' ? R.JointData.spherical(spot(a), spot(b)) : l.kind === 'slide' ? R.JointData.prismatic(spot(a), spot(b), axis) : R.JointData.revolute(spot(a), spot(b), axis);
       const made = world.createImpulseJoint(joint, a.rb, b.rb, true);
+      if (l.across) {
+        made.setContactsEnabled(false);
+        this.across.push({ a, b, ina: spot(a), inb: spot(b), joint: made });
+        continue;
+      }
       if (l.kind !== 'ball') {
         const unit = made as RAPIER.UnitImpulseJoint;
         // Set on the joint itself: the engine ignores the limits of a hinge's description.
@@ -339,7 +375,7 @@ export class Sim {
       }
       if (l.kind === 'ball' && l.limits) this.cones.push({ a, b, ina: axis, inb: way(b), most: l.limits[1] });
       const chain = [...new Set([...(a.chain || [a]), ...(b.chain || [b])])];
-      for (const c of chain) c.chain = chain;
+      for (const c of chain) c.chain = c.own = chain;
     }
     const chains = [...new Set(this.bodies.flatMap((b) => (b.chain ? [b.chain] : [])))];
     chains.forEach((chain, i) => {
@@ -349,6 +385,198 @@ export class Sim {
         for (const p of b.parts) for (const c of p.colliders) c.setCollisionGroups(meets(bit, c.collisionGroups() & 0xffff & ~bit));
       }
     });
+  }
+
+  /** Who a hand carries along when it takes one: joints, and clips while they hold. */
+  private rechain(): void {
+    if (!this.catches.length && !this.across.length) return;
+    for (const b of this.bodies) b.chain = b.own;
+    for (const { a, b } of [...this.catches, ...this.across].filter((c) => c.joint)) {
+      const chain = [...new Set([...(a.chain || [a]), ...(b.chain || [b])])];
+      for (const c of chain) c.chain = chain;
+    }
+    for (const b of this.bodies) if (b.chain) this.brace(b); else b.hand = 1;
+  }
+
+  // Clips. The two parts are rigid and their stand-ins coarse, so the catch is not left to contacts: from the moment
+  // one is lined up in front of the other they are joined, and what the hands do decides how far it is in.
+  private join(c: Catch, s: number): void {
+    const { com } = c.b, frame = this.matrix(c.a).invert().multiply(this.matrix(c.b));
+    c.s = s;
+    c.to = undefined;
+    c.off = com.clone().applyMatrix4(frame).sub(this.seat(c));
+    c.turn = new Q().setFromRotationMatrix(frame).multiply(new Q().setFromRotationMatrix(c.mate).invert());
+    if (c.joint) return;
+    c.joint = this.world.createImpulseJoint(this.R.JointData.fixed(this.seat(c), new Q().setFromRotationMatrix(c.mate), com, new Q()), c.a.rb, c.b.rb, true);
+    c.joint.setContactsEnabled(false);
+  }
+  /** A joint between two bodies turns every knock into a bounce. While a clip holds and nobody pulls, the two are one body. */
+  private weld(c: Catch): void {
+    const { a, b } = c, all = [...a.parts, ...b.parts];
+    if (c.on || a.own || b.own || !this.bodies.includes(a) || !this.bodies.includes(b) || this.across.some((l) => l.joint && [a, b].some((x) => x === l.a || x === l.b))) return;
+    if (c.joint) { this.world.removeImpulseJoint(c.joint, true); c.joint = undefined; }
+    let w = c.whole;
+    const into = (p: Part) => (a.parts.includes(p) ? new THREE.Matrix4() : c.mate.clone());
+    if (!w) {
+      const rb = this.world.createRigidBody(this.R.RigidBodyDesc.dynamic().setCcdEnabled(true).setAngularDamping(0.15).setLinearDamping(0.02));
+      w = c.whole = { ...a, rb, parts: all, mass: a.mass + b.mass, force: new V(), torque: new V(), hand: 1, heavy: 1, calm: 0, was: 0, inertia: new V(), frame: new Q(), com: new V(), chain: undefined };
+      c.was = all.map((p) => {
+        const copy = (o: RAPIER.Collider) => {
+          const at = into(p).multiply(new THREE.Matrix4().compose(new V().copy(o.translationWrtParent()!), new Q().copy(o.rotationWrtParent()!), new V(1, 1, 1))), t = new V(), q = new Q();
+          at.decompose(t, q, new V());
+          const n = this.world.createCollider(new this.R.ColliderDesc(o.shape).setTranslation(t.x, t.y, t.z).setRotation(q).setMass(o.mass()).setFriction(o.friction()).setRestitution(o.restitution())
+            .setRestitutionCombineRule(o.restitutionCombineRule()).setCollisionGroups(o.collisionGroups()), rb);
+          return n;
+        };
+        const extra = Array.from({ length: p.body.rb.numColliders() }, (_, i) => p.body.rb.collider(i)).filter((o) => p === p.body.parts[0] && !p.body.parts.some((x) => x.colliders.includes(o) || x.ground.includes(o)));
+        const next = { body: w!, local: into(p).multiply(p.local), colliders: p.colliders.map(copy), ground: p.ground.map(copy) };
+        extra.forEach(copy);
+        for (const o of next.colliders) this.owner.set(o.handle, p);
+        return next;
+      });
+      rb.recomputeMassPropertiesFromColliders();
+      const i = w.inertia.copy(rb.principalInertia());
+      w.frame.copy(rb.principalInertiaLocalFrame() as THREE.Quaternion);
+      w.com.copy(rb.localCom());
+      w.spin = Math.min(i.x, i.y, i.z);
+    }
+    const speed = new V().copy(a.rb.linvel()), turning = new V().copy(a.rb.angvel()), at = this.matrix(a);
+    this.trade(c, w);
+    w.held = a.held || b.held;
+    w.rb.setEnabled(true);
+    w.rb.setBodyType(w.held ? this.R.RigidBodyType.Fixed : this.R.RigidBodyType.Dynamic, true);
+    this.place(w, at);
+    if (!w.held) { w.rb.setLinvel(speed.add(turning.clone().cross(new V().copy(w.rb.worldCom()).sub(a.rb.worldCom()))), true); w.rb.setAngvel(turning, true); }
+    for (const x of [a, b]) x.rb.setEnabled(false);
+    this.bodies = [...this.bodies.filter((x) => x !== a && x !== b), w];
+    w.force.set(0, 0, 0); w.torque.set(0, 0, 0);
+    c.on = true;
+  }
+  /** Two again, joined where they were. */
+  private split(c: Catch): void {
+    if (!c.on) return;
+    const { a, b } = c, w = c.whole!, at = this.matrix(w), speed = new V().copy(w.rb.linvel()), turning = new V().copy(w.rb.angvel()), com = new V().copy(w.rb.worldCom());
+    this.trade(c, w);
+    w.rb.setEnabled(false);
+    for (const x of [a, b]) {
+      x.rb.setEnabled(true);
+      x.rb.setBodyType(x.held ? this.R.RigidBodyType.Fixed : this.R.RigidBodyType.Dynamic, true);
+      this.place(x, x === a ? at : at.clone().multiply(c.mate));
+      x.force.set(0, 0, 0); x.torque.set(0, 0, 0);
+      if (!x.held) { x.rb.setLinvel(turning.clone().cross(new V().copy(x.rb.worldCom()).sub(com)).add(speed), true); x.rb.setAngvel(turning, true); }
+    }
+    this.bodies = [...this.bodies.filter((x) => x !== w), a, b];
+    c.on = false;
+  }
+  /** What the parts are to the rest of the world changes places with what they were. The hands on them stay where they are. */
+  private trade(c: Catch, w: Body): void {
+    const turn = new Q().setFromRotationMatrix(c.mate), back = c.mate.clone().invert();
+    w.parts.forEach((p, i) => {
+      const next = c.was![i];
+      c.was![i] = { body: p.body, local: p.local, colliders: p.colliders, ground: p.ground };
+      if (c.b.parts.includes(p)) for (const h of this.holds.values()) if (h.part === p) {
+        h.local.applyMatrix4(next.body === w ? c.mate : back);
+        h.grip?.multiply(next.body === w ? turn.clone().invert() : turn);
+      }
+      Object.assign(p, next);
+    });
+  }
+  private part(c: Catch): void {
+    this.split(c);
+    if (c.joint) this.world.removeImpulseJoint(c.joint, true);
+    c.joint = c.s = undefined;
+    c.shy = true;
+  }
+  /** Where the middle of b belongs, in the frame of a. */
+  private seat(c: Catch) { return c.b.com.clone().applyMatrix4(c.mate).addScaledVector(c.out, c.s || 0); }
+  /** How b lies in front of a, from where it would be clipped in: along the way out, beside it, and turned. */
+  private aside(c: Catch) {
+    const frame = this.matrix(c.a).invert().multiply(this.matrix(c.b)), o = c.b.com.clone().applyMatrix4(frame).sub(c.b.com.clone().applyMatrix4(c.mate)), along = o.dot(c.out);
+    return { along, side: o.addScaledVector(c.out, -along).length(), turn: new Q().setFromRotationMatrix(frame).angleTo(new Q().setFromRotationMatrix(c.mate)) };
+  }
+  /** Which clips hold, after everything was put somewhere. */
+  settle(): void {
+    for (const c of this.catches) this.split(c);
+    for (const c of this.catches) {
+      const { along, side, turn } = this.aside(c), near = side < 0.12 && turn < 0.1;
+      if (near && along > -0.12 && along < c.exit) this.join(c, along <= Math.max(0.02, c.bump * 0.6) ? 0 : Math.max(along, c.bump)); else { this.part(c); c.shy = false; }
+    }
+    for (const l of this.across) if (l.joint && l.ina.clone().applyMatrix4(this.matrix(l.a)).distanceTo(l.inb.clone().applyMatrix4(this.matrix(l.b))) > 1) { this.world.removeImpulseJoint(l.joint, true); l.joint = undefined; }
+    for (const c of this.catches) if (c.s === 0) this.weld(c);
+    this.rechain();
+  }
+  /** How many clips of a part hold right now. */
+  clipped(id: string): number { return this.catches.filter((c) => c.s === 0 && c.a.parts.some((p) => p.id === id)).length; }
+  private rests(b: Body): boolean {
+    let yes = false;
+    for (const p of b.parts) for (const c of [...p.colliders, ...p.ground]) if (!yes) this.world.contactPairsWith(c, (o) => { if (!yes) this.world.contactPair(c, o, (m) => { yes ||= m.numContacts() > 0; }); });
+    return yes;
+  }
+  private clip(): void {
+    const { dt } = this;
+    let changed = false;
+    for (const c of this.catches) {
+      if ((c.a.debris || c.b.debris) && !c.on) { if (c.joint) { this.part(c); changed = true; } continue; }
+      const way = c.out.clone().applyQuaternion(tmp.q.copy((c.on ? c.whole! : c.a).rb.rotation())), fixed = (b: Body) => (c.on ? b.held : b.rb.isFixed());
+      const now = (b: Body) => (c.on ? this.matrix(c.whole!).multiply(b === c.b ? c.mate : new THREE.Matrix4()) : this.matrix(b));
+      /** Where a hand wants its half to be. Pulled at an edge both halves only tilt, and still the hands move apart. */
+      const wanted = (b: Body) => {
+        const h = [...this.holds.values()].find((x) => b.parts.includes(x.part) && !x.gear);
+        if (!h) return undefined;
+        const turn = h.turn && h.grip ? h.turn.clone().multiply(h.grip) : new Q().copy(h.part.body.rb.rotation() as THREE.Quaternion);
+        const m = new THREE.Matrix4().compose(h.to.clone().sub(h.local.clone().applyQuaternion(turn)), turn, new V(1, 1, 1));
+        return c.on && b === c.b ? m.multiply(c.mate) : m;
+      };
+      if (this.test) {
+        // Pulled harder and harder, against everything else held fast.
+        const { part: { body }, dir, force } = this.test, pull = force * dir.dot(way) * (body === c.b ? 1 : body === c.a ? -1 : 0);
+        if (c.joint && pull > c.most) { this.part(c); changed = true; }
+        continue;
+      }
+      const la = wanted(c.a), lb = wanted(c.b);
+      if (c.s === undefined) {
+        if (la === undefined && lb === undefined) { c.shy = false; continue; }
+        const { along, side, turn } = this.aside(c), there = along < c.exit + AIM.ahead && along > c.bump * 0.5 && side < AIM.side && turn < AIM.turn;
+        if (along > c.exit + 2 * AIM.ahead || side > 2 * AIM.side || turn > 2 * AIM.turn) c.shy = false;
+        if (!there || c.shy) continue;
+        this.join(c, Math.min(along, c.exit * 0.95));      // well inside, or it would slip off again at once
+        changed = true;
+        continue;
+      }
+      // Two hands pull against each other. One pulls against what is clamped, and presses against what lies on something.
+      let stretch = 0, pull = 0;
+      if (la || lb) {
+        const { com } = c.b, far = com.clone().applyMatrix4((la || now(c.a)).clone().invert().multiply(lb || now(c.b))).sub(com.clone().applyMatrix4(c.mate)).dot(c.out) - c.s, other = lb ? c.a : c.b;
+        if (la && lb) { stretch = far; pull = far / 2; }
+        else if (fixed(other) || c.s && far < -0.15 && this.rests(other)) stretch = pull = far;
+      }
+      pull *= PULL;
+      if (c.to !== undefined) {
+        // Quick, but no jolt: in one step it would throw the parts into the air.
+        c.s += THREE.MathUtils.clamp(c.to - c.s, -SNAP * dt, SNAP * dt);
+        if (c.s === c.to) c.to = undefined;
+      } else if (c.s === 0) {
+        if (pull > c.most) {
+          if (c.on) { this.split(c); this.join(c, 0); }
+          c.to = Math.max(c.bump, 0.01);
+          changed = true;
+        } else if (!c.on) { this.weld(c); changed ||= !!c.on; }
+        if (c.on) continue;
+      } else if (la === undefined && lb === undefined) {
+        // Let go of half way: it closes, or falls off.
+        if (c.s < c.exit / 2) c.to = 0; else { this.part(c); changed = true; continue; }
+      } else {
+        c.s += Math.sign(stretch) * Math.min(Math.max(0, Math.abs(stretch) - 0.08) * 0.35, 40 * dt);
+        if (c.s <= c.bump) { c.s = c.bump; if (stretch < 0 && pull < -0.4 * c.most) c.to = 0; }
+        if (c.s >= c.exit) { this.part(c); changed = true; continue; }
+      }
+      c.off.multiplyScalar(Math.exp(-dt / 0.05));
+      c.turn.slerp(new Q(), 1 - Math.exp(-dt / 0.05));
+      c.joint!.setAnchor1(this.seat(c).add(c.off));
+      c.joint!.setFrameX1(c.turn.clone().multiply(new Q().setFromRotationMatrix(c.mate)));
+      if (stretch) { c.a.rb.wakeUp(); c.b.rb.wakeUp(); }
+    }
+    if (changed) this.rechain();
   }
 
   private addBody(origin: SimPart, group: SimPart[]): void {
@@ -544,6 +772,11 @@ export class Sim {
     if (!b || this.test || b.debris) return;
     if (b.gears) b.gears.locked = on && gear;
     for (const [hand, h] of this.holds) if (h.part.body === b) this.release(hand);
+    const c = this.catches.find((x) => x.on && x.whole === b), part = this.parts.get(id)!;
+    if (c) {
+      (c.a.parts.includes(part) ? c.a : c.b).held = on;
+      on = c.a.held || c.b.held;
+    }
     b.held = on;
     b.rb.setBodyType(on ? this.R.RigidBodyType.Fixed : this.R.RigidBodyType.Dynamic, true);
     for (const o of this.bodies) o.rb.wakeUp();
@@ -562,6 +795,7 @@ export class Sim {
   /** The pieces of a part go their own ways. They meet the ground and everything else, but not each other:
    * they start inside one another. */
   private shatter(part: Part): void {
+    for (const c of this.catches) if (c.on && c.whole === part.body) this.part(c);
     const { R, world } = this, b = part.body;
     if (part.solids.length < 2 || b.parts.length > 1 || b.gears || b.chain || b.debris || b.held || [...this.holds.values()].some((h) => h.part === part)) return;
     const at = new V(), turn = new Q(), speed = new V().copy(b.rb.linvel()), swing = new V().copy(b.rb.angvel()), com = new V().copy(b.rb.worldCom());
@@ -595,6 +829,7 @@ export class Sim {
 
   /** Put a part somewhere, at rest (mm). */
   put(id: string, position: THREE.Vector3, quaternion: THREE.Quaternion): void {
+    for (const c of this.catches) this.split(c);
     const p = this.parts.get(id);
     if (p && !p.body.held) this.place(p.body, new THREE.Matrix4().compose(position.clone().divideScalar(10), quaternion, new V(1, 1, 1)).multiply(p.local.clone().invert()));
   }
@@ -677,6 +912,7 @@ export class Sim {
 
   /** Back to the assembly as designed, optionally lifted for a drop. */
   reset(liftMm = 0): void {
+    for (const c of this.catches) this.split(c);
     for (const b of this.moving.keys()) b.rb.setBodyType(this.R.RigidBodyType.Fixed, true);
     this.moving.clear();
     this.stopPull();
@@ -693,12 +929,13 @@ export class Sim {
       if (b.debris) { for (const rb of b.debris) this.world.removeRigidBody(rb); b.debris = undefined; b.rb.setEnabled(true); }
       if (b.gears) b.gears.angle = b.gears.speed = 0;
       if (!b.held && b.rb.isFixed()) b.rb.setBodyType(this.R.RigidBodyType.Dynamic, true);
-      const on = !liftMm && this.clinging?.find((c) => c.bodies.includes(b));
+      const on = !liftMm && this.clinging?.find((c) => c.bodies.some((x) => x === b || this.catches.some((k) => k.whole === x && (k.a === b || k.b === b))));
       this.place(b, b.held ? b.start : on ? on.to.start.clone().multiply(on.first.clone().invert()).multiply(b.start)
         : new THREE.Matrix4().makeTranslation(0, 0, liftMm / 10).multiply(b.start));
       b.rb.resetForces(true); b.rb.resetTorques(true);
       for (const p of b.parts) { p.hit = 0; p.pull.set(0, 0, 0); }
     }
+    if (this.catches.length || this.across.length) this.settle();
   }
 
   /** `g` in units of Earth gravity; `tilt` leans the floor and everything on it towards +X. */
@@ -716,10 +953,12 @@ export class Sim {
     position.multiplyScalar(10);
   }
 
+  /** The body a part has when the clips of it are open. */
+  private half(p: Part): Body { const c = this.catches.find((x) => x.on && x.whole === p.body); return c ? (c.a.parts.includes(p) ? c.a : c.b) : p.body; }
   /** Take hold of a part, or of gear number `gear` inside it. `hand` tells several hands apart. */
   grab(id: string, pointMm: THREE.Vector3, hand = 'mouse', turn?: THREE.Quaternion, gear?: number): boolean {
     const part = this.parts.get(id);
-    if (!part || this.test || part.body.debris || (part.body.held && gear === undefined)) return false;
+    if (!part || this.test || part.body.debris || (this.half(part).held && gear === undefined)) return false;
     this.release(hand);
     const to = pointMm.clone().divideScalar(10), { body } = part, frame = this.matrix(body);
     const hold: Hold = { part, to, local: to.clone().applyMatrix4(frame.clone().invert()), turn: turn?.clone(), strength: turn ? 2e6 : 3e5, path: [{ t: this.time, at: to.clone() }] };
@@ -775,7 +1014,7 @@ export class Sim {
       const at = new V().copy(body.rb.worldCom()), mass = body.chain.reduce((m, b) => m + b.mass, 0);
       const reach = Math.max(1, ...body.chain.map((b) => new V().copy(b.rb.worldCom()).distanceTo(at)));
       const mine = [...this.holds.values()].some((h) => h.part.body === body && h.turn);
-      body.hand = mine ? Math.min(2000, Math.max(20 * mass / body.mass, 8 * mass * reach / body.spin)) : 1;
+      body.hand = mine ? Math.min(2000, body.own ? Math.max(20 * mass / body.mass, 8 * mass * reach / body.spin) : 3 * mass / body.mass) : 1;
     }
     if (body.held || this.test) return;
     const mine = [...this.holds.values()].filter((h) => h.part.body === body), alone = mine.length > 0 && mine.every((h) => h.gear);
@@ -987,7 +1226,9 @@ export class Sim {
     this.handN = 0;
     this.pulled = null;
     this.moving.clear();
-    for (const b of this.bodies) b.rb.setBodyType(b === part.body || (part.body.chain?.includes(b) && !b.held) ? this.R.RigidBodyType.Dynamic : this.R.RigidBodyType.Fixed, true);
+    for (const c of this.catches) if (c.on) { this.split(c); this.join(c, 0); }
+    this.rechain();
+    for (const b of this.bodies) b.rb.setBodyType(b === part.body || (part.body.own?.includes(b) && !b.held) ? this.R.RigidBodyType.Dynamic : this.R.RigidBodyType.Fixed, true);
     this.test = { part, dir: dir.clone().normalize(), force: 0, from: new V().copy(part.body.rb.translation()), t: 0 };
   }
   get pulling(): number | null { return this.test ? this.test.force / DYN : null; }
@@ -1135,8 +1376,9 @@ export class Sim {
       } else torque.add(at.sub(rb.worldCom()).cross(f).multiplyScalar(0.3)).addScaledVector(swing, -spin * 12);
     }
     for (const b of this.bodies) if (b.gears) this.turnGears(b, b.gears);
+    if (this.catches.length) this.clip();
     if (this.test) {
-      const t = this.test, weight = (t.part.body.chain || [t.part.body]).reduce((s, b) => s + b.mass, 0) * EARTH;
+      const t = this.test, weight = (t.part.body.own || [t.part.body]).reduce((s, b) => s + b.mass, 0) * EARTH;
       t.t += dt;
       // Let it settle first, then ramp: gently at first, faster once the hold proves strong.
       if (t.t > 0.3) t.force += dt * Math.max(1 * DYN, weight, t.force * 0.6);
@@ -1181,8 +1423,10 @@ export class Sim {
         if (other) struck.add(other);
       });
       for (const p of struck) {
-        p.hit = Math.max(p.hit, hit);
-        if (this.fragile && p.limit !== null && hit > p.limit) this.shatter(p);
+        // The two halves of a closed clip share a blow as one solid thing would.
+        const mine = p.body === b && this.catches.some((c) => c.on && c.whole === b) ? hit * p.mass / b.mass : hit;
+        p.hit = Math.max(p.hit, mine);
+        if (this.fragile && p.limit !== null && mine > p.limit) this.shatter(p);
       }
       if (hit > (this.knock?.joules ?? 1e-5)) this.knock = { id: b.parts[0].id, joules: hit };
     });
@@ -1190,7 +1434,7 @@ export class Sim {
       const t = this.test, id = t.part.id, moved = tmp.a.copy(t.part.body.rb.translation()).sub(t.from).dot(t.dir);
       if (moved > 0.1 || t.force > PULL_LIMIT) {
         // Report the hold itself: lifting has to beat the part's own weight too.
-        const weight = (t.part.body.chain || [t.part.body]).reduce((s, b) => s + (b.held ? 0 : b.mass), 0) * -t.dir.dot(tmp.b.set(g.x, g.y, g.z));
+        const weight = (t.part.body.own || [t.part.body]).reduce((s, b) => s + (b.held ? 0 : b.mass), 0) * -t.dir.dot(tmp.b.set(g.x, g.y, g.z));
         this.pulled = { id, newtons: Math.max(0, t.force - Math.max(0, weight)) / DYN, released: moved > 0.1 };
         this.stopPull();
       }

@@ -8,6 +8,7 @@ import { buildPrimitive, REF_PALETTE } from '../viewer/refs';
 import { HOLO_TINTS } from '../viewer/shared';
 import { ToolpathView } from '../viewer/toolpath';
 import { styles, type Style } from './hologram';
+import { DESK_Y } from './desk';
 import { Piece, transform } from './manipulation';
 
 export const stages = ['Model', 'Playground', 'Plate', 'Sliced', 'Live'] as const;
@@ -505,6 +506,7 @@ export class Content {
       transform(this.all(), new V().copy(bounds(this.parts).getCenter(new V())), new V(), undefined, 1 / view);
       this.view.scale.setScalar(1);
       for (const p of this.parts) p.scale.setScalar(1);
+      this.stand();
     });
   }
 
@@ -513,6 +515,12 @@ export class Content {
     const box = bounds(this.parts.filter(p => p.visible));
     if (box.isEmpty()) return;
     transform(this.all(), box.getCenter(new V()), new V(), undefined, keep ? 1 : .34 / Math.max(.00001, box.getSize(new V()).length()));
+    this.stand();
+  }
+  /** Set it down on the work surface, where the user works. */
+  private stand() {
+    const box = bounds(this.parts.filter(p => p.visible));
+    if (!box.isEmpty()) transform(this.all(), new V(), new V(0, DESK_Y - box.min.y, 0));
   }
   /** How large things may be shown, corner to corner: a larger work surface has room for more. */
   static reach = .5;
@@ -521,7 +529,7 @@ export class Content {
     const { reach } = Content;
     const size = bounds(this.parts.filter(p => p.visible)).getSize(new V()).length() / this.view.scale.x;
     this.fit();
-    if (this.editable && size > 0) transform(this.all(), new V(), new V(), undefined, Math.min(1, reach / size) / this.view.scale.x);
+    if (this.editable && size > 0) { transform(this.all(), new V(), new V(), undefined, Math.min(1, reach / size) / this.view.scale.x); this.stand(); }
   }
 
   // ------------------------------------------------------------------ Forge

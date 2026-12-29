@@ -12,7 +12,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "node mock/server.mjs --static",
     "verify": "node scripts/verify.mjs",
-    "verify:physics": "node scripts/test-physics.mjs && node scripts/verify-physics.mjs",
+    "verify:physics": "node scripts/test-physics.mjs && node scripts/test-clips.mjs && node scripts/verify-physics.mjs",
     "verify:quest": "node scripts/test-quest.mjs && node scripts/verify-quest.mjs && node scripts/verify-quest-physics.mjs"
   },
   "dependencies": {

@@ -81,14 +81,22 @@ function chain() {
   pieces.reduce((n, a) => { link.set(a, n); return n + a.length; }, 0);
   return [0, 1, 2, 3].map((i) => ({ name: 'p' + i, geo: new T.BufferGeometry().setAttribute('position', new T.BufferAttribute(link.slice(), 3)).translate(i * 32, 0, 0) }));
 }
+/** A box and its lid, held by a ridge of 0.3 mm in a groove. */
+const turned = (profile) => new T.LatheGeometry([...profile, profile[0]].reverse().map((p) => new T.Vector2(...p)), 64).rotateX(Math.PI / 2);
+const boxed = () => [{ name: 'p0', geo: turned([[0, 0], [36, 0], [36, 36], [33, 36], [33, 33.6], [33.3, 33.3], [33.3, 32.9], [33, 32.6], [33, 4], [0, 5]]) },
+  { name: 'p1', geo: turned([[0, 29], [32.9, 29], [32.9, 32.7], [33.2, 33], [33.2, 33.2], [32.9, 33.5], [32.9, 36], [36, 36], [36, 60], [0, 60]]) }];
 const real = process.env.MODELS && JSON.parse(fs.readFileSync(process.env.MODELS, 'utf8'));
 const files = real ? Object.fromEntries(['fidget', 'mount', 'pad', 'toy'].map((k) => [k, fs.readFileSync(real[k].glb)]))
   : { fidget: glb(fidget()), mount: glb(mount()), pad: glb(pad()), toy: glb(chain()) };
+files.case = glb(boxed());
+files.ring = glb([{ name: 'p0', geo: new T.TorusGeometry(20, 4, 16, 48) }]);
 files.slab = glb([{ name: 'p0', geo: new T.BoxGeometry(240, 290, 5, 190, 190, 1) }]);      // 145000 triangles
-const names = { fidget: 'Planetary fidget', mount: 'Magnetic mount', pad: 'Game controller', toy: 'Flexi chain', slab: 'Dense slab' };
+const names = { fidget: 'Planetary fidget', mount: 'Magnetic mount', pad: 'Game controller', toy: 'Flexi chain', slab: 'Dense slab', case: 'Case with a lid', ring: 'Ring' };
 const seat = real?.pad || { position: [0, 24.5, 36], rotation: [0, 0, 0] };
 const count = (b) => JSON.parse(b.subarray(20, 20 + b.readUInt32LE(12))).meshes.length;
 const scenes = { mount: { model_id: 'm_mount', refs: [{ id: 'pad', shape: 'model', model_id: 'm_pad', label: names.pad, ...seat, glb: undefined, scale: 1, visible: true }] }, fidget: { model_id: 'm_fidget', refs: [] },
+  // The rings hang in each other, and reach below everything else.
+  case: { model_id: 'm_case', refs: [[90, 0], [110, 90]].map(([x, turn], i) => ({ id: 'ring' + i, shape: 'model', model_id: 'm_ring', label: 'Ring ' + i, position: [x, 0, -10], rotation: [turn, 0, 0], scale: 1, visible: true })) },
   toy: { model_id: 'm_toy', refs: [{ id: 'cube', shape: 'box', label: 'Cube', size: [30, 30, 30], position: [0, 90, 15], rotation: [0, 0, 0], scale: 1, visible: true }] } };
 
 // ---------------------------------------------------------------- headset
@@ -105,8 +113,8 @@ async function enter(kind) {
   await page.route('**/api/quest/note', (r) => r.fulfill({ status: 204 }));
   await page.route('**/api/quest/voice', (r) => r.fulfill({ json: { enabled: false, paired: false } }));
   await page.route('**/api/playground', (r) => r.fulfill({ json: { scene: scenes[kind] } }));
-  await page.route('**/api/models/m_{fidget,mount,pad,toy,slab}**', (r) => {
-    const [, id, rest] = r.request().url().match(/m_(fidget|mount|pad|toy|slab)(\/glb)?/);
+  await page.route('**/api/models/m_{fidget,mount,pad,toy,slab,case,ring}**', (r) => {
+    const [, id, rest] = r.request().url().match(/m_(fidget|mount|pad|toy|slab|case|ring)(\/glb)?/);
     return rest ? r.fulfill({ body: files[id], contentType: 'model/gltf-binary' }) : r.fulfill({ json: { ...sample, id: 'm_' + id, title: names[id], glb_url: `/api/models/m_${id}/glb`,
       parts: Array.from({ length: count(files[id]) }, (_, i) => ({ ...sample.parts[0], id: 'p' + i, name: 'p' + i })) } });
   });
@@ -159,9 +167,12 @@ async function enter(kind) {
     assert.equal(await page.evaluate(() => window.__quest.content.dirty), false, 'Physics must not leave unsaved changes');
     assert.deepEqual(writes, [], 'Physics must not write to Forge');
   };
+  // The ground is the work surface, whatever stood lower.
+  const [ground, lift] = await page.evaluate(() => { const { up, k, built } = window.__quest.physics; return [built.floor * k + up, up]; });
+  assert(Math.abs(ground + .177) < 1e-6, 'Things fall on the work surface itself');
   const say = (id) => page.evaluate((k) => { const q = window.__quest; return q.physics.say(q.content.parts.find((p) => p.owner === k)); }, id);
   const shot = (name) => page.screenshot({ path: `${SHOT}/${name}.png` });
-  return { page, press, stop, say, shot, before };
+  return { page, press, stop, say, shot, before: before.map(([x, y, ...r]) => [x, y + lift, ...r]) };
 }
 
 async function magnets() {
@@ -335,7 +346,7 @@ async function voice() {
   await ask({ action: 'magnet_off' }); await on(); assert.equal(await page.evaluate(() => window.__quest.physics.built.magnets.length), 0, 'magnets out');
   await ask({ action: 'magnet_on' }); await on();
   console.log(await ask({ action: 'physics_try', value: 'steel above' })); await on();
-  assert(await page.evaluate(() => { const { plate, magnets } = window.__quest.physics.built; return plate.position[2] > 0 && magnets.length; }));
+  assert(await page.evaluate(() => { const q = window.__quest; return q.physics.steelPlate.at.y > Math.max(...q.content.parts.map((p) => p.box().max.y)) && q.physics.built.magnets.length; }), 'The plate is over everything');
   const floor = () => page.evaluate(() => window.__quest.physics.built.floor), was = await floor();
   console.log(await ask({ action: 'physics_try', value: 'floor down 100' })); assert(Math.abs(await floor() - was + 100) < .01);
   const clamp = await ask({ action: 'physics_try', value: 'clamp', part: 'cube' }); console.log(clamp); assert.match(clamp, /Cube.*amber/);
@@ -505,6 +516,37 @@ async function grasp() {
 }
 
 // From the bench to the printer: slice, look at the layers, and start only on two presses of the user's.
+async function clips() {
+  const { page, press, stop, say, shot } = await enter('case');
+  const built = await page.evaluate(() => window.__quest.physics.built);
+  assert.deepEqual([built.clips, built.joined], [['base'], [{ a: 'ring0', b: 'ring1', how: 'chain' }]]);
+  await page.evaluate(() => { hands.left = { x: -.4, y: -.2, z: -.3, down: false }; });
+  const wait = (ms) => page.waitForTimeout(ms), box = (i) => page.evaluate((k) => { const b = window.__quest.content.parts[k].box(); return { min: b.min.toArray(), max: b.max.toArray(), mid: b.min.clone().add(b.max).multiplyScalar(.5).toArray() }; }, i);
+  const take = async (side, p, i) => { await page.evaluate(([s, q]) => reach(s, q, false), [side, p]); await wait(150); await page.evaluate(([s, q]) => reach(s, q, true), [side, p]); await wait(200); assert.equal(await page.evaluate((s) => window.__quest.content.parts.indexOf(window.__quest.physics.held(s)), side), i, `The ${side} hand takes part ${i}`); };
+  const until = (n, what) => page.waitForFunction((k) => seen('base').clipped === k, n, { polling: 50, timeout: 8000 }).catch(() => assert.fail(what));
+  await wait(600);
+  assert.equal(await page.evaluate(() => seen('base').clipped), 1);
+  const a = await box(0), b = await box(1), low = [a.min[0], a.mid[1], a.mid[2]], top = [b.max[0], b.mid[1] + .004, b.mid[2]];
+  console.log('stands on the surface, mm off', ((a.min[1] + .177) * 1000).toFixed(1));
+  await take('left', low, 0); await take('right', top, 1);
+  const up = (d) => [top[0], top[1] + d, top[2]], move = (d, ms) => page.evaluate(([p, t]) => glide('right', p, t), [up(d), ms]);
+  await move(.006, 300); await wait(300); assert.equal(await page.evaluate(() => seen('base').clipped), 1, 'A light pull does not open it');
+  await move(.1, 900); await until(0, 'Two hands pull it apart'); await wait(400); await shot('clip-open');
+  const open = (await box(1)).min[1] - (await box(0)).max[1]; console.log('pulled apart, mm between', (open * 1000).toFixed(0), '|', await say('base')); assert(open > .02); assert.match(await say('base'), /APART/);
+  await move(-.012, 1200); await until(1, 'Pushed together it clicks'); await wait(300); await shot('clip-closed');
+  const shut = (await box(1)).max[1] - (await box(0)).min[1]; console.log('closed again, mm high', (shut * 1000).toFixed(1)); assert(Math.abs(shut - .06) < .001);
+  await page.evaluate(() => { hands.left.down = hands.right.down = false; }); await wait(300);
+  // One ring lifts the other.
+  const i = await page.evaluate(() => window.__quest.content.parts.findIndex((p) => p.owner === 'ring0')), r = await box(i), q = await box(i + 1), at = [r.min[0] + .004, r.mid[1], r.mid[2]];
+  await take('right', at, i); await page.evaluate((p) => glide('right', p, 900), [at[0], at[1] + .12, at[2]]); await wait(500); await shot('clip-chain');
+  const s = await box(i + 1); console.log('the other ring comes along, mm', ((s.mid[1] - q.mid[1]) * 1000).toFixed(0)); assert(s.mid[1] - q.mid[1] > .07);
+  await page.evaluate(() => { hands.right.down = false; }); await wait(200);
+  await press('Restart'); await until(1, 'Restart closes it');
+  await stop();
+  console.log('PASS: clips open and close in two hands, rings hang in each other');
+  await page.close();
+}
+
 async function printing() {
   const { page, press, stop, shot } = await enter('mount'); await stop();
   const asked = [], jobs = [], job = await (await fetch(base + '/api/jobs/current')).json(), files = await (await fetch(base + '/api/gcode')).json(), g = files.find((x) => x.id === job?.gcode_id) || files[0]; console.log('mock prints', job?.gcode_id, job?.state, 'slice', g.id);
@@ -582,7 +624,7 @@ async function surface() {
 try {
   for (let i = 0; i < 60; i++) { try { if ((await fetch(base + '/api/health')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 100)); }
   const results = [];
-  for (const check of [magnets, spin, suite, voice, session, dense, tidy, surface, grasp, printing]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
+  for (const check of [magnets, spin, suite, voice, session, dense, tidy, surface, grasp, clips, printing]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
   for (const r of results) if (r.status === 'rejected') console.error(r.reason);
   assert(results.every((r) => r.status === 'fulfilled')); assert.deepEqual(errors, []);
 } finally { await browser.close(); server.kill(); }

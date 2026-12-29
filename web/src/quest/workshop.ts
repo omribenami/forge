@@ -231,6 +231,7 @@ export class Workshop implements Host {
       else if (!existing.isEmpty()) {
         move.copy(existing.getCenter(new V())).sub(box.getCenter(new V()));
         move.x = existing.max.x + .03 - box.min.x;
+        move.y = existing.min.y - box.min.y;      // on the same level
       }
       for (const p of parts) p.position.add(move);
       c.adopt(parts, owner);
@@ -349,7 +350,7 @@ export class Workshop implements Host {
 
   /** Weight, magnets and gears for what is on the bench. Restarting takes the present settings. */
   private enterPhysics(goOn = false) {
-    const c = this.content, kept = goOn ? this.physics?.keep() || this.kept : undefined;
+    const c = this.content, kept = goOn ? this.physics?.keep() || this.kept : undefined, ground = kept?.ground ?? this.physics?.ground;
     if (!c.editable || !c.parts.length) throw new Error('Open Model or Playground with something on the bench');
     this.leavePhysics();
     this.hands.cancel();
@@ -359,7 +360,7 @@ export class Workshop implements Host {
     if (c.spread.size) c.explode(false);
     this.again = 0;
     c.whole = false;
-    const p = this.physics = new Physics(c, this.world, kept);
+    const p = this.physics = new Physics(c, this.world, kept, ground);
     this.kept = undefined;
     this.tell('Preparing physics…', 60);
     p.onerror = why => { if (this.physics === p) { this.leavePhysics(); this.refuse('Physics stopped: ' + why); void this.jot('Physics stopped: ' + why, true); } };
@@ -389,12 +390,14 @@ export class Workshop implements Host {
       heard?.tell(this.note);
     };
     p.onready = () => {
-      const { gears, links, magnets, crossing } = p.built!, name = (id: string) => c.owners.get(id)?.title || id;
+      const { gears, links, magnets, crossing, clips, joined } = p.built!, name = (id: string) => c.owners.get(id)?.title || id;
       this.sound.play('build');
       this.touched = performance.now();
       this.tell(crossing.length ? `${name(crossing[0][0])} and ${name(crossing[0][1])} overlap  /  They will push apart`
         : gears.length ? 'Physics on  /  Flick a gear with a fingertip, or take it and swipe'
           : magnets.length ? `Physics on  /  ${magnets.length} magnets ${magnets[0].size.join(' × ')} mm put into the pockets of ${name(magnets[0].id)}`
+            : joined.length ? `Physics on  /  ${name(joined[0].a)} and ${name(joined[0].b)} ${joined[0].how === 'chain' ? 'hang in each other. Pick up one, the other follows' : 'are clipped together. Take one in each hand to pull them apart'}`
+            : clips.length ? `Physics on  /  ${name(clips[0])} comes apart. Take a part in each hand and pull; push them together until they click`
             : links.length ? `Physics on  /  ${name(links[0].id)} moves in ${links[0].kinds.length} joint${links[0].kinds.length === 1 ? '' : 's'}. Pick it up by one part`
               : 'Physics on  /  Pick up, drop and throw', 9);
     };
