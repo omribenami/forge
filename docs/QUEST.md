@@ -25,12 +25,23 @@ It uses immersive VR if the browser reports only VR support.
 
 ## Working with your hands
 
-The workshop has no flat panels. A holographic bench floats in front of you. Turn your open
+The workshop has no flat panels. A glass work surface with a scale lies in front of you. Turn your open
 **left** palm towards your face and a radial **dial** appears at that hand; touch it with a
 finger of the right hand. Close or turn the palm away and the dial is gone. The small **pin** at
 its top left keeps it where it is, without a hand, also on your next visit. A pinned dial can be
-pointed at and pinched, and dragged by the amber gem under it. Touch the pin again to let it go. Pinch and carry the **amber gem** beside the bench to set the
-bench on a real desk; the dial and gallery stay put. **Scenes → Recenter** brings everything back.
+pointed at and pinched, and dragged by the amber gem under it. Touch the pin again to let it go.
+
+**The work surface.** It opens at the size and height recommended for where you are: on your
+real table if the headset knows one in reach, otherwise as large as the walls and boundary leave room
+for, at elbow height for standing or sitting. For the measured version, run the headset's **Space
+setup** and allow Forge to use it; without it the recommendation comes from your eye height alone.
+Pull an amber corner to resize it (the opposite corner stays), and use the other handles to carry it,
+raise or lower it, and turn it. The card beside it shows the size, switches the ruler between
+**cm and inches**, returns to the recommendation, and has **Lock**. Locked, the handles are gone and
+nothing moves the surface until you touch **Unlock**. A locked surface comes back at the
+same size and height next time, but in front of you: its place in the room is not remembered. The same controls are under
+**Scenes → Surface**. The dial and gallery stay put when the surface moves. **Scenes → Recenter**
+brings everything back in front of you, or only the dial and gallery while the surface is locked.
 
 | Goal | Gesture or control |
 |---|---|
@@ -40,7 +51,7 @@ bench on a real desk; the dial and gallery stay put. **Scenes → Recenter** bri
 | Assemble | Turn **Magnet** on and carry a part near another. It jumps into place in your hand, turns flush, squares up and lines up with centres and edges. The face it holds on to lights up green. Slide it along the face to adjust, let go to attach. It holds like a weak magnet: pick an attached part up again and pull gently. It stretches, then comes off after about 22 mm, and the rest stays put. Let go earlier and it springs back. Parts of one model go to the position they were designed for when you bring them within 20 mm at roughly the right angle (use **Grab: Part**). Round shapes stick where they touch. A model whose parts were pulled apart goes together again when you ask Omarchy to assemble it. **Grab: Group** carries everything that is attached together, and **Object → Detach** separates a part without moving it. A red callout marks surfaces that cross. |
 | Object | Duplicate, Isolate, Lock, Detach, Discard, Its size, Check fit, Next. **Check fit** asks Forge for exact clearance or overlap of the saved layout. |
 | View | Solid, X-ray and Blueprint, Section (pinch empty space and pull to move the cut), Explode, Measure (pinch two surface points), Fit, Reset, Redo, and **Lab**, which replaces the room with a virtual laboratory. |
-| Physics | **Physics** on the dial gives everything weight. Pick up, drop, throw, stack. Magnets are put into pockets made for them and hold on to steel (a plate appears where they face when the scene has none; **Surfaces** puts it above, below or upright, removes it, and moves the ground up or down). Flick a planetary gear with a fingertip, or pinch and swipe it. Articulated prints bend in their joints, and loose parts come apart. **Tests**: drop from 25 cm, 1 m or 2 m, pull off (the force it holds), tilt (the angle where it slides or tips), slow motion. **Material** is chosen per model; **Clamp** fixes a part, shown by an amber frame; **Surfaces** also sets how many pockets of a model get a magnet. **Joints**, **Magnets** and gravity (Earth, Mars, Moon, none) can be switched. **Stop** puts the layout back exactly. After an edit physics goes on, and everything that was not edited stays where it lies; **Restart** brings it all back. Nothing is saved. |
+| Physics | **Physics** on the dial gives everything weight. Pick up, drop, throw, stack. Magnets are put into pockets made for them and hold on to steel (a plate appears where they face when the scene has none; **Surfaces** puts it above, below or upright, removes it, and moves the ground up or down). Take that plate by hand to carry it, and turn your wrist to tilt it: it settles on every 15°, and what clings to it comes along. **Surfaces → Steel angle** does the same in small steps, and choosing a fixed place there puts it back. Flick a planetary gear with a fingertip, or pinch and swipe it. Articulated prints bend in their joints, and loose parts come apart. **Tests**: drop from 25 cm, 1 m or 2 m, pull off (the force it holds), tilt (the angle where it slides or tips), slow motion. **Material** is chosen per model; **Clamp** fixes a part, shown by an amber frame; **Surfaces** also sets how many pockets of a model get a magnet. **Joints**, **Magnets** and gravity (Earth, Mars, Moon, none) can be switched. **Stop** puts the layout back exactly. After an edit physics goes on, and everything that was not edited stays where it lies; **Restart** brings it all back. Nothing is saved. |
 | Add models | Touch the round **Library** button on the right side of the dial. Your models float in an arc above the bench. Pinch one (with your fingers, or point and pinch), pull it over the bench and let go: it appears there at its real size (times the current view scale). A short pull puts it back. To see the rest, look at the gallery and wave a hand left or right, from anywhere: the models follow the hand, further for a faster wave. You can also touch the blue arrows at the ends of the arc, or pinch between the models and pull sideways. Drag the amber gem under the arc to move the gallery. Touch **Library** again to close it. Models above 1.5 million triangles show a picture. |
 | Find new models | Ask Omarchy, for example “find me a cable clip”. What the model sites have appears as numbered pictures in a gallery of its own, above the library when that is open. Pull one onto the bench, or say its number: Forge downloads the whole design into the library, all its files as one model. Files that share their coordinates arrive put together; others were each saved for printing and lie side by side. Dimmed ones marked “look only” come from a site that gives files only to people signed in there. Closing the library puts both away. |
 | Save | **Save** writes the Playground layout to Forge. Forge keeps one placement per model, so parts pulled out of a model stay in the session, and the message says so. A scene changed on another display is never overwritten. |
@@ -104,7 +115,7 @@ right and from above, with Forge's `ai.vision_model` and those measurements.
 
 Try “What am I holding?”, “Is there a gap between these two?”, “Put the box on top of the
 bracket”, “Make it look like a hologram”, “Open the gallery and find the gearbox”, or “Throw this
-away”. For a printable revision, ask her to edit the library design and bring it in.
+away”, “Make the surface 120 by 60 centimetres and lock it”, or “Tilt the steel to 30 degrees”. For a printable revision, ask her to edit the library design and bring it in.
 
 During a call the headset sends audio to the Omarchy bridge and the scene description to the
 voice session. Renders of the virtual objects go to Forge's vision model and are not kept. They

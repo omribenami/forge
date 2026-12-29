@@ -41,6 +41,10 @@ export type Setup = { things: Thing[]; magnets: boolean; gravity: number;
   moving: boolean;
   /** steel to hold on to: where the magnets face when nothing else is steel, over everything, under it, upright, or none */
   plate?: 'auto' | 'above' | 'below' | 'wall' | 'none';
+  /** steel put somewhere by the user, in place of `plate` */
+  place?: Plate;
+  /** height of the work surface, mm: the ground, unless something reaches lower */
+  surface?: number;
   /** ground, mm above where it would be; never above the lowest part */
   floor?: number;
   /** height of the ground in an earlier run, mm: it stays there unless something new reaches lower */
@@ -88,6 +92,7 @@ export type Act =
   | { do: 'clamp'; id: string; piece: number; on: boolean }
   | { do: 'pace'; pace: number }
   | { do: 'floor'; mm: number }
+  | { do: 'plate'; position: number[]; quaternion: Turn }
   | { do: 'drop'; mm: number }
   | { do: 'pull'; id: string; piece: number }
   | { do: 'tilt' }
@@ -139,7 +144,8 @@ export class Workbench {
   private things: { thing: Thing; groups: { id: string; pieces: number[] }[]; off?: THREE.Vector3; magnets: string[]; pieces: number[]; holding: boolean; on: string[] }[];
   private next = 0;
 
-  constructor(R: typeof RAPIER, { things: given, magnets, gravity, moving, plate = 'auto', floor = 0, ground }: Setup) {
+  constructor(R: typeof RAPIER, { things: given, magnets, gravity, moving, plate: mode = 'auto', floor = 0, ground, place, surface }: Setup) {
+    const plate = place ? 'none' : mode;
     const parts: SimPart[] = [], built: Built = this.built = { magnets: [], pockets: {}, floor: 0, low: 0, base: 0, gears: [], links: [], crossing: [] }, links: Link[] = [];
     this.g = gravity;
     const box = new THREE.Box3(), found: { thing: Thing; pocket: Pocket }[] = [];
@@ -246,7 +252,8 @@ export class Workbench {
       at.z = box.min.z + high / 2;
       slab(at, new Q(), side ? [PLATE, wide, high] : [wide, PLATE, high]);
     }
-    built.base = box.min.z;
+    if (place) slab(vec(place.position), quat(place.quaternion), place.size);
+    built.base = Math.min(box.min.z, surface ?? Infinity);
     built.floor = Math.min(built.low, ground ?? built.base + floor);
     this.sim = new Sim(R, parts, built.floor, 160, DETAIL, links);
     this.sim.fragile = true;
@@ -283,6 +290,7 @@ export class Workbench {
     else if (a.do === 'gravity') sim.gravity(this.g = a.g, 0);
     else if (a.do === 'clamp') sim.clamp(this.solid(a.id, a.piece), a.on, this.things.some((t) => t.thing.id === a.id && t.pieces.includes(a.piece)));
     else if (a.do === 'floor') sim.level(this.built.floor = Math.min(this.built.low, a.mm));
+    else if (a.do === 'plate') { if (this.built.plate) sim.carry(FLOOR, vec(a.position), quat(a.quaternion)); }
     else if (a.do === 'pace') this.pace = a.pace;
     else {
       const start = (test: Report['test'], id = '') => { this.test = { report: { test, done: false, id, value: 0 }, from: sim.time, deg: 0 }; };
@@ -355,6 +363,13 @@ export class Workbench {
   get report() { return this.test?.report; }
   /** The hardest knock since the last call. */
   knock() { const k = this.sim.knock; this.sim.knock = null; return k && { id: k.id.split('#')[0], joules: k.joules }; }
+  /** Where the steel plate is by now, while it is on its way. */
+  plate() {
+    if (!this.built.plate) return;
+    const p = new V(), q = new Q();
+    this.sim.pose(FLOOR, p, q);
+    return { position: p.toArray(), quaternion: q.toArray() as Turn };
+  }
   state(): State[] {
     const p = new V(), q = new Q(), { sim } = this, fresh = sim.time >= this.next || sim.time === 0;
     // Who touches whom changes slowly and costs more to find out.

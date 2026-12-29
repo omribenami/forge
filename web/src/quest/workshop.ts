@@ -5,6 +5,7 @@ import type { Model } from '../types';
 import { shared } from '../viewer/shared';
 import { Card, INK } from './card';
 import { bounds, Content, grips, loadParts, stages, type Stage } from './content';
+import { Desk, DESK_Y, length } from './desk';
 import { Dial, type Item } from './dial';
 import { Callout, Contact, laboratory, Portal, Sparks } from './effects';
 import { Guides } from './guides';
@@ -14,6 +15,8 @@ import { cut, styles, type Style } from './hologram';
 import { link, solve, type Stick } from './magnet';
 import { pick, suspects, transform, Piece, type Side } from './manipulation';
 import { Physics, type Kept, type World } from './physics';
+import { angled, angles, plateText, settled } from './plate';
+import { advise, MOST, readRoom, type Room } from './room';
 import { MATERIALS } from '../physics/sim';
 import { Sound } from './sound';
 import { alike, choose, describe, findModel, findParts, name, relate, say } from './sense';
@@ -25,10 +28,12 @@ const V = T.Vector3;
 const mm = (v: T.Vector3) => v.toArray().map(x => +((x * 1000).toFixed(2)));
 const xyz = ([x,y,z]: number[]) => new V(x, z, -y);
 const clock = (s: number) => Math.floor(s / 3600) + 'h ' + String(Math.floor(s / 60) % 60).padStart(2, '0') + 'm';
-type Menu = 'root' | 'scenes' | 'view' | 'object' | 'tests' | 'material' | 'surfaces';
+type Menu = 'root' | 'scenes' | 'view' | 'object' | 'tests' | 'material' | 'surfaces' | 'steel' | 'desk';
 const gravities: [string, number][] = [['Earth', 1], ['Mars', .38], ['Moon', .165], ['Zero g', 0]];
 // Where the user keeps the dial and the gallery, relative to the bench.
-const KEEP = 'forge.quest.places';
+const KEEP = 'forge.quest.places2';
+// The work surface as it was locked: its size and height come back, in front of the user.
+const DESK = 'forge.quest.desk';
 type Fit = { pairs: { id: string; state: string; gap_mm: number; intersection_mm3: number | null }[] };
 
 export class Workshop implements Host {
@@ -40,6 +45,21 @@ export class Workshop implements Host {
   readonly sound = new Sound();
   readonly dial = new Dial(cue => this.sound.play(cue, this.dial.root.position.x), () => this.pin(!this.dial.pinned));
   readonly guides = new Guides();
+  readonly desk = new Desk({
+    lock: on => this.lockDesk(on), recommend: () => this.adviseDesk(), units: () => { this.desk.unit = this.desk.unit === 'cm' ? 'in' : 'cm'; this.keepDesk(); },
+    sized: () => { this.settle = false; this.fitDesk(); },
+    moved: by => { this.settle = false; this.moveBench(() => this.bench.position.add(by.clone().applyQuaternion(this.bench.quaternion))); },
+    turned: angle => { this.settle = false; this.moveBench(() => { this.bench.rotation.y += angle; }); },
+  });
+  private room: Room = { walls: [], tables: [] };
+  private spaces: { floor?: XRReferenceSpace; fence?: XRBoundedReferenceSpace } = {};
+  private looked = 0;
+  private placedAt = 0;
+  /** The room is still being read, and the user has not touched anything: the surface follows the advice. */
+  private settle = true;
+  private head = new V();
+  private yaw = 0;
+  private arranged = false;
   readonly tray = new Tray(this.chrome, {
     sound: cue => this.sound.play(cue, this.tray.root.position.x),
     place: (m, at) => this.place(m, at),
@@ -117,11 +137,14 @@ export class Workshop implements Host {
     this.scene.add(this.bench, this.lab.root);
     this.ruler.line.visible = this.ruler.label.plane.visible = false;
     this.ruler.line.frustumCulled = false;
-    this.toast.plane.position.set(0, .185, -.10);
-    this.telemetry.plane.position.set(-.36, .07, -.03);
-    this.camera2d.plane.position.set(-.36, -.125, -.01);
-    this.telemetry.plane.rotation.y = this.camera2d.plane.rotation.y = .5;
-    this.chrome.add(this.guides.ring, this.dial.root, this.hands.nodes, this.tray.root, this.finds.root, this.portal.root, this.contact.root,
+    this.toast.plane.position.set(0, .30, -.22);
+    this.telemetry.plane.position.set(-.62, .30, -.22);
+    this.camera2d.plane.position.set(-.62, .10, -.20);
+    this.telemetry.plane.rotation.y = this.camera2d.plane.rotation.y = .75;
+    const session = renderer.xr.getSession();
+    void session?.requestReferenceSpace('local-floor').then(s => { this.spaces.floor = s; }, () => {});
+    void session?.requestReferenceSpace('bounded-floor').then(s => { this.spaces.fence = s as XRBoundedReferenceSpace; }, () => {});
+    this.chrome.add(this.desk.root, this.dial.root, this.hands.nodes, this.tray.root, this.finds.root, this.portal.root, this.contact.root,
       this.callout.root, this.toast.plane, this.telemetry.plane, this.camera2d.plane, this.ruler.line, this.ruler.label.plane);
     this.bench.add(this.chrome, this.guides.brackets, this.sparks.points);
     this.seen = store.playground.value;
@@ -149,6 +172,7 @@ export class Workshop implements Host {
   async open(stage: Stage, id?: string, gcode?: string) {
     await this.run(async () => {
       this.pausePhysics();
+      this.world.place = undefined;
       const current = this.content;
       const from = this.parked || current;
       // Plate, slices and Model show what is selected, else the primary.
@@ -176,7 +200,7 @@ export class Workshop implements Host {
       this.menu = 'root';
       this.touched = performance.now();
       this.sound.play('build');
-      this.sparks.burst(new V(0, -.16, 0), 70, .16, 0x59d8ff, new V(0, .22, 0));
+      this.sparks.burst(new V(0, DESK_Y, 0), 70, .3, 0x59d8ff, new V(0, .22, 0));
       if (next.warning) this.tell(next.warning);
     });
   }
@@ -313,7 +337,8 @@ export class Workshop implements Host {
       this.dial.rest.position.fromArray(a);
       this.dial.rest.quaternion.fromArray(b as [number, number, number, number]);
       this.dial.pinned = !!pinned;
-      if (!kind) return;      // kept for the flat tray that came before the gallery
+      if (!kind) return;
+      this.arranged = true;
       this.tray.root.position.fromArray(c);
       this.tray.root.quaternion.fromArray(d as [number, number, number, number]);
     } catch { /* first visit */ }
@@ -378,7 +403,7 @@ export class Workshop implements Host {
     this.physics = undefined;
     this.verdict?.tell('');
     this.verdict = undefined;
-    if (['tests', 'material', 'surfaces'].includes(this.menu)) this.menu = 'root';
+    if (['tests', 'material', 'surfaces', 'steel'].includes(this.menu)) this.menu = 'root';
     p.dispose();
   }
   private pausePhysics() {
@@ -422,10 +447,13 @@ export class Workshop implements Host {
     }
     const surface = ({ 'steel above': 'above', 'steel below': 'below', 'steel wall': 'wall', 'steel vertical': 'wall', 'vertical steel': 'wall', 'steel upright': 'wall', 'no steel': 'none', 'steel auto': 'auto' } as const)[wish];
     if (surface) {
+      world.place = undefined;
       world.plate = surface;
       this.enterPhysics();
       return surface === 'none' ? 'no steel plate' : surface === 'auto' ? 'the steel plate is where the magnets face' : surface === 'wall' ? 'an upright steel plate stands ' + (on.built?.magnets.length ? 'where magnets can reach it, or behind the models when they face up or down' : 'behind the models') : `a steel plate is ${surface} the models`;
     }
+    const steel = this.steelOrder(wish);
+    if (steel) return steel;
     const level = /^(?:floor|ground) (up|down)(?:(?: by)? (\d+(?:\.\d+)?) ?(mm|cm|m)?)?$/.exec(wish);
     if (level) {
       const by = Math.round(Math.min(2000, +(level[2] || 50) * ({ cm: 10, m: 1000 }[level[3]] || 1))) * (level[1] === 'up' ? 1 : -1), was = on.built?.floor;
@@ -471,7 +499,7 @@ export class Workshop implements Host {
       case 'magnets on': case 'magnets off': world.magnets = wish === 'magnets on'; world.counts.clear(); this.enterPhysics(); return wish;
       case 'joints on': case 'joints off': world.moving = wish === 'joints on'; this.enterPhysics(); return wish;
     }
-    throw new Error('Physics can try: drop, drop high, pull, tilt, clamp, slow, normal speed, restart, drop 2 m (up to 5 m), magnets on or off, magnets 3 (how many), steel above, steel below, steel wall (upright), no steel, steel auto, floor up or down (mm), joints on or off, '
+    throw new Error('Physics can try: drop, drop high, pull, tilt, clamp, slow, normal speed, restart, drop 2 m (up to 5 m), magnets on or off, magnets 3 (how many), steel above, steel below, steel wall (upright), no steel, steel auto, steel angle 30 (0 flat, 90 upright), steel turn 45, steel up, down, left, right, closer or away 5 cm, floor up or down (mm), joints on or off, '
       + gravities.map(([n]) => n.toLowerCase()).join(', ') + ', or a material: ' + Object.keys(MATERIALS).join(', '));
   }
 
@@ -494,19 +522,176 @@ export class Workshop implements Host {
     const target = this.tray.hit(ray, point, true) || this.finds.hit(ray, point, true) || moveDial(this.dial.handle(ray, point, true))
       || this.dial.hit(ray) || moveDial(this.dial.handle(ray, point, false));
     if (target) return target;
-    const handle = this.guides.handle.position.clone().add(this.guides.ring.position);
-    if (point.distanceTo(handle) < .045 || ray.distanceSqToPoint(handle) < .018 ** 2)
-      return { point: handle, drag: by => {
-        this.bench.position.add(by.clone().applyQuaternion(this.bench.quaternion));
-        // The bench moves. The dial and tray stay where they were put.
-        for (const p of [this.dial.rest.position, this.dial.root.position, this.tray.root.position, this.finds.root.position]) p.sub(by);
-        this.shifted = 'bench';
-      } };
+    const desk = this.desk.hit(ray, point);
+    if (desk) return desk;
+    const steel = this.steelAt(ray, point);
+    if (steel) return steel;
     // The gallery hangs behind the bench: whatever stands in front of it comes first.
     const shelf = this.tray.hit(ray, point, false) || this.finds.hit(ray, point, false);
     return shelf && !pick(this.content.parts, point, ray, new V()) ? shelf : undefined;
   }
   poke(side: Side, tip: T.Vector3) { return this.dial.poke(side, tip) || this.tray.poke(side, tip) || this.finds.poke(side, tip); }
+
+  // ------------------------------------------------------------------ work surface
+  /** The bench goes somewhere else. The dial and the galleries stay where they are in the room. */
+  private moveBench(change: () => void) {
+    this.bench.updateMatrixWorld(true);
+    const was = this.bench.matrixWorld.clone(), stay = [this.dial.root, this.dial.rest, this.tray.root, this.finds.root];
+    change();
+    this.bench.updateMatrixWorld(true);
+    const m = this.bench.matrixWorld.clone().invert().multiply(was), q = new T.Quaternion().setFromRotationMatrix(m);
+    for (const o of stay) { o.position.applyMatrix4(m); o.quaternion.premultiply(q); }
+    this.shifted = 'bench';
+  }
+  private get floor() { return this.room.floor; }
+  private get deskY() { return this.bench.position.y + DESK_Y; }
+  private fitDesk() { Content.reach = T.MathUtils.clamp(Math.min(this.desk.w * .5, this.desk.d), .4, .9); }
+  private keepDesk() {
+    const { w, d, unit, locked } = this.desk;
+    try { localStorage.setItem(DESK, JSON.stringify({ w, d, unit, locked, below: this.head.y - this.deskY, h: this.floor === undefined ? undefined : this.deskY - this.floor })); } catch { /* private browsing */ }
+  }
+  private savedDesk() {
+    try {
+      const s = JSON.parse(localStorage.getItem(DESK) || 'null') as { w: number; d: number; unit: string; locked: boolean; below: number; h?: number };
+      return s && [s.w, s.d, s.below].every(Number.isFinite) ? s : undefined;
+    } catch { return undefined; }
+  }
+  /** Set the bench up for someone standing or sitting here. `fresh`: by the advice, whatever was kept. */
+  private setBench(fresh = false) {
+    const { desk, head } = this, advice = desk.advice = advise(head, this.yaw, this.room), saved = this.savedDesk();
+    let { w, d, y, x, z, yaw } = advice;
+    if (saved?.unit === 'in') desk.unit = 'in';
+    if (!fresh && saved?.locked) {
+      const own = this.floor !== undefined && Number.isFinite(saved.h) ? this.floor + saved.h! : head.y - saved.below;
+      // On the same table as before it lies flat on it again.
+      if (advice.how !== 'table' || Math.abs(own - y) > .06) { y = own; yaw = this.yaw; x = head.x - Math.sin(yaw) * (.25 + saved.d / 2); z = head.z - Math.cos(yaw) * (.25 + saved.d / 2); }
+      ({ w, d } = saved);
+      desk.locked = true;
+    }
+    desk.size(w, d);
+    // Models float over the part within easy reach.
+    desk.at.set(0, -(desk.d / 2 - Math.min(desk.d / 2, .33)));
+    desk.layout();
+    this.bench.rotation.y = yaw;
+    this.bench.position.set(x, y - DESK_Y, z).sub(new V(desk.at.x, 0, desk.at.y).applyQuaternion(this.bench.quaternion));
+    this.fitDesk();
+    // What hangs in the air stays at eye level, however low the surface is.
+    const up = T.MathUtils.clamp(head.y - this.bench.position.y - .10, 0, .7);
+    this.tray.start.y = this.finds.start.y = .235 + up * .6;
+    if (!this.arranged) this.tray.home();
+  }
+  private adviseDesk() {
+    this.settle = false;
+    if (this.desk.locked) throw new Error('The surface is locked. Unlock it first');
+    this.setBench(true);
+    const { how, measured } = this.desk.advice!;
+    this.tell('Surface  /  ' + this.desk.text() + (how === 'table' ? ', on your table' : '') + (measured ? '' : '. The room is not known yet: run Space setup on the headset for a better size'), 8);
+  }
+  private lockDesk(on: boolean) {
+    this.settle = false;
+    this.desk.locked = on;
+    this.sound.play(on ? 'snap' : 'release');
+    this.keepDesk();
+    this.tell(on ? 'Surface locked  /  ' + this.desk.text() : 'Surface free  /  Pull a corner, its height, or move and turn it', 7);
+  }
+  /** One order for the surface, for the dial and for Omarchy. */
+  private deskOrder(what: string): string {
+    const { desk } = this, wish = what.toLowerCase().trim().replace(/centimet(?:er|re)s?/g, 'cm').replace(/inch(?:es)?|"|\bins\b/g, 'in').replace(/×|\bby\b/g, 'x'), now = () => 'the work surface is ' + desk.text() + (desk.locked ? ', locked' : ', not locked yet');
+    const metres = (n: string, unit?: string) => +n * ({ cm: .01, mm: .001, m: 1, in: .0254 }[unit || desk.unit] || .01), N = '(\\d+(?:\\.\\d+)?)', U = ' ?(cm|mm|m|in)?';
+    if (!wish || wish === 'status') return now() + `. Recommended here: ${desk.adviceText(this.floor)}`;
+    if (wish === 'lock' || wish === 'unlock') { this.lockDesk(wish === 'lock'); return now(); }
+    if (wish === 'cm' || wish === 'in') { desk.unit = wish; this.keepDesk(); return `its scale is in ${wish === 'cm' ? 'centimetres' : 'inches'}`; }
+    if (desk.locked) throw new Error('The surface is locked where it is. Unlock it first');
+    if (/^recommend/.test(wish)) { this.adviseDesk(); return now(); }
+    const size = new RegExp(`^${N}${U} ?x ?${N}${U}$`).exec(wish), high = new RegExp(`^height ${N}${U}$`).exec(wish), step = new RegExp(`^(up|down|higher|lower)(?: (?:x )?${N}${U})?$`).exec(wish);
+    this.settle = false;
+    const resize = (w: number, d: number) => {      // the edge towards the user stays
+      const front = desk.at.y + desk.d / 2;
+      desk.size(w, d);
+      desk.at.y = front - desk.d / 2;
+      desk.layout(); this.fitDesk();
+    };
+    if (size) resize(metres(size[1], size[2] || size[4]), metres(size[3], size[4] || size[2]));
+    else if (wish === 'larger' || wish === 'smaller') { const k = wish === 'larger' ? 1 : -1; resize(desk.w + k * .2, desk.d + k * .1); }
+    else if (high) {
+      if (this.floor === undefined) throw new Error('The headset does not know where the floor is. Say how far up or down instead');
+      const y = T.MathUtils.clamp(metres(high[1], high[2]), .3, 1.6) + this.floor - this.deskY;
+      this.moveBench(() => { this.bench.position.y += y; });
+    } else if (step) {
+      const by = Math.min(.6, metres(step[2] || (desk.unit === 'cm' ? '2' : '1'), step[3])) * (/up|higher/.test(step[1]) ? 1 : -1);
+      this.moveBench(() => { this.bench.position.y += by; });
+    } else throw new Error(`The surface can: lock, unlock, recommended, cm, inches, 120 x 60 cm (up to ${length(MOST.w, 'cm')} x ${length(MOST.d, 'cm')}), larger, smaller, height 75 cm, up 5 cm, down 5 cm`);
+    desk.height = this.floor === undefined ? undefined : this.deskY - this.floor;
+    this.tell('Surface  /  ' + desk.text());
+    return now();
+  }
+
+  // ------------------------------------------------------------------ steel plate
+  /** The plate under a hand: carried and turned by the wrist, like a part. */
+  private steelAt(ray: T.Ray, point: T.Vector3): Target | undefined {
+    const p = this.physics, steel = p?.steelPlate;
+    if (!p || !steel) return;
+    const { mesh, half } = steel;
+    mesh.updateMatrix();
+    const inverse = mesh.matrix.clone().invert(), gem = mesh.userData.gem.position.clone().applyMatrix4(mesh.matrix) as T.Vector3;
+    let at: T.Vector3 | undefined = point.distanceTo(gem) < .035 || ray.distanceSqToPoint(gem) < .018 ** 2 ? gem : undefined;
+    if (!at && !pick(this.content.parts, point, ray, new V())) {
+      const box = new T.Box3(half.clone().negate(), half.clone()), local = point.clone().applyMatrix4(inverse);
+      at = box.clone().expandByScalar(.012).containsPoint(local) ? point.clone() : ray.clone().applyMatrix4(inverse).intersectBox(box, new V())?.applyMatrix4(mesh.matrix);
+    }
+    if (!at) return;
+    const held = at.clone(), start = mesh.position.clone().sub(held), turn = mesh.quaternion.clone();
+    let from: T.Vector3 | undefined, wrist0: T.Quaternion;
+    return { point: at, hold: (to, wrist) => {
+      if (this.physics !== p) return;
+      if (!from) { from = to.clone(); wrist0 = wrist.clone().invert(); this.sound.play('grab'); return; }
+      const q = settled(wrist.clone().multiply(wrist0).multiply(turn), half.toArray());
+      p.putPlate(held.clone().add(to).sub(from).add(start.clone().applyQuaternion(q.clone().multiply(turn.clone().invert()))), q);
+      this.tell('Steel  /  ' + this.steelText(), 4);
+    }, drop: () => this.sound.play('release') };
+  }
+  private steelText() {
+    const steel = this.physics?.steelPlate;
+    if (!steel) return 'none';
+    const up = steel.at.y - DESK_Y;
+    return plateText(steel.q, steel.half.toArray()) + `, ${length(Math.abs(up), this.desk.unit)} ${this.desk.unit} ${up < 0 ? 'below' : 'above'} the surface`;
+  }
+  /** "steel angle 30", "steel up 5 cm": undefined when it is something else. */
+  private steelOrder(wish: string): string | undefined {
+    const turn = /^steel (angle|lean|tilt|turn) ([+-]?\d+(?:\.\d+)?)(?: ?(?:°|deg(?:rees)?))?$/.exec(wish), move = /^steel (up|down|left|right|closer|away|higher|lower)(?:(?: by)? (\d+(?:\.\d+)?) ?(mm|cm|m|in|inch|inches)?)?$/.exec(wish);
+    if (!turn && !move) return;
+    const apply = () => {
+      const p = this.physics, steel = p?.steelPlate;
+      if (!p || !steel) return false;
+      const { half, at, q } = steel, size = half.toArray();
+      if (turn) {
+        const now = angles(q, size), by = +turn[2], relative = /^[+-]/.test(turn[2]);
+        // Over the top it goes on down the other side.
+        const about = (axis: T.Vector3) => q.premultiply(new T.Quaternion().setFromAxisAngle(axis, T.MathUtils.degToRad(by)));
+        if (turn[1] === 'turn') { if (relative || now.lean < .5) about(new V(0, 1, 0)); else q.copy(angled(now.lean, by, size, q)); }
+        else if (relative) { const t = T.MathUtils.degToRad(now.turn), s = Math.cos(t) < -1e-6 ? -1 : 1; about(new V(s * Math.cos(t), 0, -s * Math.sin(t))); }
+        else q.copy(angled(by, now.turn, size, q));
+      } else {
+        const way = ({ up: [0, 1, 0], higher: [0, 1, 0], down: [0, -1, 0], lower: [0, -1, 0], left: [-1, 0, 0], right: [1, 0, 0], closer: [0, 0, 1], away: [0, 0, -1] } as Record<string, number[]>)[move![1]];
+        const unit = move![3], far = +(move![2] || 1) * (unit ? ({ mm: .001, cm: .01, m: 1 } as Record<string, number>)[unit] || .0254 : .01);
+        at.addScaledVector(new V().fromArray(way), Math.min(1.5, far));
+      }
+      p.putPlate(at, q);
+      this.tell('Steel  /  ' + this.steelText(), 6);
+      return true;
+    };
+    if (apply()) return 'the steel plate is ' + this.steelText();
+    // Still being prepared, or there is no plate yet: it comes first.
+    const p = this.physics!, { onready } = p;
+    if (p.ready) {
+      if (p.built?.plate) throw new Error('The plate is out of the way for the drop test. Say restart first');
+      this.world.plate = 'below';
+      this.enterPhysics(true);
+      return this.steelOrder(wish);
+    }
+    p.onready = () => { onready?.(); if (!apply() && this.physics === p && !p.built?.plate) this.task(async () => { this.steelOrder(wish); })(); };
+    return 'the steel plate goes there as soon as physics is ready';
+  }
 
   waved(side: number, speed: number) { this.front?.wave(side, speed); }
 
@@ -525,6 +710,7 @@ export class Workshop implements Host {
   slice(dz: number) { if (this.section !== null) this.section = T.MathUtils.clamp(this.section + dz, -.4, .4); }
 
   grabbed(piece: Piece) {
+    this.settle = false;
     if (!this.physics) this.content.checkpoint();
     this.touched = performance.now();
     this.sound.play('grab', piece.position.x);
@@ -670,6 +856,7 @@ export class Workshop implements Host {
         + (this.finds.pointed?.found ? ` Pointing at number ${this.finds.pointed.found.n}, "${this.finds.pointed.title}".` : '') : '',
       this.tray.open ? `${this.gaze.gallery ? 'Looking at the gallery of the library' : 'The gallery of the library is open'}, showing: ${this.tray.view.map(m => m.title).join(', ') || 'nothing yet'} (${store.models.value.length} models in all).` : 'The gallery is closed.',
       `Style ${c.style}${this.section !== null ? ', cut open' : ''}${c.spread.size ? ', exploded' : ''}${c.isolated ? ', one part isolated' : ''}, magnet ${this.hands.magnet ? 'on' : 'off'}, a hand picks up: ${c.grip}.`,
+      `Work surface ${this.desk.text()}, ${this.desk.locked ? 'locked in place' : 'not locked'}.`,
       this.physics ? this.physics.summary() : '',
       this.crossing ? `Overlapping now: ${this.crossing.map(name).join(' and ')}.` : '',
       this.ruler.points.length === 2 ? `The user's ruler reads ${this.distance()}.` : '',
@@ -804,6 +991,7 @@ export class Workshop implements Host {
         this.enterPhysics(); return 'physics is on: things have weight, magnets pull and gears turn. It goes on after edits until it is stopped';
       case 'physics_try': return this.tryOut(r.value || '', r.part ? this.meant(r.part)[0] : undefined);
       case 'physics_off': this.stopPhysics(); return 'physics is off, the layout is as it was before';
+      case 'surface': return this.deskOrder(r.value || '');
       case 'magnet_on': case 'magnet_off': if (this.physics) return this.tryOut(r.action === 'magnet_on' ? 'magnets on' : 'magnets off'); this.magnet(r.action === 'magnet_on'); return '';
       case 'style': {
         const wish = (r.value || '').toLowerCase();
@@ -831,17 +1019,19 @@ export class Workshop implements Host {
       case 'menu_close': this.pin(false); return 'the menu is hidden; the open left palm shows it';
       case 'recenter':
         this.recenter();
-        if (!this.physics) return '';
+        if (!this.physics) return this.desk.locked ? 'the work surface is locked, so it stayed; the menu and the gallery are back beside it' : '';
         this.hands.cancel();
         this.physics.restart();
-        return 'the bench is in front of the user and everything is back on it';
+        return (this.desk.locked ? 'the work surface is locked and stayed where it is' : 'the bench is in front of the user') + ', and everything is back on it';
       case 'show_all': c.focus(c.selected); return '';
       case 'exit': setTimeout(this.exit, 2500); return '';
     }
   }
 
   private recenter() {
-    this.placed = false;
+    // Locked means locked: then only the menu and the galleries come back.
+    if (this.desk.locked) this.tell('Surface locked  /  Unlock it to move it here'); else { this.placed = false; this.settle = true; }
+    this.arranged = false;
     this.dial.rest.position.copy(this.dial.dock.position);
     this.dial.rest.quaternion.copy(this.dial.dock.quaternion);
     this.tray.home();
@@ -1073,9 +1263,22 @@ export class Workshop implements Host {
         if (this.paired) void this.voice.toggle();
         else this.tell('Omarchy voice is optional and is not paired yet');
       } },
+      { icon: 'desk', label: 'Surface', act: to('desk') },
       { icon: 'frame', label: 'Recenter', act: () => this.recenter() },
       { icon: 'exit', label: 'Exit', warn: true, act: this.exit },
     ], back];
+    if (this.menu === 'desk') {
+      const { desk } = this, go = (what: string) => () => { try { this.deskOrder(what); } catch (e) { this.refuse(errText(e)); } };
+      return [`${length(desk.w, desk.unit)} × ${length(desk.d, desk.unit)} ${desk.unit}`, [
+        { icon: 'lock', label: desk.locked ? 'Unlock' : 'Lock', on: desk.locked, act: go(desk.locked ? 'unlock' : 'lock') },
+        { icon: 'check', label: 'Best fit', act: go('recommended') },
+        { icon: 'plus', label: 'Larger', act: go('larger') },
+        { icon: 'minus', label: 'Smaller', act: go('smaller') },
+        { icon: 'measure', label: desk.unit === 'cm' ? 'Inches' : 'cm', act: go(desk.unit === 'cm' ? 'in' : 'cm') },
+        { icon: 'drop', label: 'Lower', act: go('down') },
+        { icon: 'pull', label: 'Higher', act: go('up') },
+      ], { ...back, act: to('scenes') }];
+    }
     if (this.menu === 'view') return ['View', [
       { icon: 'style', label: c.style, on: c.style !== 'Solid', act: () => c.restyle() },
       { icon: 'section', label: 'Section', on: this.section !== null, act: () => {
@@ -1131,12 +1334,26 @@ export class Workshop implements Host {
       ], up];
       if (this.menu === 'material') return [p ? c.label(p) : 'Material', ['pla', 'petg', 'abs', 'tpu', 'rubber', 'wood', 'steel', 'n42'].map((m): Item => (
         { icon: m === 'n42' ? 'magnet' : 'material', label: MATERIALS[m].label.replace(/ \(.*|.*· /, ''), on: on.material(p) === m, act: go(m) })), up];
+      if (this.menu === 'steel') {
+        const steel = on.steelPlate, { lean } = steel ? angles(steel.q, steel.half.toArray()) : { lean: 0 };
+        return [steel ? `Steel ${Math.round(lean)}°` : 'Steel', [
+          { icon: 'pull', label: 'Up 1 cm', act: go('steel up 1 cm') },
+          { icon: 'tilt', label: 'Lean +5°', act: go('steel lean +5') },
+          { icon: 'turn', label: 'Turn +15°', act: go('steel turn +15') },
+          { icon: 'next', label: 'Closer', act: go('steel closer 1 cm') },
+          { icon: 'drop', label: 'Down 1 cm', act: go('steel down 1 cm') },
+          { icon: 'prev', label: 'Away', act: go('steel away 1 cm') },
+          { icon: 'turn', label: 'Turn −15°', act: go('steel turn -15') },
+          { icon: 'tilt', label: 'Lean −5°', act: go('steel lean -5') },
+        ], { ...up, act: to('surfaces') }];
+      }
       if (this.menu === 'surfaces') return ['Surfaces', [
-        { icon: 'magnet', label: 'Steel: auto', on: world.plate === 'auto', act: go('steel auto') },
-        { icon: 'frame', label: 'Steel above', on: world.plate === 'above', act: go('steel above') },
-        { icon: 'frame', label: 'Steel below', on: world.plate === 'below', act: go('steel below') },
-        { icon: 'section', label: 'Steel wall', on: world.plate === 'wall', act: go('steel wall') },
-        { icon: 'minus', label: 'No steel', on: world.plate === 'none', act: go('no steel') },
+        { icon: 'turn', label: 'Steel angle', on: !!world.place, act: to('steel') },
+        { icon: 'magnet', label: 'Steel: auto', on: !world.place && world.plate === 'auto', act: go('steel auto') },
+        { icon: 'frame', label: 'Steel above', on: !world.place && world.plate === 'above', act: go('steel above') },
+        { icon: 'frame', label: 'Steel below', on: !world.place && world.plate === 'below', act: go('steel below') },
+        { icon: 'section', label: 'Steel wall', on: !world.place && world.plate === 'wall', act: go('steel wall') },
+        { icon: 'minus', label: 'No steel', on: !world.place && world.plate === 'none', act: go('no steel') },
         { icon: 'next', label: 'Ground up', act: go('floor up') },
         { icon: 'drop', label: 'Ground down', act: go('floor down') },
         ...(few ? [{ icon: 'magnet', label: `Magnets ${few.filled}/${few.pockets}`, on: few.filled > 0, act: go('magnets ' + (few.filled > 1 ? few.filled - 1 : few.pockets)) } as Item] : []),
@@ -1312,18 +1529,35 @@ export class Workshop implements Host {
     this.gaze = { part, gallery: !part && !!this.browsing, at: now + 300 };
   }
 
+  /** Read the room a few times a second while the surface is not settled, and put it where it belongs. */
+  private survey(now: number, frame: XRFrame, space: XRReferenceSpace) {
+    const { desk, head } = this;
+    if (!this.placed || now > this.looked && (!desk.locked || this.floor === undefined)) {
+      this.looked = now + 500;
+      this.room = readRoom(frame, space, head, this.spaces.floor, this.spaces.fence);
+      const was = desk.advice, next = desk.advice = advise(head, this.yaw, this.room);
+      // The scan of the room arrives a moment after the first picture.
+      const news = this.settle && was && now - this.placedAt < 8000 && !this.hands.busy && (next.how !== was.how || next.measured !== was.measured);
+      if (!this.placed || news) {
+        if (!this.placed) this.placedAt = now;
+        this.placed = true;
+        this.setBench();
+        if (!desk.locked) this.tell(`Recommended surface  /  ${desk.adviceText(this.floor)}. Adjust it by its amber handles, then Lock`, 12);
+      }
+      this.lab.root.position.set(head.x, this.floor ?? head.y - 1.45, head.z);
+    }
+    desk.height = this.floor === undefined ? undefined : this.deskY - this.floor;
+  }
+
   frame(now: number, frame: XRFrame) {
     const space = this.renderer.xr.getReferenceSpace()!;
     const pose = frame.getViewerPose(space);
     if (!pose) { this.hands.cancel(); return; }
     const head = new V().copy(pose.transform.position);
-    if (!this.placed) {
-      const heading = new V(0,0,-1).applyQuaternion(new T.Quaternion().copy(pose.transform.orientation));
-      this.bench.rotation.y = Math.atan2(-heading.x, -heading.z);
-      this.bench.position.set(0, -.10, -.55).applyQuaternion(this.bench.quaternion).add(head);
-      this.lab.root.position.set(head.x, head.y - 1.35, head.z);
-      this.placed = true;
-    }
+    const look = new V(0,0,-1).applyQuaternion(new T.Quaternion().copy(pose.transform.orientation));
+    this.head.copy(head);
+    if (Math.hypot(look.x, look.z) > .2) this.yaw = Math.atan2(-look.x, -look.z);
+    this.survey(now, frame, space);
     this.bench.updateMatrixWorld(true);
     const dt = Math.min(.1, Math.max(0, now - this.last) / 1000), c = this.content, path = c.path;
     this.last = now;
@@ -1384,9 +1618,12 @@ export class Workshop implements Host {
     }
     this.tray.tick(dt, now, store.models.value);
     this.finds.tick(dt, now, this.found || []);
-    this.toast.plane.position.y = this.tray.open ? .425 : this.finds.open ? .485 : .185;      // above the gallery
+    // Words and the print's figures hang at eye level, well behind the work.
+    const level = T.MathUtils.clamp(eye.y - .10, 0, .7);
+    this.toast.plane.position.y = this.finds.open ? this.finds.root.position.y + .23 : this.tray.open ? this.tray.root.position.y + .23 : .24 + level * .55;
+    this.telemetry.plane.position.y = .13 + level * .6; this.camera2d.plane.position.y = -.07 + level * .6;
     this.sparks.tick(dt);
-    this.guides.tick(now, this.busy);
+    this.desk.tick(now, this.busy, this.floor, eye, dt);
     this.guides.select(this.chosen());
     this.contact.tick(now, this.hands.stick);
     this.readouts(performance.now(), dt, eye);
@@ -1404,9 +1641,8 @@ export class Workshop implements Host {
     cut.value.w = 1e5;
     this.voice.stop();
     this.wake.dispose();
-    for (const o of [this.guides, this.dial, this.hands, this.tray, this.finds, this.portal, this.contact, this.sparks, this.callout, this.lab,
+    for (const o of [this.guides, this.desk, this.dial, this.hands, this.tray, this.finds, this.portal, this.contact, this.sparks, this.callout, this.lab,
       this.toast, this.telemetry, this.camera2d, this.ruler.label, this.sound, this.content]) o.dispose();
-    this.guides.brackets.geometry.dispose();
     this.ruler.line.geometry.dispose();
     this.ruler.line.material.dispose();
     this.parked?.dispose();

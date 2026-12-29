@@ -18,6 +18,38 @@ try {
   const part = (id, x, geo = new T.BoxGeometry(30,30,30)) =>
     new Piece(id, id, '#00aaff').build([new T.Mesh(geo)], new T.Matrix4().makeTranslation(x,0,0));
   const a = part('a', 100), b = part('b', 140), c = part('c', 176);
+  // The work surface: what is recommended for a person and a room.
+  {
+    const { advise, readRoom } = await server.ssrLoadModule('/src/quest/room.ts'), at = (x, z) => new T.Vector2(x, z), near = (a, b, e = .011) => assert(Math.abs(a - b) < e, `${a} is not ${b}`);
+    const open = { walls: [], tables: [] }, stand = advise(new V(0, 1.65, 0), 0, { ...open, floor: 0 }), sit = advise(new V(0, 1.2, 0), 0, { ...open, floor: 0 });
+    assert.equal(stand.how, 'standing'); near(stand.y, 1.05); assert.equal(sit.how, 'sitting'); near(sit.y, .7); near(stand.z, -.55); assert.equal(stand.measured, false);
+    near(advise(new V(0, 0, 0), 0, open).y, -.55);
+    // Large where there is room, smaller between walls, whichever way they are known.
+    const wall = (x) => [at(x, -3), at(x, 3)], up = new V(0, 1.65, 0), here = (more) => advise(up, 0, { ...open, floor: 0, ...more });
+    assert.equal(here({ walls: [wall(-2), wall(2)] }).w, 1.6);
+    assert.equal(here({ walls: [wall(-.65), wall(2)] }).w, 1);
+    assert.equal(here({ walls: [[at(-3, -.9), at(3, -.9)]] }).d, .5);
+    assert.equal(here({ bounds: [at(-.6, -2), at(.6, -2), at(.6, 1), at(-.6, 1)] }).w, 1);
+    // A real table wins: its height, size and direction, read from what the headset reports.
+    const turn = new Q().setFromAxisAngle(new V(0, 1, 0), .3), polygon = [[-.7, -.35], [.7, -.35], [.7, .35], [-.7, .35]].map(([x, z]) => ({ x, y: 0, z })), middle = new V(0, .74, -.65);
+    const table = { position: middle, orientation: turn }, floor = { position: new V(), orientation: new Q() };
+    const frame = { getPose: (s) => ({ transform: s }), detectedPlanes: new Set([{ orientation: 'horizontal', semanticLabel: 'desk', planeSpace: table, polygon }]) };
+    const room = readRoom(frame, {}, new V(0, 1.2, 0), floor), on = advise(new V(0, 1.2, 0), 0, room);
+    assert.equal(on.how, 'table'); near(on.y, .74); near(on.w, 1.38); near(on.d, .68); near(on.yaw, .3); near(Math.hypot(on.x - middle.x, on.z - middle.z), 0, .03);
+    assert.equal(advise(new V(0, 1.2, 0), Math.PI, room).how, 'sitting', 'A table behind the user is not the one');
+  }
+  // The steel plate: angles go in and come out, whichever side of it is the thin one, and a hand settles on round ones.
+  {
+    const { angled, angles, settled } = await server.ssrLoadModule('/src/quest/plate.ts');
+    for (const size of [[.1, .002, .15], [.1, .15, .002], [.002, .1, .15]]) for (const [lean, turn] of [[30, 0], [45, 60], [90, 0], [75, -120], [10, 170]]) {
+      const q = angled(lean, turn, size), a = angles(q, size);
+      assert(Math.abs(a.lean - lean) < 1e-3 && Math.abs(a.turn - turn) < 1e-3, JSON.stringify([size, lean, turn, a]));
+      const back = angles(settled(q.clone().premultiply(new Q().setFromAxisAngle(new V(1, 0, 0), .04)), size), size);
+      if (!(lean % 15) && !(turn % 15)) assert(Math.abs(back.lean - lean) < 1e-3, JSON.stringify([size, lean, turn, back]));
+    }
+    const tip = (deg) => angles(settled(new Q().setFromAxisAngle(new V(1, 0, 0), T.MathUtils.degToRad(deg)), [.1, .002, .1]), [.1, .002, .1]).lean;
+    assert(tip(3) < .01); assert(Math.abs(tip(22) - 22) < .01, 'Between the round angles it goes where the hand turns it');
+  }
   assert(pinched(.018, false) && pinched(.026, true) && !pinched(.026, false));
   assert.equal(pick([a,b], new V(.102,0,0), new T.Ray()), a);
   assert.equal(pick([a,b], new V(), new T.Ray(new V(.14,0,.2), new V(0,0,-1))), b);

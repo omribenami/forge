@@ -14,7 +14,7 @@ export type Target = {
   press?: () => void;
   drag?: (by: T.Vector3) => void;
   /** Follows the fingers until `drop`. `sure` is false when tracking was lost rather than released. */
-  hold?: (at: T.Vector3) => void;
+  hold?: (at: T.Vector3, wrist: T.Quaternion) => void;
   drop?: (at: T.Vector3, sure: boolean) => void;
 };
 export interface Host {
@@ -235,14 +235,14 @@ export class Hands {
       }
       if (down && !hand.down && !hand.palm) {
         if (target?.drag) hand.drag = target.drag;
-        else if (target?.hold) { hand.carry = target; hand.holding.copy(point); target.hold(point); }
+        else if (target?.hold) { hand.carry = target; hand.holding.copy(point); target.hold(point, grip.wrist); }
         else if (target) target.press?.();
         else if (!loading && !poking) this.begin(side, grip);
       } else if (!down && hand.down) this.release(side, true);
       else if (down) {
         hand.grab?.hands.set(side, grip);
         physics?.move(side, grip);
-        if (hand.carry) { hand.holding.copy(point); hand.carry.hold?.(point); }
+        if (hand.carry) { hand.holding.copy(point); hand.carry.hold?.(point, grip.wrist); }
         if (hand.drag && previous) hand.drag(room.clone().sub(previous));
       }
       physics?.touch(side, down || hand.palm || physics.held(side) ? undefined : tip, now);

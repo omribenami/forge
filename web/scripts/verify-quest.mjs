@@ -115,7 +115,7 @@ try {
   await page.screenshot({path:'/tmp/forge-quest-setup.png'});
   await page.getByText('Enter workshop').click();
   await page.waitForFunction(()=>window.framesXR>6);
-  assert.deepEqual(await page.evaluate(()=>options),{mode:'immersive-ar',opts:{requiredFeatures:['hand-tracking']}});
+  assert.deepEqual(await page.evaluate(()=>options),{mode:'immersive-ar',opts:{requiredFeatures:['hand-tracking'],optionalFeatures:['local-floor','bounded-floor','plane-detection']}});
   const tick = async change => {
     const i = await page.evaluate(values => { Object.assign(window,values); return framesXR; }, change);
     await page.waitForFunction(n => framesXR > n+1,i);
@@ -158,7 +158,7 @@ try {
   assert.deepEqual((await dial()).at.map(v=>+v.toFixed(3)), menu.at.map(v=>+v.toFixed(3)), 'The hand must not pull a pinned menu');
   await tick({palm:0, point:{x:.4,y:-.2,z:-.3}});
   await use('right'); await page.waitForTimeout(200);
-  assert((await page.evaluate(()=>JSON.parse(localStorage.getItem('forge.quest.places'))))[5] === true);
+  assert((await page.evaluate(()=>JSON.parse(localStorage.getItem('forge.quest.places2'))))[5] === true);
   // A pin press lets go again.
   await press('Pin'); await page.waitForTimeout(900);
   assert.equal((await dial()).visible, false);
@@ -192,8 +192,9 @@ try {
   assert(actual.parts.every(p=>Math.abs(p.scale-1)<1e-4));
   await calm();
   const [x,z,y] = actual.parts.find(p=>p.id==='block').center;
-  await tick({aim:{x:0,y:0,z:0},point:{x:x/1000,y:y/1000-.1,z:-z/1000-.55},down:true});
-  await tick({point:{x:x/1000+.07,y:y/1000-.1,z:-z/1000-.55}});
+  const [gx,gy,gz] = await page.evaluate(v=>{ const q=window.__quest; return q.bench.localToWorld(q.bench.position.clone().fromArray(v)).toArray(); }, [x/1000,y/1000,-z/1000]);
+  await tick({aim:{x:0,y:0,z:0},point:{x:gx,y:gy,z:gz},down:true});
+  await tick({point:{x:gx+.07,y:gy,z:gz}});
   const held = await cmd('inspect');
   assert(held.holding && held.jpeg.length > 9000);
   assert.match((await cmd('rotate',{rotation:[0,0,30]})).error,/Release/);
@@ -299,8 +300,8 @@ try {
   await tick({point:{x:gem[0],y:gem[1],z:gem[2]},aim:{x:1.5,y:1.5,z:0}});
   await tick({down:true}); await tick({point:{x:gem[0]+.12,y:gem[1]+.05,z:gem[2]}}); await tick({down:false});
   await page.waitForTimeout(500);
-  const rest = await page.evaluate(()=>({ at: window.__quest.dial.root.position.toArray(), kept: JSON.parse(localStorage.getItem('forge.quest.places'))[0] }));
-  assert(Math.abs(rest.at[0]-.12) < .01 && Math.abs(rest.kept[0]-.12) < .01, JSON.stringify(rest));
+  const rest = await page.evaluate(()=>({ dock: window.__quest.dial.dock.position.x, at: window.__quest.dial.root.position.toArray(), kept: JSON.parse(localStorage.getItem('forge.quest.places2'))[0] }));
+  assert(Math.abs(rest.at[0]-rest.dock-.12) < .01 && Math.abs(rest.kept[0]-rest.dock-.12) < .01, JSON.stringify(rest));
   await tick({point:{x:.4,y:-.2,z:-.3}});
   await press('Magnet');
   assert.equal((await cmd('status')).magnet,true);

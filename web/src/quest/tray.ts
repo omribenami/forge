@@ -113,7 +113,7 @@ class Mini {
 export class Tray {
   readonly root = new T.Group();
   /** Bench position of the middle of the arc. */
-  readonly start = new V(0, .235, -.10);
+  readonly start = new V(0, .235, -.24);
   private gem = new T.Mesh(new T.OctahedronGeometry(.011), new T.MeshBasicMaterial({ color: 0xffbd65, toneMapped: false }));
   private arrows = [-1, 1].map(side => {
     const cone = new T.Mesh(new T.ConeGeometry(.017, .034, 4), new T.MeshBasicMaterial({ transparent: true, toneMapped: false }));

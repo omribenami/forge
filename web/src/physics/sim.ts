@@ -569,6 +569,65 @@ export class Sim {
     const p = this.parts.get(id);
     if (p && !p.body.held) this.place(p.body, new THREE.Matrix4().compose(position.clone().divideScalar(10), quaternion, new V(1, 1, 1)).multiply(p.local.clone().invert()));
   }
+  private moving = new Map<Body, { to: THREE.Matrix4; speed: THREE.Vector3; swing: THREE.Vector3; push: THREE.Vector3; twist: THREE.Vector3 }>();
+  /** Take something that is held to another place, by hand: it pushes and carries what it touches on the way. */
+  carry(id: string, position: THREE.Vector3, quaternion: THREE.Quaternion): void {
+    const p = this.parts.get(id), b = p?.body;
+    if (!p || !b?.held) return;
+    const to = new THREE.Matrix4().compose(position.clone().divideScalar(10), quaternion, new V(1, 1, 1)).multiply(p.local.clone().invert());
+    b.start = to;      // a restart leaves it there
+    // From far away, as after a drop test, it comes at once.
+    if (tmp.a.setFromMatrixPosition(this.matrix(b)).distanceTo(tmp.b.setFromMatrixPosition(to)) > 300) { this.moving.delete(b); this.place(b, to); }
+    else {
+      const on = this.moving.get(b);
+      if (on) on.to = to; else { this.moving.set(b, { to, speed: new V(), swing: new V(), push: new V(), twist: new V() }); b.rb.setBodyType(this.R.RigidBodyType.KinematicPositionBased, true); }
+    }
+    for (const o of this.bodies) if (o !== b) o.rb.wakeUp();
+  }
+  /** It has weight in the hand: it speeds up and slows down no faster than what clings to it can follow. */
+  private carryOn(): void {
+    const at = new V(), q = new Q(), goal = new V(), turn = new Q(), by = new Q(), { dt } = this;
+    const steer = (speed: THREE.Vector3, way: THREE.Vector3, gain: number, most: number) => {
+      const far = way.length(), want = way.multiplyScalar(far ? Math.min(most, 0.8 * Math.sqrt(2 * gain * far), far / dt) / far : 0).sub(speed), change = want.length();
+      speed.addScaledVector(want, change > gain * dt ? gain * dt / change : 1);
+      return far;
+    };
+    for (const [b, m] of this.moving) {
+      m.to.decompose(goal, turn, new V());
+      at.copy(b.rb.translation()); q.copy(b.rb.rotation());
+      by.copy(turn).multiply(tmp.q.copy(q).invert());
+      if (by.w < 0) by.set(-by.x, -by.y, -by.z, -by.w);
+      const angle = 2 * Math.acos(Math.min(1, by.w)), spin = tmp.b.set(by.x, by.y, by.z);
+      if (angle > 1e-6) spin.normalize().multiplyScalar(angle); else spin.set(0, 0, 0);
+      m.push.copy(m.speed); m.twist.copy(m.swing);
+      const far = steer(m.speed, tmp.a.copy(goal).sub(at), 200, 100);
+      steer(m.swing, spin, 15, 4);
+      m.push.sub(m.speed).divideScalar(-dt); m.twist.sub(m.swing).divideScalar(-dt);
+      const there = far < 1e-3 && angle < 1e-3 && m.speed.length() < 1 && m.swing.length() < 0.1;
+      if (there) { this.place(b, m.to); b.rb.setBodyType(this.R.RigidBodyType.Fixed, true); this.moving.delete(b); continue; }
+      const w = m.swing.length() * dt;
+      b.rb.setNextKinematicTranslation(at.addScaledVector(m.speed, dt));
+      b.rb.setNextKinematicRotation(w > 1e-9 ? q.premultiply(by.setFromAxisAngle(tmp.a.copy(m.swing).normalize(), w)) : q);
+      for (const o of this.bodies) if (o !== b && o.rb.isSleeping()) o.rb.wakeUp();
+    }
+  }
+  /** The extra inertia of `steady` goes along with the plate it clings to: only the real weight has to be dragged. */
+  private carryAlong(): void {
+    for (const [b, m] of this.moving) for (const o of this.bodies) {
+      if (o.heavy <= 1 || !o.rb.isDynamic() || !this.meets(o, b)) continue;
+      const r = new V().copy(o.rb.worldCom()).sub(tmp.a.copy(b.rb.translation())), extra = o.heavy - 1;
+      const a = m.twist.clone().cross(r).add(m.push).add(m.swing.clone().cross(m.swing.clone().cross(r)));
+      o.force.addScaledVector(a, o.mass * extra);
+      const turn = new Q().copy(o.rb.rotation()).multiply(o.frame), back = turn.clone().invert();
+      o.torque.add(m.twist.clone().applyQuaternion(back).multiply(o.inertia).multiplyScalar(extra).applyQuaternion(turn));
+    }
+  }
+  private meets(a: Body, b: Body): boolean {
+    let met = false;
+    for (let i = 0; i < a.rb.numColliders() && !met; i++) for (let k = 0; k < b.rb.numColliders() && !met; k++)
+      this.world.contactPair(a.rb.collider(i), b.rb.collider(k), (c) => { met ||= c.numContacts() > 0; });
+    return met;
+  }
   /** Out of the way until the next reset. */
   banish(id: string): void {
     const b = this.parts.get(id)?.body;
@@ -577,6 +636,8 @@ export class Sim {
 
   /** Back to the assembly as designed, optionally lifted for a drop. */
   reset(liftMm = 0): void {
+    for (const b of this.moving.keys()) b.rb.setBodyType(this.R.RigidBodyType.Fixed, true);
+    this.moving.clear();
     this.stopPull();
     this.holds.clear();
     this.tips.clear();
@@ -771,6 +832,7 @@ export class Sim {
     this.holds.clear();
     this.handN = 0;
     this.pulled = null;
+    this.moving.clear();
     for (const b of this.bodies) b.rb.setBodyType(b === part.body || (part.body.chain?.includes(b) && !b.held) ? this.R.RigidBodyType.Dynamic : this.R.RigidBodyType.Fixed, true);
     this.test = { part, dir: dir.clone().normalize(), force: 0, from: new V().copy(part.body.rb.translation()), t: 0 };
   }
@@ -778,6 +840,7 @@ export class Sim {
   private stopPull(): void {
     if (!this.test) return;
     this.test = null;
+    this.moving.clear();
     for (const b of this.bodies) b.rb.setBodyType(b.held ? this.R.RigidBodyType.Fixed : this.R.RigidBodyType.Dynamic, true);
   }
 
@@ -891,8 +954,10 @@ export class Sim {
   step(): void {
     const { dt } = this, g = this.world.gravity;
     for (const b of this.bodies) { b.force.set(0, 0, 0); b.torque.set(0, 0, 0); }
+    this.carryOn();
     this.magnetics();
-    for (const b of this.bodies) if (!b.rb.isFixed() && (this.magnets.length || b.hand !== b.heavy)) this.steady(b);
+    for (const b of this.bodies) if (b.rb.isDynamic() && (this.magnets.length || b.hand !== b.heavy)) this.steady(b);
+    if (this.moving.size) this.carryAlong();
     for (const c of this.cones) this.swing(c);
     this.handN = 0;
     for (const { part, local, to, turn, grip, gear, strength } of this.holds.values()) {
@@ -928,7 +993,7 @@ export class Sim {
     if (this.test) held.add(this.test.part.body);
     const before = this.bodies.map((b) => b.held || b.debris ? null : new V().copy(b.rb.linvel()));
     for (const b of this.bodies) {
-      if (b.rb.isFixed() || b.debris) continue;
+      if (!b.rb.isDynamic() || b.debris) continue;
       // Held fast by a magnet and lying still, a part may fall asleep like any other.
       const busy = b.force.lengthSq() > 0, moving = tmp.a.copy(b.rb.linvel()).length() + tmp.b.copy(b.rb.angvel()).length();
       const quiet = !held.has(b) && moving < 0.6 && Math.abs(b.force.length() - b.was) < 0.02 * b.was;
@@ -985,7 +1050,7 @@ export class Sim {
       grams: p.mass, held, magnetN: p.pull.length() / DYN, hitJ: p.hit,
       load: p.limit === null ? null : p.hit / p.limit,
       turned: THREE.MathUtils.radToDeg(was.angleTo(new Q(q.x, q.y, q.z, q.w))),
-      moving: !rb.isFixed() && !rb.isSleeping() && new V().copy(rb.linvel()).length() > 0.5,
+      moving: rb.isDynamic() && !rb.isSleeping() && new V().copy(rb.linvel()).length() > 0.5,
     };
   }
 

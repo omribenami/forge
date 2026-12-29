@@ -6,6 +6,8 @@ import { MATERIALS, partPhysics } from '../physics/sim';
 import type { News, Order } from '../physics/bench-worker';
 import type { Act, Built, Report, Setup, State, Thing, Turn } from '../physics/workbench';
 import { bounds, type Content } from './content';
+import { DESK_Y } from './desk';
+import { plateText } from './plate';
 import type { Grip, Piece, Side } from './manipulation';
 
 const V = T.Vector3, Q = T.Quaternion;
@@ -14,7 +16,7 @@ type Rig = { id: string; pieces: Piece[]; /** pose of each piece relative to its
   groups: number[][]; material: string; extras: T.Group; seen?: State };
 export type Feel = { kind: 'snap' | 'release' | 'knock'; at: T.Vector3; joules?: number };
 /** Physics settings of the workshop, kept from one run to the next. */
-export type World = { magnets: boolean; /** magnets per model, where not every pocket gets one */ counts: Map<string, number>; moving: boolean; gravity: number; materials: Map<string, string>; plate: NonNullable<Setup['plate']>; /** mm above where the ground would be */ floor: number };
+export type World = { magnets: boolean; /** magnets per model, where not every pocket gets one */ counts: Map<string, number>; moving: boolean; gravity: number; materials: Map<string, string>; plate: NonNullable<Setup['plate']>; /** where the user put the plate, relative to the view; size in design mm */ place?: { m: T.Matrix4; size: [number, number, number] }; /** mm above where the ground would be */ floor: number };
 /** Where things are by now, relative to the view, for the next run: after an edit physics goes on from there. */
 export type Kept = { things: Map<string, { /** as laid out: only what was not edited itself stays */ laid: string; groups: T.Matrix4[]; pieces: Map<string, T.Matrix4> }>;
   clamped: string[]; /** design metres */ ground: number };
@@ -44,7 +46,7 @@ export class Physics {
   pace = 1;
   private clamped = new Set<Piece>();
   private marks = new Map<Piece, T.Object3D>();
-  private plate?: T.Object3D;
+  private plate?: T.Mesh;
   private floor?: T.Object3D;
   private told?: Report;
   onerror?: (why: string) => void;
@@ -102,6 +104,8 @@ export class Physics {
       else {
         this.handN = data.handN;
         this.follow(data.state);
+        // Seen where the simulation has it, with what clings to it, a little behind a fast hand.
+        if (data.plate && this.plate?.visible) { this.plate.position.copy(this.into(data.plate.position)); this.plate.quaternion.copy(this.intoTurn(data.plate.quaternion)); }
         const hit = data.knock && this.rigs.find((r) => r.id === data.knock!.id);
         if (hit) this.onfeel?.({ kind: 'knock', at: hit.pieces[0].position, joules: data.knock!.joules });
         const { report } = data;
@@ -111,7 +115,7 @@ export class Physics {
     };
     worker.onerror = (e) => { retire(); this.onerror?.(e.message || 'Physics could not start'); };
     for (const shape of sent) read.add(shape);
-    const order: Order = { run: this.run, forget: full, setup: { things, magnets: world.magnets, gravity: world.gravity, moving: world.moving, plate: world.plate, floor: world.floor,
+    const order: Order = { run: this.run, forget: full, setup: { things, magnets: world.magnets, gravity: world.gravity, moving: world.moving, plate: world.plate, floor: world.floor, surface: DESK_Y / this.k, place: this.placed(),
       ground: kept && (kept.ground * content.view.scale.y + content.view.position.y) / this.k } };
     worker.postMessage(order, things.flatMap((t) => t.solids.flatMap((s) => [s.vertices.buffer, s.indices.buffer])) as Transferable[]);
   }
@@ -127,6 +131,11 @@ export class Physics {
     const p = new V(), q = new Q();
     m.decompose(p, q, new V());
     return { position: this.out(p).toArray(), quaternion: this.outTurn(q).toArray() as Turn };
+  }
+  /** The plate where the user put it, for the simulation. */
+  private placed() {
+    const { place } = this.world;
+    return place && { ...this.pose(this.view().multiply(place.m)), size: place.size };
   }
   /** Everything as it lies now, for the next run. */
   keep(): Kept | undefined {
@@ -195,12 +204,18 @@ export class Physics {
       mesh.position.copy(this.into(built.plate.position));
       mesh.quaternion.copy(this.intoTurn(built.plate.quaternion));
       this.content.group.add(mesh);
+      // A place to take it by, clear of the magnets and models on it.
+      const half = this.half(), gem = new T.Mesh(new T.OctahedronGeometry(.011), new T.MeshBasicMaterial({ color: 0xffbd65, toneMapped: false }));
+      const t = half.toArray().indexOf(Math.min(...half.toArray()));
+      gem.position.copy(half).addScalar(.012).setComponent(t, 0);
+      mesh.add(gem); mesh.userData.gem = gem;
       this.decor.push(this.plate = mesh);
     }
     const all = bounds(this.content.parts), mid = all.getCenter(new V()), floor = new T.Group();
     for (const r of [.06, .13, .2]) floor.add(new T.Mesh(new T.RingGeometry(r - .0008, r, 72).rotateX(-Math.PI / 2),
       new T.MeshBasicMaterial({ color: 0x59d8ff, transparent: true, opacity: .35, depthWrite: false, side: T.DoubleSide })));
     floor.position.set(mid.x, built.floor * this.k, mid.z);
+    floor.visible = Math.abs(floor.position.y - DESK_Y) > .002;      // else the work surface is the ground
     this.content.group.add(floor);
     this.decor.push(this.floor = floor);
     for (const g of built.gears) this.rigs.find((r) => r.id === g.id)!.gears = g.pieces;
@@ -275,6 +290,19 @@ export class Physics {
     this.acts = [];
   }
   restart() { this.holds.clear(); this.steel(true); this.acts.push({ do: 'reset' }); }
+  /** The steel plate as it is shown: a hand can take it, and turn it with the wrist. */
+  get steelPlate() { return this.ready && this.plate?.visible ? { mesh: this.plate, half: this.half(), /** where it is going */ at: this.into(this.built!.plate!.position), q: this.intoTurn(this.built!.plate!.quaternion) } : undefined; }
+  private half() { const [w, l, t] = this.built!.plate!.size; return new V(w, t, l).multiplyScalar(this.k / 2); }
+  /** Put it there, bench frame. It stays there in later runs too. */
+  putPlate(position: T.Vector3, quaternion: T.Quaternion) {
+    const { plate, built } = this;
+    if (!plate || !built?.plate) return;
+    const at = this.pose(new T.Matrix4().compose(position, quaternion, new V(1, 1, 1)));
+    Object.assign(built.plate, at);
+    this.world.place = { m: this.view().invert().multiply(new T.Matrix4().compose(position, quaternion, new V(1, 1, 1))), size: built.plate.size };
+    if (this.acts.at(-1)?.do === 'plate') this.acts.pop();
+    this.acts.push({ do: 'plate', ...at });
+  }
   private steel(on: boolean) { if (this.plate) this.plate.visible = on; }
 
   // ------------------------------------------------------------------ settings and tests
@@ -285,7 +313,7 @@ export class Physics {
     if (!built) { world.floor += by; return; }
     built.floor = Math.min(built.low, built.floor + by);
     world.floor = built.floor - built.base;
-    if (this.floor) this.floor.position.y = built.floor * this.k;
+    if (this.floor) { this.floor.position.y = built.floor * this.k; this.floor.visible = Math.abs(this.floor.position.y - DESK_Y) > .002; }
     this.acts.push({ do: 'floor', mm: built.floor });
   }
   setPace(pace: number) { this.pace = pace; this.acts.push({ do: 'pace', pace }); }
@@ -340,7 +368,7 @@ export class Physics {
       const n = built!.magnets.filter((m) => m.id === r.id).length, clamped = [...this.clamped].filter((p) => r.pieces.includes(p)), [middle, ...rest] = r.gears.map((i) => r.pieces[i]);
       return `"${title(r)}": ${r.real ? 'weighed as the real thing' : MATERIALS[r.material].label}, ${(r.seen?.grams || 0).toFixed(0)} g` + (built!.pockets[r.id] ? `, ${n} magnet${n === 1 ? '' : 's'} in its ${built!.pockets[r.id]} pockets${r.seen?.holding ? ', holding on' : ''}` : '')
         + (middle ? `, middle gear "${middle.name}" [${middle.key}], ${rest.length} gears around it` : '') + (clamped.length ? `, clamped: ${clamped.map((p) => p.name).join(', ')}` : '') + (r.seen?.loose ? ', came apart (restart mends it)' : '');
-    }).join('; ') + `. Magnets ${world.magnets ? 'in' : 'taken out'}. ` + (built!.plate ? 'A steel plate is there for magnets to hold on to; it can be above, below, upright (steel wall) or gone.' : 'No steel plate.');
+    }).join('; ') + `. Magnets ${world.magnets ? 'in' : 'taken out'}. ` + (built!.plate && this.plate ? `A steel plate for magnets to hold on to is ${plateText(this.intoTurn(built!.plate.quaternion), this.half().toArray())}, its middle ${((built!.plate.position[2] - built!.floor) / 10).toFixed(1)} cm above the ground; the user can carry it by hand, or say an angle or a distance.` : 'No steel plate.');
   }
   /** What to say about a piece. */
   say(piece?: Piece): string {

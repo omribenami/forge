@@ -77,7 +77,7 @@ export class Portal {
   private shown = 0;
   hot = false;
   constructor() {
-    this.root.position.set(.40, -.05, .02);
+    this.root.position.set(.56, .02, -.02);
     this.root.rotation.y = -.55;
     for (let i = 0; i < 5; i++) {
       const m = new T.Mesh(new T.RingGeometry(.092 - i * .017, .0945 - i * .017, 56, 1, 0, Math.PI * (1.55 + i * .08)), light(0xff7a35, .85));
@@ -151,28 +151,32 @@ export class Callout {
   dispose() { this.card.dispose(); this.lead.geometry.dispose(); this.lead.material.dispose(); }
 }
 
-/** The fully virtual laboratory: a dark dome and a lit floor that hide the room. */
+/** The fully virtual laboratory: open country at night. Nothing stands near, and the horizon is far away. */
 export function laboratory() {
   const root = new T.Group();
-  const dome = new T.Mesh(new T.SphereGeometry(18, 32, 20), new T.ShaderMaterial({ side: T.BackSide, depthWrite: false,
+  const dome = new T.Mesh(new T.SphereGeometry(44, 48, 32), new T.ShaderMaterial({ side: T.BackSide, depthWrite: false,
     vertexShader: 'varying vec3 p; void main(){ p = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.); }',
-    fragmentShader: `varying vec3 p; void main(){ float h = smoothstep(-.12,.5,p.y);
-      vec3 c = mix(vec3(.002,.011,.019), vec3(.0003,.001,.003), h);
-      float a = atan(p.x,p.z)*24./6.28318; float bar = smoothstep(.06,.0,abs(fract(a)-.5)) * smoothstep(.34,.02,abs(p.y-.10));
-      gl_FragColor = vec4(c + vec3(.004,.05,.08)*bar, 1.);
-      #include <colorspace_fragment>
+    fragmentShader: `varying vec3 p; void main(){ float h = max(p.y, 0.);
+      vec3 c = mix(vec3(.012,.055,.085), vec3(.0015,.006,.016), smoothstep(0.,.55,h));
+      c += vec3(.03,.16,.22) * exp(-abs(p.y) * 22.) + vec3(.010,.045,.065) * exp(-h * 5.);
+      gl_FragColor = vec4(c * 1.4, 1.);
     }` }));
   dome.renderOrder = -10;
-  const floor = new T.GridHelper(16, 64, 0x1c6c88, 0x0a2c3e);
-  (floor.material as T.LineBasicMaterial).transparent = true;
-  (floor.material as T.LineBasicMaterial).opacity = .5;
-  root.add(dome, floor);
-  for (const r of [.7, 1.4, 1.46, 2.6]) {
-    const ring = new T.Mesh(new T.RingGeometry(r, r + .012, 96), light(0x2f9fc8, .22));
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.y = .003;
-    root.add(ring);
-  }
+  // The ground runs to the horizon and dissolves in its light.
+  const floor = new T.Mesh(new T.CircleGeometry(43, 96).rotateX(-Math.PI / 2), new T.ShaderMaterial({ transparent: true, depthWrite: false,
+    vertexShader: 'varying vec2 p; void main(){ p = position.xz; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.); }',
+    fragmentShader: `varying vec2 p;
+      float lines(float s) { vec2 q = p / s, f = fwidth(q), a = abs(fract(q - .5) - .5); vec2 l = 1. - smoothstep(f * .4, f * 1.4, a); return max(l.x, l.y) * (1. - smoothstep(.15, .5, max(f.x, f.y))); }
+      void main(){ float r = length(p), ring = smoothstep(.02, .0, abs(fract(r / 6. + .5) - .5) * 6.) * .25;
+        gl_FragColor = vec4(.13,.55,.75, (lines(1.) * .22 + lines(5.) * .30 + ring) * exp(-r / 14.)); }` }));
+  floor.renderOrder = -9;
+  // Stars, further than anything else: they give the eyes something far to rest on.
+  const n = 900, at = new Float32Array(n * 3), v = new V();
+  for (let i = 0; i < n; i++) { v.randomDirection(); v.y = Math.abs(v.y) * .96 + .04; v.normalize().multiplyScalar(42).toArray(at, i * 3); }
+  const stars = new T.Points(new T.BufferGeometry().setAttribute('position', new T.BufferAttribute(at, 3)),
+    new T.PointsMaterial({ color: 0x9fdcf5, size: 2, sizeAttenuation: false, transparent: true, opacity: .55, depthWrite: false }));
+  stars.renderOrder = -9;
+  root.add(dome, floor, stars);
   root.visible = false;
   return { root, dispose: () => free(root) };
 }

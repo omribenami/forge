@@ -435,10 +435,61 @@ async function session() {
   await page.close();
 }
 
+/** The work surface and the steel plate, by hand and by words. */
+async function surface() {
+  const { page, press, stop, shot } = await enter('mount');
+  const ask = (r) => page.evaluate(async (q) => { try { return (await window.__quest.command({ key: 'k', ...q })).said || ''; } catch (e) { return 'NO: ' + e.message; } }, r);
+  const near = (a, b, e, what) => assert(Math.abs(a - b) < e, `${what}: ${a} is not ${b}`);
+  const desk = () => page.evaluate(() => { const q = window.__quest, d = q.desk; return { w: d.w, d: d.d, y: q.bench.position.y, turn: q.bench.rotation.y, locked: d.locked, at: d.at.toArray(), dial: q.dial.root.getWorldPosition(q.bench.position.clone()).toArray() }; });
+  const mark = (g) => page.evaluate((k) => { const m = window.__quest.desk.marks.get(k), p = m.position.clone().add(window.__quest.desk.root.position); if (k === 'height') p.y += .13; return p.toArray(); }, g);
+  const drag = async (from, by, ms = 300) => { await page.evaluate((p) => reach('right', p, false), from); await page.waitForTimeout(150); await page.evaluate((p) => reach('right', p, true), from); await page.waitForTimeout(100);
+    const to = await page.evaluate(([p, d]) => { const w = window.__quest.bench.localToWorld(window.__quest.bench.position.clone().fromArray(p)); return [w.x + d[0], w.y + d[1], w.z + d[2]]; }, [from, by]);
+    await page.evaluate(([t, n]) => new Promise((done) => { const h = hands.right, a = { ...h }, t0 = performance.now(); window.each = () => { const k = Math.min(1, (performance.now() - t0) / n); h.x = a.x + (t[0] - a.x) * k; h.y = a.y + (t[1] - a.y) * k; h.z = a.z + (t[2] - a.z) * k; if (k === 1) { window.each = undefined; done(); } }; }), [to, ms]);
+    await page.waitForTimeout(150); };
+  const open = async () => { await page.evaluate(() => { hands.right.down = false; }); await page.waitForTimeout(120); await page.evaluate(() => { hands.right.x += .5; hands.right.y += .4; }); await page.waitForTimeout(100); };
+  const start = await desk(); console.log('surface', JSON.stringify(start)); assert(!start.locked); near(start.w, 1.2, .001, 'width'); near(start.d, .6, .001, 'depth');
+  // A corner sizes it and the opposite corner stays. Its height and place go with the hand, the menu stays in the room.
+  await drag(await mark('se'), [.2, 0, .1]); await open(); const wide = await desk(); near(wide.w, 1.4, .011, 'wider'); near(wide.d, .7, .011, 'deeper'); near(wide.at[0] - wide.w / 2, start.at[0] - start.w / 2, .001, 'the left edge');
+  await drag(await mark('height'), [0, -.08, 0]); await open(); const low = await desk(); near(low.y, wide.y - .08, .012, 'lower'); near(low.dial[1], wide.dial[1], .002, 'the menu');
+  await drag(await mark('turn'), [.12, 0, 0]); await open(); const round = await desk(); assert(round.turn < -.1, 'turned ' + round.turn); near(round.dial[0], low.dial[0], .003, 'the menu'); await page.waitForTimeout(300); near((await desk()).turn, round.turn, 1e-6, 'It stands still when let go');
+  await shot('surface-open');
+  // By words, in both units; locked, nothing moves it.
+  console.log(await ask({ action: 'surface', value: '100 x 50 cm' })); near((await desk()).w, 1, .001, 'said'); await ask({ action: 'surface', value: '48 x 24 inches' }); near((await desk()).w, 1.2192, .001, 'said in inches');
+  await ask({ action: 'surface', value: 'inches' }); await page.waitForTimeout(300); await shot('surface-inches');
+  const locked = await ask({ action: 'surface', value: 'lock' }); console.log(locked); assert.match(locked, /48 × 24 in, locked/); const fixed = await desk();
+  assert.match(await ask({ action: 'surface', value: 'up 5 cm' }), /^NO: .*locked/); await drag(await mark('se'), [.2, 0, .1]); await open(); await ask({ action: 'recenter' }); await page.waitForTimeout(400);
+  const still = await desk(); near(still.w, fixed.w, 1e-9, 'locked'); near(still.y, fixed.y, 1e-9, 'locked'); near(still.turn, fixed.turn, 1e-9, 'locked'); await ask({ action: 'surface', value: 'cm' }); await shot('surface-locked');
+  // The plate follows a hand and its wrist while the magnets hold on, and is there again after a restart.
+  await page.waitForFunction(() => window.__quest.physics?.ready && seen('base').holding, null, { polling: 50 });
+  const steel = () => page.evaluate(() => { const { mesh, half, at, q } = window.__quest.physics.steelPlate, g = mesh.userData.gem.position.clone().applyMatrix4(mesh.matrix); return { at: at.toArray(), q: q.toArray(), gem: g.toArray(), half: half.toArray(), said: window.__quest.steelText() }; });
+  const was = await steel(), hung = await page.evaluate(() => window.__quest.content.parts[0].position.toArray());
+  await page.evaluate(() => { hands.right.turn = undefined; }); await drag(was.gem, [0, .1, 0], 900);
+  // A busy machine simulates slower than real time: wait until the plate has arrived.
+  const there = () => page.waitForFunction(() => { const s = window.__quest.physics.steelPlate; return s.mesh.position.distanceTo(s.at) < .002 && s.mesh.quaternion.angleTo(s.q) < .01; }, null, { polling: 50, timeout: 15000 });
+  await there(); await page.waitForTimeout(300);
+  const up = await steel(), rose = await page.evaluate((h) => window.__quest.content.parts[0].position.y - h[1], hung); console.log('plate up', ((up.at[1] - was.at[1]) * 1000).toFixed(0), 'mm, the mount follows', (rose * 1000).toFixed(0), 'mm |', up.said);
+  near(up.at[1], was.at[1] + .1, .01, 'the plate'); near(rose, .1, .012, 'the mount on it'); assert(await page.evaluate(() => seen('base').holding), 'It still holds on');
+  await page.evaluate(() => new Promise((done) => { const t0 = performance.now(); window.each = () => { const a = Math.min(1, (performance.now() - t0) / 900) * .5; const o = window.__quest.bench.rotation.y; hands.right.turn = { x: Math.sin(a / 2) * Math.cos(o), y: 0, z: -Math.sin(a / 2) * Math.sin(o), w: Math.cos(a / 2) }; if (a === .5) { window.each = undefined; done(); } }; }));
+  await there(); const leaning = await steel(); console.log('turned by the wrist:', leaning.said); assert.match(leaning.said, /leaning 30°/); await shot('steel-leaning'); await open();
+  await page.evaluate(() => { hands.right.turn = undefined; });
+  await page.waitForTimeout(600); await press('Restart'); await page.waitForTimeout(500); assert.deepEqual((await steel()).q.map((v) => +v.toFixed(4)), leaning.q.map((v) => +v.toFixed(4)), 'A restart leaves the plate there');
+  for (const [say, is] of [['steel angle 60', /leaning 60°/], ['steel lean +30', /upright/], ['steel lean +30', /leaning 60°, turned 180°/], ['steel angle 0', /flat/], ['steel angle 45', /leaning 45°/], ['steel turn 45', /leaning 45°, turned 45° right/]]) { const said = await ask({ action: 'physics_try', value: say }); assert.match(said, is); await there(); await page.waitForTimeout(400); const on = await page.evaluate(() => seen('base').holding); console.log(say, '->', said, on ? '| holds' : '| FELL'); assert(on, 'The mount stays on: ' + say); }
+  const before = await steel(); await ask({ action: 'physics_try', value: 'steel up 5 cm' }); near((await steel()).at[1], before.at[1] + .05, .001, 'said');
+  const item = (l) => page.waitForFunction((x) => window.__quest.dial.items.some((i) => i.label === x), l, { polling: 50 }); await press('Surfaces'); await item('Steel angle'); await press('Steel angle'); await item('Up 1 cm'); await press('Up 1 cm'); near((await steel()).at[1], before.at[1] + .06, .001, 'the menu'); await shot('steel-menu');
+  // Another run, and asked for before physics is on: the plate is where it was put, or comes first.
+  await ask({ action: 'physics_try', value: 'magnets off' }); await page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 }); near((await steel()).at[1], before.at[1] + .06, .001, 'the next run');
+  await ask({ action: 'physics_try', value: 'steel auto' }); await page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 }); near((await steel()).at[1], was.at[1], .001, 'auto again');
+  await stop();
+  await ask({ action: 'physics_try', value: 'no steel' }); await page.waitForFunction(() => window.__quest.physics?.ready, null, { polling: 50 });
+  await ask({ action: 'physics_try', value: 'steel angle 30' }); await page.waitForFunction(() => window.__quest.physics?.steelPlate && /leaning 30/.test(window.__quest.steelText()), null, { polling: 50, timeout: 10000 });
+  console.log('PASS: the work surface and the steel plate');
+  await page.close();
+}
+
 try {
   for (let i = 0; i < 60; i++) { try { if ((await fetch(base + '/api/health')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 100)); }
   const results = [];
-  for (const check of [magnets, spin, suite, voice, session, dense, tidy]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
+  for (const check of [magnets, spin, suite, voice, session, dense, tidy, surface]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
   for (const r of results) if (r.status === 'rejected') console.error(r.reason);
   assert(results.every((r) => r.status === 'fulfilled')); assert.deepEqual(errors, []);
 } finally { await browser.close(); server.kill(); }

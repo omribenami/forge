@@ -231,5 +231,18 @@ try {
   assert(!plated('auto').built.plate && !plated('none').built.plate); assert(plated('above').built.plate.position[2] > 100);
   const wall = plated('wall').built.plate; assert(wall.size[1] < 5 && wall.size[2] >= 200 && wall.position[1] > 40, 'an upright plate behind');
   const under = plated('below'); live(1, under); assert.deepEqual(under.state()[0].on, ['steel']);
+  // Put somewhere by the user, and carried: a magnet with 380 g on it comes along up, sideways and round, in small steps or in one jump.
+  for (const steps of [1, 60]) {
+    const at = [0, 0, 204.6], b = new Workbench(RAPIER, { things: [{ id: 'm', grams: 380, position: [0, 0, 200], quaternion: [0, 0, 0, 1], solids: [solid(new T.BoxGeometry(20, 10, 5))], physics: { material: 'n42', held: false, glued_to: null, flip: false } }], magnets: true, gravity: 1, moving: true,
+      surface: -300, place: { position: at, quaternion: [0, 0, 0, 1], size: [120, 90, 4] } }), here = () => new T.Vector3(...b.state()[0].position);
+    assert.equal(b.built.floor, -300, 'the work surface is the ground'); live(1, b); near(here().z, 200.1, .003, 'hangs on the plate, mm');
+    const turn = new T.Quaternion();
+    for (let i = 1; i <= steps; i++) { b.act({ do: 'plate', position: [60 * i / steps, 0, at[2] + 100 * i / steps], quaternion: turn.toArray() }); live(1 / 60, b); }
+    live(steps > 1 ? .4 : .9, b); near(here().z, 300.1, .003, 'carried up, mm'); near(here().x, 60, .03, 'carried sideways, mm');
+    for (let i = 1; i <= steps; i++) { turn.setFromAxisAngle(new T.Vector3(1, 0, 0), i / steps * Math.PI / 6); b.act({ do: 'plate', position: [60, 0, at[2] + 100], quaternion: turn.toArray() }); live(1 / 60, b); }
+    live(1.5, b); const under = new T.Vector3(0, 0, -1).applyQuaternion(turn), off = here().sub(new T.Vector3(60, 0, at[2] + 100)).dot(under);
+    near(off, 4.5, .03, 'on the leaning plate, mm'); assert.deepEqual(b.state()[0].on, ['steel']);
+    b.act({ do: 'reset' }); live(.5, b); assert(new T.Quaternion(...b.plate().quaternion).angleTo(turn) < 1e-3, 'it stays after a restart');
+  }
   console.log('PASS: physics');
 } finally { await server.close(); }

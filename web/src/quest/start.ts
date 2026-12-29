@@ -16,7 +16,7 @@ export async function setup(viewer: Viewer, topbar: HTMLElement) {
     h('small', null, 'F O R G E   /   QUEST 3'),
     h('h1', null, 'Hand workshop'),
     h('p', null, 'Pinch a model to pick it up and turn it with your wrist. Pinch with both hands to resize. Throw it away to remove it from the Playground.'),
-    h('p', null, 'Open your left palm towards your face for the menu, and touch it with your right hand. Its pin, at the top left, keeps it in place. Pull the amber gem to set the bench on your desk.'),
+    h('p', null, 'Open your left palm towards your face for the menu, and touch it with your right hand. Its pin, at the top left, keeps it in place. Size the work surface by its amber corners, set its height, and pinch Lock.'),
     pairing, status, h('footer', null, enter, close));
   const launch = h('button', { class: 'btn quest-launch', onclick: () => dialog.showModal() }, 'QUEST 3');
   document.body.append(dialog);
@@ -97,7 +97,8 @@ export async function setup(viewer: Viewer, topbar: HTMLElement) {
       enter.disabled = false;
     };
     try {
-      session = await navigator.xr!.requestSession(mode, { requiredFeatures: ['hand-tracking'] });
+      session = await navigator.xr!.requestSession(mode, { requiredFeatures: ['hand-tracking'],
+        optionalFeatures: ['local-floor', 'bounded-floor', 'plane-detection'] });
       renderer.xr.enabled = true;
       renderer.xr.setReferenceSpaceType('local');
       renderer.xr.setFoveation(1);

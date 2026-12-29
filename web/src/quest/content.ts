@@ -514,11 +514,14 @@ export class Content {
     if (box.isEmpty()) return;
     transform(this.all(), box.getCenter(new V()), new V(), undefined, keep ? 1 : .34 / Math.max(.00001, box.getSize(new V()).length()));
   }
+  /** How large things may be shown, corner to corner: a larger work surface has room for more. */
+  static reach = .5;
   /** What the workshop chooses by itself: life-size, or smaller when that would not fit in front of the user. Only `fit` enlarges. */
   frameAll() {
+    const { reach } = Content;
     const size = bounds(this.parts.filter(p => p.visible)).getSize(new V()).length() / this.view.scale.x;
     this.fit();
-    if (this.editable && size > 0) transform(this.all(), new V(), new V(), undefined, Math.min(1, .5 / size) / this.view.scale.x);
+    if (this.editable && size > 0) transform(this.all(), new V(), new V(), undefined, Math.min(1, reach / size) / this.view.scale.x);
   }
 
   // ------------------------------------------------------------------ Forge

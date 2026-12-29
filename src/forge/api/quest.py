@@ -161,8 +161,10 @@ ACTIONS = {
     "physics_on": "real physics to try things out: weight, falling, magnets in their pockets holding on to steel, gears and fidgets that spin, joints that bend. It stays on through edits and added models, and everything stays where it lies. Settings and tests go to physics_try",
     "physics_try": "a physics setting or test, turns physics on by itself; value = drop, drop high (1 m), drop 2 m (any height up to 5 m), "
                    "pull (how much force it holds), tilt (when it slides or tips): these answer with the result, so tell it. steel above, steel below, steel wall (upright, vertical), no steel, steel auto: "
-                   "the plate magnets hold on to. floor down 300, floor up 50: move the ground that things fall on, mm. clamp (hold the part named in `part` still, again to free it), slow, normal speed, restart, magnets on, magnets off, magnets 3 (how many of the pockets of the model named in `part` get a magnet, any number), joints on, joints off, earth, mars, moon, zero g, "
+                   "the plate magnets hold on to. That plate can be put anywhere at any angle: steel angle 30 (0 flat, 90 upright), steel lean +5, steel turn 45 (to the user's right), steel up 5 cm, also down, left, right, closer, away; the user can also carry and turn it by hand. floor down 300, floor up 50: move the ground that things fall on, mm. clamp (hold the part named in `part` still, again to free it), slow, normal speed, restart, magnets on, magnets off, magnets 3 (how many of the pockets of the model named in `part` get a magnet, any number), joints on, joints off, earth, mars, moon, zero g, "
                    "or what a part is made of: pla, petg, abs, tpu, rubber, wood, steel, ferrite, n35, n42, n52",
+    "surface": "the work surface (table, bench, desk) with a scale under the models; value = 120 x 60 cm or 48 x 24 in (its size), height 75 cm (above the floor), up 5 cm, down 5 cm, larger, smaller, "
+               "recommended (the best size and height for this room), lock (fix it in place), unlock, cm, inches (its scale), or empty to hear its size and the recommended one. Locked, it must be unlocked before it changes; do that when they ask for a change",
     "physics_off": "stop it, everything returns to its place",
     "grab": "what a hand picks up; value = part, model, group or all",
     "zoom": "show everything larger or smaller by factor; no part changes size", "actual": "true size, real size, original size, life-size: everything as large as the real thing, and any resized part back to its design size",
@@ -180,7 +182,7 @@ PARAMETERS = {
         "to": {"type": "string", "description": "put, gap: the other part, by id or name"},
         "side": {"type": "string", "enum": list(SIDES), "description": "put: where on the other part, as the user sees it"},
         "model": {"type": "string", "description": "A library model, by name or id"},
-        "value": {"type": "string", "description": "style, grab, physics_try"},
+        "value": {"type": "string", "description": "style, grab, physics_try, surface"},
         "delta_mm": {"type": "array", "items": {"type": "number"}, "description": "move: [right, away from the user, up]"},
         "rotation": {"type": "array", "items": {"type": "number"},
                      "description": "rotate: degrees about [right, away, up]; up turns it like a turntable"},
