@@ -21,6 +21,7 @@ import { MATERIALS } from '../physics/sim';
 import { Sound } from './sound';
 import { alike, choose, describe, findModel, findParts, name, relate, say } from './sense';
 import { shelve, SITES, Tray, type Found, type Shelved } from './tray';
+import { Signs } from './signs';
 import { Voice, type Request } from './voice';
 import { Wake } from './wake';
 
@@ -57,6 +58,7 @@ export class Workshop implements Host {
   private spaces: { floor?: XRReferenceSpace; fence?: XRBoundedReferenceSpace } = {};
   private looked = 0;
   private placedAt = 0;
+  readonly signs = new Signs(this.desk, { unsaved: () => this.unsaved(), reload: this.task(() => this.renew()) });
   /** The room is still being read, and the user has not touched anything: the surface follows the advice. */
   private settle = true;
   private head = new V();
@@ -147,7 +149,7 @@ export class Workshop implements Host {
     const session = renderer.xr.getSession();
     void session?.requestReferenceSpace('local-floor').then(s => { this.spaces.floor = s; }, () => {});
     void session?.requestReferenceSpace('bounded-floor').then(s => { this.spaces.fence = s as XRBoundedReferenceSpace; }, () => {});
-    this.chrome.add(this.desk.root, this.dial.root, this.hands.nodes, this.tray.root, this.finds.root, this.portal.root, this.contact.root,
+    this.chrome.add(this.desk.root, this.signs.root, this.dial.root, this.hands.nodes, this.tray.root, this.finds.root, this.portal.root, this.contact.root,
       this.callout.root, this.toast.plane, this.telemetry.plane, this.camera2d.plane, this.ruler.line, this.ruler.label.plane);
     this.bench.add(this.chrome, this.guides.brackets, this.sparks.points);
     this.seen = store.playground.value;
@@ -639,6 +641,8 @@ export class Workshop implements Host {
     const target = this.tray.hit(ray, point, true) || this.finds.hit(ray, point, true) || moveDial(this.dial.handle(ray, point, true))
       || this.dial.hit(ray) || moveDial(this.dial.handle(ray, point, false));
     if (target) return target;
+    const sign = this.signs.hit(ray);
+    if (sign) return sign;
     const desk = this.desk.hit(ray, point);
     if (desk) return desk;
     const steel = this.steelAt(ray, point);
@@ -647,7 +651,7 @@ export class Workshop implements Host {
     const shelf = this.tray.hit(ray, point, false) || this.finds.hit(ray, point, false);
     return shelf && !pick(this.content.parts, point, ray, new V()) ? shelf : undefined;
   }
-  poke(side: Side, tip: T.Vector3) { return this.dial.poke(side, tip) || this.desk.poke(side, tip) || this.tray.poke(side, tip) || this.finds.poke(side, tip); }
+  poke(side: Side, tip: T.Vector3) { return this.dial.poke(side, tip) || this.signs.poke(side, tip) || this.desk.poke(side, tip) || this.tray.poke(side, tip) || this.finds.poke(side, tip); }
 
   // ------------------------------------------------------------------ work surface
   /** The bench goes somewhere else. The dial and the galleries stay where they are in the room. */
@@ -933,6 +937,12 @@ export class Workshop implements Host {
     if (pairs.some(p => p.state === 'overlap')) this.sound.play('warn');
   }
 
+  /** Leaves for the new version of this page. Only a Playground is saved: another stage would replace it. */
+  private async renew() {
+    if (this.unsaved() === 'saved') await this.save();
+    location.reload();
+  }
+  private unsaved() { const c = this.content; return !c.dirty ? '' as const : c.stage === 'Playground' ? 'saved' as const : 'lost' as const; }
   private async save() {
     this.pausePhysics();
     const c = this.content;
@@ -1782,6 +1792,7 @@ export class Workshop implements Host {
     this.telemetry.plane.position.y = .13 + level * .6; this.camera2d.plane.position.y = -.07 + level * .6;
     this.sparks.tick(dt);
     this.desk.tick(now, this.busy, this.floor, eye, dt);
+    this.signs.tick(now, eye, this.physics?.where);
     this.guides.select(this.chosen());
     this.contact.tick(now, this.hands.stick);
     this.readouts(performance.now(), dt, eye);
@@ -1799,7 +1810,7 @@ export class Workshop implements Host {
     cut.value.w = 1e5;
     this.voice.stop();
     this.wake.dispose();
-    for (const o of [this.guides, this.desk, this.dial, this.hands, this.tray, this.finds, this.portal, this.contact, this.sparks, this.callout, this.lab,
+    for (const o of [this.guides, this.desk, this.signs, this.dial, this.hands, this.tray, this.finds, this.portal, this.contact, this.sparks, this.callout, this.lab,
       this.toast, this.telemetry, this.camera2d, this.ruler.label, this.sound, this.content]) o.dispose();
     this.ruler.line.geometry.dispose();
     this.ruler.line.material.dispose();

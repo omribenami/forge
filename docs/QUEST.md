@@ -72,7 +72,9 @@ several seconds, and later ones are quick until the page is reloaded. Of planeta
 pieces comes apart when it is hit harder than its material should take; a single piece does not break. Parts do not bend
 or stretch: TPU is grippy and bouncy but stiff, snap-fits do not flex, and threads do not screw. Physics
 runs on the computer Forge runs on, which needs Node (the Docker image has it), and in the headset when that is not
-possible. A slow one shows slow motion instead of dropping frames.
+possible. A slow one shows slow motion instead of dropping frames. A sign at the back of the work
+surface says which: **Physics on PC** with its processor, or **Physics on headset**. When Forge is updated while the
+workshop is open, a card offers to reload the page.
 
 `npm run verify:physics` checks the engine and `npm run verify:quest` the headset.
 

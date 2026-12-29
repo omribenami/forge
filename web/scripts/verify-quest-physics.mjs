@@ -369,6 +369,20 @@ async function voice() {
   await page.close();
 }
 
+/** Which computer does the physics, and a page that is older than Forge. */
+async function signs() {
+  const { page } = await enter('toy'), where = await page.evaluate(() => ({ ...window.__quest.physics.where, said: window.__quest.focusText(), seen: window.__quest.signs.root.children.map((c) => c.visible) }));
+  console.log('physics on', where.on, where.name || ''); assert.equal(where.on, process.env.COMPUTER ? 'pc' : 'headset'); assert.deepEqual(where.seen, [true, false]);
+  assert.match(where.said, process.env.COMPUTER ? /calculated on the PC/ : /calculated on the headset/);
+  await page.route(base + '/', async (r) => (r.request().resourceType() === 'fetch' ? r.fulfill({ contentType: 'text/html', body: '<script src="/assets/index-Newer_1.js"></script>' }) : r.continue()));
+  await page.evaluate(() => { window.__quest.signs.asked = 0; });
+  await page.waitForFunction(() => window.__quest.signs.root.children[1].visible); await page.waitForTimeout(200); await page.screenshot({ path: `${SHOT}/signs.png` });
+  const tap = (x) => page.evaluate((x) => { const { signs } = window.__quest, p = signs.root.children[1], V = p.position.constructor, out = new V(0, 0, 1).applyQuaternion(p.quaternion);
+    p.updateMatrix(); for (const h of [.03, .002]) signs.poke('right', new V(x, -.05, 0).applyMatrix4(p.matrix).addScaledVector(out, h)); }, x);
+  await Promise.all([page.waitForEvent('load'), tap(-.06)]);
+  console.log('PASS: signs for the computer and for a newer version');
+  await page.close();
+}
 /** What went wrong for a user in a real session: enlarging, adding and lowering the ground while physics is on. */
 /** What a session showed: small things filled the view, a gamepad fell to pieces in the hands, and three magnets instead of all. */
 async function tidy() {
@@ -634,7 +648,7 @@ async function surface() {
 try {
   for (let i = 0; i < 60; i++) { try { if ((await fetch(base + '/api/health')).ok) break; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 100)); }
   const results = [];
-  for (const check of [magnets, spin, suite, voice, session, dense, tidy, surface, grasp, clips, printing]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
+  for (const check of [magnets, spin, suite, voice, session, dense, tidy, surface, grasp, clips, printing, signs]) if (!process.env.ONLY || check.name === process.env.ONLY) results.push(...await Promise.allSettled([check()]));     // one headset at a time: each is timed
   for (const r of results) if (r.status === 'rejected') console.error(r.reason);
   assert(results.every((r) => r.status === 'fulfilled')); assert.deepEqual(errors, []);
 } finally { await browser.close(); server.kill(); }

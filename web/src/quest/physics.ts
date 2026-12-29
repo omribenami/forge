@@ -9,6 +9,7 @@ import { bounds, type Content } from './content';
 import { PALM, type Bone } from './grasp';
 import { DESK_Y } from './desk';
 import { plateText } from './plate';
+import { whereText, type Where } from './signs';
 import type { Grip, Piece, Side } from './manipulation';
 
 const V = T.Vector3, Q = T.Quaternion;
@@ -384,10 +385,12 @@ export class Physics {
 
   get spinning() { return this.rigs.some((r) => Math.abs(r.seen?.rpm || 0) > 3); }
   /** In words, for Omarchy: what everything is made of, and what holds, is clamped or came apart. */
+  /** Which computer does it, once that is known. */
+  get where(): Where | undefined { return worker?.where && { on: worker.where, name: worker.name }; }
   summary(): string {
     if (!this.ready) return `Physics is NOT on yet: it is still being prepared, for ${Math.round((performance.now() - this.since) / 1000)} s now${this.doing ? `, reading "${this.doing}"` : ''}. Things have no weight until it is ready.`;
     const { built, world } = this, title = (r: Rig) => this.content.owners.get(r.id)?.title || r.id;
-    return 'Physics is on. ' + this.rigs.map((r) => {
+    return `Physics is on, calculated on the ${this.where ? whereText(this.where) : 'headset'}. ` + this.rigs.map((r) => {
       const n = built!.magnets.filter((m) => m.id === r.id).length, clamped = [...this.clamped].filter((p) => r.pieces.includes(p)), [middle, ...rest] = r.gears.map((i) => r.pieces[i]);
       return `"${title(r)}": ${r.real ? 'weighed as the real thing' : MATERIALS[r.material].label}, ${(r.seen?.grams || 0).toFixed(0)} g` + (built!.pockets[r.id] ? `, ${n} magnet${n === 1 ? '' : 's'} in its ${built!.pockets[r.id]} pockets${r.seen?.holding ? ', holding on' : ''}` : '')
         + (middle ? `, middle gear "${middle.name}" [${middle.key}], ${rest.length} gears around it` : '') + (clamped.length ? `, clamped: ${clamped.map((p) => p.name).join(', ')}` : '') + (r.seen?.loose ? ', came apart (restart mends it)' : '');

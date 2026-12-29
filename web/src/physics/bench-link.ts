@@ -9,7 +9,9 @@ const PIECE = 1 << 20, PATIENCE = 4000;
 export class Bench {
   onnews?: (news: News) => void;
   onerror?: (why: string) => void;
-  where: 'computer' | 'headset' | undefined;
+  where: 'pc' | 'headset' | undefined;
+  /** its processor */
+  name?: string;
   private worker?: Worker;
   private socket?: WebSocket;
   /** orders until it is known who takes them */
@@ -23,7 +25,8 @@ export class Bench {
       const news = JSON.parse(data);
       if (!news.ready) { this.onnews?.(news); return; }
       clearTimeout(late);
-      this.where = 'computer';
+      this.where = 'pc';
+      this.name = news.cpu;
       for (const order of this.waiting.splice(0)) this.send(order);
     };
     ws.onclose = () => {
