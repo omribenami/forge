@@ -8,8 +8,6 @@ const FINGERS = ['index-finger', 'middle-finger', 'ring-finger', 'pinky-finger']
 export const JOINTS = ['wrist', 'thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-phalanx-distal', 'thumb-tip',
   ...FINGERS.flatMap(f => [f + '-metacarpal', f + '-phalanx-proximal', f + '-phalanx-intermediate', f + '-phalanx-distal', f + '-tip'])] as XRHandJoint[];
 const at = (finger: number, k: number) => 5 + finger * 5 + k;
-/** Joints with a bone between them. */
-export const BONES: [number, number][] = [[0, 1], [1, 2], [2, 3], [3, 4], ...FINGERS.flatMap((_, f) => [[0, at(f, 0)], [at(f, 0), at(f, 1)], [at(f, 1), at(f, 2)], [at(f, 2), at(f, 3)], [at(f, 3), at(f, 4)]] as [number, number][])];
 /** Thumb, index, middle, ring, little finger. */
 export const TIPS = [4, at(0, 4), at(1, 4), at(2, 4), at(3, 4)];
 
@@ -32,6 +30,17 @@ export function read(joints: (T.Vector3 | undefined)[], side: 'left' | 'right'):
     return j[at(f, 1)].distanceTo(j[at(f, 4)]) / (long || 1);
   });
   return { joints: j, palm, out, straight };
+}
+
+/** The flesh of a hand as rounded bones, thick enough that nothing slips between them, the palm first. */
+export type Bone = { a: T.Vector3; b: T.Vector3; r: number };
+export const PALM = 6;
+export function flesh({ joints: j }: Pose, radius: number[]): Bone[] {
+  const thick = (i: number) => T.MathUtils.clamp(radius[i] * 1.1, .008, .016), bone = (a: number, b: number, r = Math.max(thick(a), thick(b))) => ({ a: j[a], b: j[b], r });
+  return [
+    ...[0, 1, 2, 3].map(f => bone(at(f, 0), at(f, 1), Math.max(.012, thick(at(f, 0))))), bone(1, 2, Math.max(.012, thick(1))), bone(2, at(0, 1)),
+    ...[0, 1, 2, 3].flatMap(f => [bone(at(f, 1), at(f, 2)), bone(at(f, 2), at(f, 3)), bone(at(f, 3), at(f, 4), thick(at(f, 3)))]), bone(2, 3), bone(3, 4),
+  ];
 }
 
 /** Where a finger touches a part: the distance (negative inside), and the way its surface faces there. */
@@ -99,35 +108,37 @@ export class Grasp {
   }
 }
 
-/** The hands as the headset sees them, in light: in the lab nothing else shows them, and in the room they tell
- * how deep a finger is among the models. */
+/** The user's hands in the scene. In the room they are not drawn: they only hide what is behind them, so that real
+ * fingers show in front of the models they hold. In the lab, where nothing else shows them, they are solid. */
 export class Skin {
   readonly root = new T.Group();
-  private readonly paint = new T.MeshBasicMaterial({ color: 0x59d8ff, transparent: true, depthWrite: false, toneMapped: false });
+  private readonly mask = new T.MeshBasicMaterial({ colorWrite: false });
+  private readonly solid = new T.ShaderMaterial({
+    vertexShader: 'varying vec3 vN, vP; void main() { vec4 p = modelViewMatrix * instanceMatrix * vec4(position, 1.); vP = p.xyz; vN = normalMatrix * mat3(instanceMatrix) * normal; gl_Position = projectionMatrix * p; }',
+    fragmentShader: 'varying vec3 vN, vP; void main() { vec3 n = normalize(vN); float up = .5 + .5 * dot(n, normalize(vec3(.3, 1., .5))), rim = pow(1. - abs(dot(n, normalize(vP))), 3.); gl_FragColor = vec4(mix(vec3(.10, .15, .20), vec3(.42, .52, .60), up) + rim * vec3(.05, .16, .22), 1.); }',
+  });
   private readonly bones: T.InstancedMesh;
   private readonly knots: T.InstancedMesh;
   constructor() {
-    this.bones = new T.InstancedMesh(new T.CylinderGeometry(1, 1, 1, 10, 1, true), this.paint, BONES.length);
-    this.knots = new T.InstancedMesh(new T.SphereGeometry(1, 12, 8), this.paint, JOINTS.length);
-    for (const m of [this.bones, this.knots]) { m.frustumCulled = false; m.renderOrder = 4; this.root.add(m); }
-    const plain = new T.Color(1, 1, 1);
-    for (let i = 0; i < JOINTS.length; i++) this.knots.setColorAt(i, plain);
+    this.bones = new T.InstancedMesh(new T.CylinderGeometry(1, 1, 1, 18, 1, true), this.mask, 24);
+    this.knots = new T.InstancedMesh(new T.SphereGeometry(1, 18, 12), this.mask, 48);
+    for (const m of [this.bones, this.knots]) { m.frustumCulled = false; m.renderOrder = -5; this.root.add(m); }
     this.root.visible = false;
   }
-  show(p: Pose | undefined, radius: number[], strength: number, busy: boolean) {
-    this.root.visible = !!p && strength > 0;
-    if (!p || !strength) return;
-    const m = new T.Matrix4(), q = new T.Quaternion(), up = new V(0, 1, 0), way = new V();
-    this.paint.opacity = strength;
-    this.paint.color.set(busy ? 0xffbd6f : 0x59d8ff);
-    p.joints.forEach((j, i) => this.knots.setMatrixAt(i, m.compose(j, q.identity(), way.setScalar(radius[i] * (TIPS.includes(i) ? .95 : .7)))));
-    BONES.forEach(([a, b], i) => {
-      way.copy(p.joints[b]).sub(p.joints[a]);
-      const long = way.length(), wide = Math.min(radius[a], radius[b]) * .5;
+  show(p: Pose | undefined, radius: number[], drawn: boolean) {
+    this.root.visible = !!p;
+    if (!p) return;
+    const m = new T.Matrix4(), q = new T.Quaternion(), up = new V(0, 1, 0), way = new V(), size = new V(), all = flesh(p, radius);
+    this.bones.material = this.knots.material = drawn ? this.solid : this.mask;
+    this.bones.count = all.length; this.knots.count = all.length * 2;
+    all.forEach(({ a, b, r }, i) => {
+      const long = way.copy(b).sub(a).length();
+      this.knots.setMatrixAt(i * 2, m.compose(a, q.identity(), size.setScalar(r)));
+      this.knots.setMatrixAt(i * 2 + 1, m.compose(b, q, size));
       q.setFromUnitVectors(up, long > 1e-6 ? way.divideScalar(long) : up);
-      this.bones.setMatrixAt(i, m.compose(p.joints[a].clone().lerp(p.joints[b], .5), q, new V(wide, long, wide)));
+      this.bones.setMatrixAt(i, m.compose(way.copy(a).add(b).multiplyScalar(.5), q, size.set(r, long, r)));
     });
     this.bones.instanceMatrix.needsUpdate = this.knots.instanceMatrix.needsUpdate = true;
   }
-  dispose() { for (const m of [this.bones, this.knots]) { m.geometry.dispose(); m.dispose(); } this.paint.dispose(); }
+  dispose() { for (const m of [this.bones, this.knots]) { m.geometry.dispose(); m.dispose(); } this.mask.dispose(); this.solid.dispose(); }
 }

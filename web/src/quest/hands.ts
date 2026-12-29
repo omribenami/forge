@@ -1,6 +1,6 @@
 import * as T from 'three';
 import type { Content } from './content';
-import { Grasp, JOINTS, read, Skin, TIPS, type Contact, type Pose } from './grasp';
+import { flesh, Grasp, JOINTS, read, Skin, TIPS, type Contact, type Pose } from './grasp';
 import type { Stick } from './magnet';
 import type { Physics } from './physics';
 import { Grab, pick, pinched, Piece, type Grip, type Side } from './manipulation';
@@ -11,8 +11,6 @@ const sides = ['left', 'right'] as const;
 const THROW = 1.35;
 /** A ray that meets nothing: only what the hand itself reaches counts. */
 const NOWHERE = new T.Ray(new V(99, 99, 99), new V(1, 1, 1).normalize());
-/** The joints that are solid for physics: fingertips, the joints below them, and the palm. */
-const SOLID = [4, 3, 9, 8, 7, 14, 13, 12, 19, 18, 17, 24, 23, 22, 6, 11, 16, 21, 10, 15];
 
 export type Target = {
   point: T.Vector3;
@@ -64,6 +62,8 @@ class Hand {
   rigid?: T.Vector3;
   pose?: Pose;
   readonly skin = new Skin();
+  /** With physics on: when it last held or felt something. */
+  used = -1e9;
   /** Waving: when the hand last moved fast sideways and which way, and the way it last scrolled. */
   fast = -1e9;
   stroke = 0;
@@ -225,7 +225,7 @@ export class Hands {
         hand.armed = false;
         hand.palm = hand.pose = undefined;
         hand.grasp.reset();
-        hand.skin.show(undefined, [], 0, false);
+        hand.skin.show(undefined, [], false);
         this.host.physics?.hand(side);
         this.host.physics?.touch(side, undefined, now);
         for (const f of ['2', '3']) this.host.physics?.touch(side, undefined, now, f);
@@ -303,9 +303,13 @@ export class Hands {
       if (pose) {
         for (const f of [2, 3]) physics?.touch(side, idle ? pose.joints[TIPS[f]] : undefined, now, String(f));
       }
-      physics?.hand(side, idle && pose ? SOLID.map(i => pose.joints[i]) : undefined, SOLID.map(i => T.MathUtils.clamp(radius[i], .006, .014)));
-      const busy = down && !!(hand.grab || hand.carry || physics?.held(side));
-      hand.skin.show(pose, radius, this.host.virtual ? .55 : busy || physics?.felt[side] || (hand.hover && hand.surface.distanceTo(point) < .06) ? .3 : .12, busy);
+      // Solid whatever the fingers do, open, closed or with the menu over it, except around what it holds.
+      const body = physics && pose && !physics.held(side) && !hand.grab && !hand.carry && !hand.drag ? flesh(pose, radius) : undefined;
+      physics?.hand(side, body);
+      if (physics && (physics.held(side) || physics.felt[side])) hand.used = now;
+      hand.skin.show(pose, radius, !!this.host.virtual);
+      // A real hand at the thing itself needs no mark.
+      if (pose && (hand.rigid || physics?.felt[side])) hand.ring.visible = false;
       hand.down = down;
     }
     this.host.physics?.flush();
@@ -349,8 +353,9 @@ export class Hands {
     const [w, i, p, m] = (['wrist', 'index-finger-metacarpal', 'pinky-finger-phalanx-proximal', 'middle-finger-phalanx-proximal'] as XRHandJoint[])
       .map(name => joint(name)).map(t => t && new V().copy(t.position).applyMatrix4(inverse));
     let open = false;
-    // What lies in the hand is looked at too: that is no call for the dial.
-    if (w && i && p && m && !this.host.physics?.held('left') && (hand.palm || !this.host.physics?.felt.left) && !hand.grab && !hand.drag && !hand.carry) {
+    // A palm held out to catch or carry something is no call for the dial.
+    const { physics } = this.host, taken = physics && (physics.held('left') || physics.held('right') || now - Math.max(hand.used, this.pair.right.used) < 1200);
+    if (w && i && p && m && !taken && !hand.grab && !hand.drag && !hand.carry) {
       const normal = p.clone().sub(w).cross(i.clone().sub(w));      // out of a left palm
       const at = m.clone().lerp(w, .35), look = eye.clone().sub(at).normalize();
       // Entering takes a deliberate turn. Leaving tolerates some wobble.

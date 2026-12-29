@@ -6,6 +6,7 @@ import { MATERIALS, partPhysics } from '../physics/sim';
 import type { News, Order } from '../physics/bench-worker';
 import type { Act, Built, Report, Setup, State, Thing, Turn } from '../physics/workbench';
 import { bounds, type Content } from './content';
+import { PALM, type Bone } from './grasp';
 import { DESK_Y } from './desk';
 import { plateText } from './plate';
 import type { Grip, Piece, Side } from './manipulation';
@@ -46,7 +47,7 @@ export class Physics {
   /** Being prepared since then, and what is being read at the moment. */
   readonly since = performance.now();
   doing = '';
-  /** Joints of each open hand that feel something. */
+  /** Bones of each hand that feel something. */
   felt = { left: 0, right: 0 };
   pace = 1;
   private clamped = new Set<Piece>();
@@ -287,11 +288,11 @@ export class Physics {
     this.tips.set(hand, now);
     this.acts.push({ do: 'touch', hand, point: this.out(tip).toArray(), seconds: was === undefined ? 1 / 72 : (now - was) / 1000 });
   }
-  /** The open hand itself, solid. Undefined when it is busy or gone. */
-  hand(side: Side, joints?: T.Vector3[], radius?: number[]) {
-    if (!joints && !this.open.has(side)) return;
-    if (joints) this.open.add(side); else { this.open.delete(side); this.felt[side] = 0; }
-    this.acts.push({ do: 'hand', hand: side, balls: joints ? joints.flatMap((p, i) => [...this.out(p).toArray(), radius![i] / this.k]) : null });
+  /** The hand itself, solid. Undefined when it holds something or is gone. */
+  hand(side: Side, bones?: Bone[]) {
+    if (!bones && !this.open.has(side)) return;
+    if (bones) this.open.add(side); else { this.open.delete(side); this.felt[side] = 0; }
+    this.acts.push({ do: 'hand', hand: side, bones: bones ? bones.flatMap(({ a, b, r }) => [...this.out(a).toArray(), ...this.out(b).toArray(), r / this.k]) : null, palm: PALM });
   }
   private open = new Set<Side>();
   held(side: Side) { return this.holds.get(side)?.piece; }

@@ -88,8 +88,8 @@ export type Act =
   | { do: 'move'; hand: string; point: number[]; turn: Turn }
   | { do: 'release'; hand: string }
   | { do: 'touch'; hand: string; point: number[] | null; seconds: number }
-  /** an open hand: x, y, z and radius of its joints, mm; null when it holds something or is gone */
-  | { do: 'hand'; hand: string; balls: number[] | null }
+  /** a hand: both ends and the radius of its bones, mm; null when it holds something or is gone */
+  | { do: 'hand'; hand: string; bones: number[] | null; /** how many of them, the first ones, are the palm */ palm: number }
   | { do: 'gravity'; g: number }
   | { do: 'clamp'; id: string; piece: number; on: boolean }
   | { do: 'pace'; pace: number }
@@ -291,7 +291,7 @@ export class Workbench {
     } else if (a.do === 'move') sim.pullTo(vec(a.point), a.hand, quat(a.turn));
     else if (a.do === 'release') sim.release(a.hand);
     else if (a.do === 'touch') sim.touch(a.hand, a.point && vec(a.point), a.seconds);
-    else if (a.do === 'hand') sim.hand(a.hand, a.balls);
+    else if (a.do === 'hand') sim.hand(a.hand, a.bones, a.palm);
     else if (a.do === 'gravity') sim.gravity(this.g = a.g, 0);
     else if (a.do === 'clamp') sim.clamp(this.solid(a.id, a.piece), a.on, this.things.some((t) => t.thing.id === a.id && t.pieces.includes(a.piece)));
     else if (a.do === 'floor') sim.level(this.built.floor = Math.min(this.built.low, a.mm));
@@ -352,19 +352,25 @@ export class Workbench {
     if (r.done) sim.gravity(this.g, 0);
   }
 
+  private real = 0;
+  private done = 0;
   /** Advance by real time. A slow device gets slow motion, never a growing backlog. */
   run(seconds: number, budgetMs = 12): void {
     this.behind = Math.min(this.behind + seconds * this.pace, 0.05);
-    const start = performance.now();
+    const start = performance.now(), from = this.sim.time;
     while (this.behind >= this.sim.dt) {
       this.sim.step();
       this.behind -= this.sim.dt;
       if (performance.now() - start > budgetMs) { this.behind = 0; break; }
     }
+    // Over the last quarter of a second or so.
+    const w = Math.exp(-seconds / 0.25);
+    this.real = this.real * w + seconds * this.pace; this.done = this.done * w + this.sim.time - from;
+    this.sim.slow = Math.min(8, Math.max(1, this.real / Math.max(this.done, 1e-3)));
     this.judge();
   }
 
-  /** how many joints of an open hand feel something */
+  /** how many bones of a hand feel something */
   felt(hand: string) { return this.sim.felt(hand); }
   get handN() { return this.sim.handN; }
   get report() { return this.test?.report; }

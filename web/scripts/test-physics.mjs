@@ -245,16 +245,59 @@ try {
     b.act({ do: 'reset' }); live(.5, b); assert(new T.Quaternion(...b.plate().quaternion).angleTo(turn) < 1e-3, 'it stays after a restart');
   }
   // An open hand pushes and carries, but never tosses or presses anything through the floor.
-  const palm = (x, y, z) => [-22, 0, 22].flatMap((a) => [-22, 0, 22].flatMap((b) => [x + a, y + b, z, 9]));
+  const palm = (x, y, z) => [-22, 0, 22].flatMap((a) => [-22, 0, 22].flatMap((b) => [x + a, y + b, z, x + a, y + b, z, 9]));
   const glide = (s, from, to, seconds, top = { v: 0 }) => { for (let t = 0; t < seconds; t += s.dt) { const k = t / seconds; s.hand('right', palm(...from.map((v, i) => v + (to[i] - v) * k))); s.step(); const was = top.p, p = at(s, 'a'); if (was) top.v = Math.max(top.v, p.distanceTo(was) / s.dt / 1000); top.p = p; } return top; };
   sim = new Sim(RAPIER, [box('a', 15, [30, 30, 30])], 0); run(sim, .3);
   let top = glide(sim, [-80, 0, 20], [40, 0, 20], .8); near(at(sim, 'a').x, 86, .05, 'pushed along, mm'); assert(top.v < .5 && sim.felt('right') > 0, `speed ${top.v} m/s`);
   sim = new Sim(RAPIER, [box('a', 330, [30, 30, 30])], 0); glide(sim, [0, 0, 185], [0, 0, 185], 1);
   near(at(sim, 'a').z, 209, .03, 'caught on the palm, mm'); assert(sim.felt('right') > 2);
-  top = glide(sim, [0, 0, 185], [60, 0, 285], .8); near(at(sim, 'a').z, 309, .03, 'carried up, mm'); near(at(sim, 'a').x, 60, .15, 'and along, mm');
-  sim = new Sim(RAPIER, [box('a', 15, [30, 30, 30])], 0); run(sim, .3); top = glide(sim, [0, 0, 80], [0, 0, 5], .5, { v: 0 }); assert(at(sim, 'a').z > 13 && top.v < 1.5, 'pressed on the floor');
+  top = glide(sim, [0, 0, 185], [60, 0, 285], .8); near(at(sim, 'a').z, 309, .03, 'carried up, mm'); near(at(sim, 'a').x, 60, .2, 'and along, mm');
+  sim = new Sim(RAPIER, [box('a', 15, [30, 30, 30])], 0); run(sim, .3); top = glide(sim, [0, 0, 80], [0, 0, 5], .5, { v: 0 }); console.log('pressed, mm and m/s', at(sim, 'a').z.toFixed(1), top.v.toFixed(2)); assert(at(sim, 'a').z > 13 && top.v < 1.5, 'pressed on the floor');
   // A hand that appears inside it, or takes it and lets go, leaves it in peace.
-  sim = new Sim(RAPIER, [box('a', 15, [30, 30, 30])], 0); run(sim, .3); top = glide(sim, [0, 0, 15], [0, 0, 15], .5); assert(top.v < .02 && at(sim, 'a').distanceTo(new T.Vector3(0, 0, 15)) < 1, 'untouched');
+  sim = new Sim(RAPIER, [box('a', 15, [30, 30, 30])], 0); run(sim, .3); top = glide(sim, [0, 0, 15], [0, 0, 15], .5); assert(top.v < .1 && at(sim, 'a').distanceTo(new T.Vector3(0, 0, 15)) < 4, `left in peace, ${top.v} m/s`);
   glide(sim, [0, 0, 15], [0, 0, 150], .4); sim.hand('right', null); assert.equal(sim.felt('right'), 0);
+  // Whole hands: one catches what the other drops, wherever on it, however small. An opened hand keeps what lies on it, a throw flies.
+  {
+    const { flesh, read, JOINTS, PALM } = await server.ssrLoadModule('/src/quest/grasp.ts'), { handPose } = await import('./pose.mjs');
+    const bones = (o) => { const j = handPose(o), mm = (p) => [p.x * 1000, -p.z * 1000, p.y * 1000]; return flesh(read(JOINTS.map((n) => new T.Vector3(...j[n])), 'right'), JOINTS.map(() => .009)).flatMap(({ a, b, r }) => [...mm(a), ...mm(b), r * 1000]); };
+    const show = (s, name, o) => s.hand(name, bones(o), PALM);
+    for (const size of [10, 30, 60]) for (const [x, y] of [[0, 0], [15, 10], [-15, -10], [10, 60]]) {
+      const s = new Sim(RAPIER, [box('a', 260, [size, size, size], {}, x)], 0); s.place(s.bodies[0], s.bodies[0].start.clone().setPosition(x / 10, y / 10, 26));
+      s.grab('a', at(s, 'a'), 'left', new T.Quaternion());
+      for (let t = 0; t < 1.6; t += s.dt) { show(s, 'right', { at: [0, .15, 0], up: true, curl: .12 }); if (t > .3) s.release('left'); s.step(); }
+      const p = at(s, 'a'); assert(p.z > 150 && p.z < 170 + size, `a ${size} mm cube over ${x}, ${y} is caught: ${p.toArray().map((v) => v.toFixed(0))}`);
+      for (let t = 0; t < 1; t += s.dt) { show(s, 'right', { at: [.12 * t, .15 + .1 * t, 0], up: true, curl: .12 }); s.step(); }
+      const q = at(s, 'a'); assert(q.z > 245 && Math.abs(q.x - p.x - 120) < 25, `and carried: ${q.toArray().map((v) => v.toFixed(0))}`);
+    }
+    // Seen only now and then, and unevenly, as on a busy headset: caught, carried, and nothing is knocked away.
+    for (const every of [3, 8, 16]) {
+      const s = new Sim(RAPIER, [box('a', 260, [104, 60, 32])], 0); let n = 0, next = 0, fast = 0, was; s.grab('a', at(s, 'a'), 'left', new T.Quaternion());
+      for (let t = 0; t < 3.2; t += s.dt) { const k = Math.min(1, Math.max(0, t - 1.6) / .7); if (n++ >= next) { next = n + every * (1 + (n % 3) / 2); show(s, 'right', { at: [-.08 * k, .15 + .06 * k, 0], up: true, curl: .1 }); } if (t > .3) s.release('left'); s.step();
+        const p = at(s, 'a'); if (was && t > .7) fast = Math.max(fast, p.distanceTo(was) / s.dt / 1000); was = p; }
+      const p = at(s, 'a'); console.log('seen every', every, 'steps:', p.toArray().map((v) => v.toFixed(0)).join(), 'fastest', fast.toFixed(2)); assert(p.z > 215 && Math.abs(p.x + 80) < 25 && fast < .8);
+    }
+    // On a device too slow for it all a hand is several times too quick: what lies on it still comes along.
+    for (const slow of [2, 4]) {
+      const s = new Sim(RAPIER, [box('a', 175, [104, 60, 32])], 0); let n = 0; s.slow = slow;
+      for (let t = 0; t < 2; t += s.dt) { const k = Math.min(1, Math.max(0, t - .5) / (.7 / slow)); if (n++ % 4 === 0) show(s, 'right', { at: [-.08 * k, .15 + .06 * k, 0], up: true, curl: .1 }); s.step(); }
+      const p = at(s, 'a'); console.log(slow, 'times too slow:', p.toArray().map((v) => v.toFixed(0)).join()); assert(p.z > 215 && Math.abs(p.x + 80) < 40);
+    }
+    // The fist opens with the palm up: it stays there. With the palm down it falls.
+    for (const up of [true, false]) {
+      const s = new Sim(RAPIER, [box('a', 200 + (up ? 32 : -32), [40, 40, 40])], 0); s.grab('a', at(s, 'a'), 'right', new T.Quaternion()); run(s, .3); s.release('right');
+      for (let t = 0; t < 1.2; t += s.dt) { show(s, 'right', { at: [0, .2, 0], up, curl: Math.max(.1, .8 - t * 3) }); s.step(); }
+      const { z } = at(s, 'a'); console.log('opened, palm', up ? 'up' : 'down', z.toFixed(0), 'mm high'); assert(up ? z > 195 : z < 25);
+    }
+    // Thrown forward: the hand that stops behind it does not hold it back.
+    { const s = new Sim(RAPIER, [box('a', 900, [30, 30, 30])], 0); s.grab('a', at(s, 'a'), 'right', new T.Quaternion()); run(s, .2);
+      let x = 0; for (let t = 0; t < .2; t += s.dt) { x = 1500 * t; s.pullTo(new T.Vector3(x, 0, 900), 'right', new T.Quaternion()); s.step(); } s.release('right');
+      const from = at(s, 'a').x; for (let t = 0; t < .2; t += s.dt) { show(s, 'right', { at: [(x + 300 * t) / 1000, .9, 0], up: true, curl: .4 }); s.step(); }
+      const far = at(s, 'a').x - from; console.log('thrown, mm in 0.2 s', far.toFixed(0)); assert(far > 180); }
+    // Lifted between two flat hands.
+    { const s = new Sim(RAPIER, [box('a', 25, [80, 80, 50])], 0), side = (sign, x, z) => [-20, 0, 20].flatMap((y) => [-14, 0, 14].flatMap((h) => [sign * x, y, z + h, sign * x, y, z + h, 10])); run(s, .2);
+      for (let t = 0; t < 1.8; t += s.dt) { const x = 80 - Math.min(1, t / .5) * 45, z = 30 + Math.max(0, Math.min(1, t - .7)) * 100; s.hand('left', side(-1, x, z)); s.hand('right', side(1, x, z)); s.step(); }
+      near(at(s, 'a').z, 125, .08, 'lifted between two hands, mm'); }
+    const s = new Sim(RAPIER, [box('a', 260, [30, 30, 30])], 0), t0 = performance.now(); for (let i = 0; i < 300; i++) { show(s, 'right', { at: [0, .15, 0], up: true }); show(s, 'left', { at: [.3, .15, 0] }); s.step(); } console.log('two hands, ms a step', ((performance.now() - t0) / 300).toFixed(2));
+  }
   console.log('PASS: physics');
 } finally { await server.close(); }

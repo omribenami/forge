@@ -122,11 +122,13 @@ export type Reading = {
 
 /** Who collides with whom. On flat ground a hollow part behaves exactly like its convex hull, and its many
  * triangles would only cost time and snag, so `ground` hulls meet the floor in place of the surface. */
-/** Balls that make up a user's hand meet everything but the ground, gears and each other. */
+/** The bones of a user's hand meet everything but the ground, gears and each other. */
 const HAND = 0x1000;
-/** Mass of each, g, and its top speed, cm/s. Together they limit how hard a hand can push. */
-const PALM = { mass: 20, speed: 250 };
-const GROUPS = { floor: 0x8000, ground: 0x4000, parts: 0x3fff };
+/** Mass of a round one, g (a long one has more), its top speed, and how fast it makes up for being held back, cm/s. Together they limit how hard a hand can push. */
+const PALM = { mass: 30, speed: 250, give: 40 };
+/** How fast flesh takes its place around something that is in the way, cm/s. */
+const SWELL = 6;
+const GROUPS = { floor: 0x8000, ground: 0x4000, parts: 0x0fff };
 const meets = (member: number, others: number) => ((member << 16) | others) >>> 0;
 /** How fast a printed joint stops moving by itself, 1/s. */
 const JOINT_RUB = 12;
@@ -259,7 +261,13 @@ export class Sim {
   time = 0;
   private holds = new Map<string, Hold>();
   private tips = new Map<string, { at: THREE.Vector3; was: THREE.Vector3; speed: THREE.Vector3 }>();
-  private palms = new Map<string, { rb: RAPIER.RigidBody; c: RAPIER.Collider; to: THREE.Vector3; /** seconds it has been clear of everything; solid from then on */ clear: number }[]>();
+  private palms = new Map<string, { rb: RAPIER.RigidBody; c: RAPIER.Collider; mass: number; /** its middle, and from there to one end */ to: THREE.Vector3; half: THREE.Vector3; /** where the hand is by now on its way there, its speed, cm/s, when it was seen and when it arrives */ way: THREE.Vector3; v: THREE.Vector3; seen: number; due: number; full: number; /** 0: passes through everything */ r: number; from: number; /** something is in reach */ on: boolean }[]>();
+  /** how many times slower than real life this runs, for want of computing power */
+  slow = 1;
+  private look = 0;
+  private boxes = new WeakMap<Part, THREE.Box3>();
+  /** When a hand last let go, and whether it threw. */
+  private freed = new Map<string, { time: number; thrown: boolean }>();
   /** hands that just let go of a gear: opening over it must not brake it */
   private leaving = new Set<string>();
   /** magnet forces between parts that have not moved against each other */
@@ -379,9 +387,24 @@ export class Sim {
       }
       if (s) volumes.push(...colliders.map((c) => c.volume()));
       else if (p.shell ?? p.solids.some(open)) {
-        for (const points of columns(p.solids)) {
-          const desc = R.ColliderDesc.convexHull(points.map((n) => n / 10));
+        const fill = (points: Float32Array) => R.ColliderDesc.convexHull(points.map((n) => n / 10)), fine = columns(p.solids);
+        for (const points of fine) {
+          const desc = fill(points);
           if (desc) volumes.push(place(desc).volume());
+        }
+        // Touching many of these columns at once takes too long: a hand, as thick as several, meets wider ones, and flat
+        // ground the hull around them all.
+        const around = fine.length > 30 && fill(Float32Array.from(fine.flatMap((points) => [...points])));
+        if (around) {
+          for (const c of colliders) c.setCollisionGroups(meets(GROUPS.parts, GROUPS.parts));
+          const hull = place(around.setMass(0));
+          colliders.pop();
+          hull.setCollisionGroups(meets(GROUPS.ground, GROUPS.floor));
+          ground.push(hull);
+          for (const points of columns(p.solids, 5)) {
+            const desc = fill(points);
+            if (desc) { place(desc.setMass(0)).setCollisionGroups(meets(GROUPS.parts, HAND)); colliders.pop(); }
+          }
         }
       } else for (const [i, raw] of p.solids.entries()) {
         // A gear only ever meets its own neighbours: outside it is a plain disc.
@@ -411,7 +434,7 @@ export class Sim {
           hull.setMass(0);
           for (const c of [hull, ...stand]) c.setCollisionGroups(meets(GROUPS.ground, GROUPS.floor));
           ground.push(hull, ...stand);
-          place(R.ColliderDesc.trimesh(mesh.vertices, mesh.indices, R.TriMeshFlags.FIX_INTERNAL_EDGES)).setCollisionGroups(meets(GROUPS.parts, GROUPS.parts));
+          place(R.ColliderDesc.trimesh(mesh.vertices, mesh.indices, R.TriMeshFlags.FIX_INTERNAL_EDGES)).setCollisionGroups(meets(GROUPS.parts, GROUPS.parts | HAND));
           volumes.push(real);
         } else {
           volumes.push(full);
@@ -707,6 +730,10 @@ export class Sim {
   release(hand = 'mouse'): void {
     const h = this.holds.get(hand);
     this.holds.delete(hand);
+    if (h) {
+      const [a] = h.path, b = h.path[h.path.length - 1];
+      this.freed.set(hand, { time: this.time, thrown: b.t - a.t > 0.02 && b.at.distanceTo(a.at) / (b.t - a.t) > 60 * this.slow });
+    }
     if (h?.gear) { h.part.body.gears!.speed = h.gear.swing; for (const k of [hand, hand + '2', hand + '3']) this.leaving.add(k); }
     if (h?.turn && !h.gear) this.letGo(h);
     if (h) this.brace(h.part.body);
@@ -717,7 +744,7 @@ export class Sim {
   private letGo({ part: { body }, local, path }: Hold): void {
     if (body.rb.isFixed() || [...this.holds.values()].some((h) => h.part.body === body)) return;
     const speeds = path.slice(1).map((p, i) => p.at.distanceTo(path[i].at) / Math.max(p.t - path[i].t, 1 / 240)).sort((a, b) => a - b);
-    const hand = Math.min(THROW, 1.3 * (speeds[speeds.length >> 1] || 0) + 10);
+    const hand = Math.min(THROW, 1.3 * (speeds[speeds.length >> 1] || 0) / this.slow + 10);     // as fast as it was in real life
     const speed = new V().copy(body.rb.velocityAtPoint(local.clone().applyMatrix4(this.matrix(body)))).length(), turning = new V().copy(body.rb.angvel()).length();
     const share = Math.min(1, hand / Math.max(speed, 1e-6), TWIRL / Math.max(turning, 1e-6));
     // One factor for all that hangs together keeps the joints together.
@@ -752,45 +779,108 @@ export class Sim {
     }
   }
 
-  /** An open hand is solid: it pushes, scoops and carries. `balls`: x, y, z and radius of each, mm; null when it
-   * holds something or is out of sight. A ball that appears inside something passes through until it is out. */
-  hand(hand: string, balls: ArrayLike<number> | null): void {
-    let palm = this.palms.get(hand);
-    if (palm && (!balls || palm.length !== balls.length / 4)) { for (const { rb } of palm) this.world.removeRigidBody(rb); this.palms.delete(hand); palm = undefined; }
-    if (!balls || this.test) return;
+  /** A hand is solid: it pushes, scoops, catches and carries. `bones`: both ends and the radius of each, mm, the first
+   * `palm` of them in the palm; null when it holds something or is out of sight. */
+  hand(hand: string, bones: ArrayLike<number> | null, palm = 0): void {
+    let flesh = this.palms.get(hand);
+    if (flesh && (!bones || flesh.length !== bones.length / 7)) { for (const { rb } of flesh) this.world.removeRigidBody(rb); this.palms.delete(hand); flesh = undefined; }
+    if (!bones || this.test) return;
     const { R, world } = this;
-    if (!palm) this.palms.set(hand, palm = Array.from({ length: balls.length / 4 }, (_, i) => {
-      const to = new V(balls[i * 4], balls[i * 4 + 1], balls[i * 4 + 2]).divideScalar(10);
-      const rb = world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(to.x, to.y, to.z).setGravityScale(0).lockRotations().setCcdEnabled(true));
-      const c = world.createCollider(R.ColliderDesc.ball(balls[i * 4 + 3] / 10).setMass(PALM.mass).setFriction(0.9).setRestitution(0)
-        .setRestitutionCombineRule(R.CoefficientCombineRule.Min).setCollisionGroups(meets(HAND, GROUPS.parts & ~HAND)).setSensor(true), rb);
-      return { rb, c, to, clear: 0 };
-    }));
-    palm.forEach((b, i) => b.to.set(balls[i * 4], balls[i * 4 + 1], balls[i * 4 + 2]).divideScalar(10));
+    if (!flesh) {
+      const last = this.freed.get(hand), just = last && this.time - last.time < 0.1 ? last : undefined;
+      this.palms.set(hand, flesh = Array.from({ length: bones.length / 7 }, (_, i) => {
+        const [a, b] = [0, 3].map((k) => new V(bones[i * 7 + k], bones[i * 7 + k + 1], bones[i * 7 + k + 2]).divideScalar(10)), full = bones[i * 7 + 6] / 10;
+        const to = a.clone().add(b).multiplyScalar(0.5), half = b.sub(to);
+        const rb = world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(to.x, to.y, to.z).setGravityScale(0).lockRotations().setEnabled(false));
+        const mass = PALM.mass * (1 + half.length() / full);
+        const c = world.createCollider(R.ColliderDesc.capsule(Math.max(half.length(), 0.01), full).setMass(mass).setFriction(1).setRestitution(0)
+          .setRestitutionCombineRule(R.CoefficientCombineRule.Min).setCollisionGroups(meets(HAND, GROUPS.parts)).setSensor(true), rb);
+        // What was thrown leaves the hand first. Opening fingers do not hold back what they drop, the palm under it does.
+        return { rb, c, mass, to, half, way: to.clone(), v: new V(), seen: this.time, due: 0, full, r: 0, from: just ? this.time + (just.thrown ? 0.3 : i < palm ? 0 : 0.2) : 0, on: false };
+      }));
+    }
+    flesh.forEach((b, i) => {
+      const k = i * 7, up = tmp.b.set(0, 1, 0);
+      b.to.set(bones[k] + bones[k + 3], bones[k + 1] + bones[k + 4], bones[k + 2] + bones[k + 5]).divideScalar(20);
+      b.half.set(bones[k + 3], bones[k + 4], bones[k + 5]).divideScalar(10).sub(b.to);
+      b.rb.setRotation(tmp.q.setFromUnitVectors(up, b.half.lengthSq() > 1e-8 ? tmp.a.copy(b.half).normalize() : up), false);
+      // In slow motion every hand is too quick, so it sets off and stops more softly, or it would slip away under what it carries.
+      // Seen now and then: it takes as long to get there as it took to be seen again, and stops there.
+      if (this.time > b.seen) { b.due = this.time + Math.min(Math.max(this.time - b.seen, this.slow > 1.3 ? 0.04 * this.slow : 0), 0.12); b.seen = this.time; }
+    });
+  }
+  /** Only the parts of a hand that something can reach soon take part: the rest would cost most of a step. */
+  private wake(): void {
+    const near: { box: THREE.Box3; back: THREE.Matrix4; at: THREE.Vector3; far: number; fast: number }[] = [];
+    for (const body of this.bodies) {
+      if (body.debris) continue;
+      const frame = this.matrix(body), fast = tmp.a.copy(body.rb.linvel()).length();
+      for (const p of body.parts) {
+        let box = this.boxes.get(p);
+        if (!box) {
+          box = new THREE.Box3().setFromCenterAndSize(p.center, new V().setScalar(p.radius * 2));
+          const real = new THREE.Box3(), q = new V();
+          for (const { vertices: v } of p.solids) for (let i = 0; i < v.length; i += 3) real.expandByPoint(q.set(v[i], v[i + 1], v[i + 2]).divideScalar(10));
+          this.boxes.set(p, box = real.isEmpty() ? box : real);
+        }
+        const place = frame.clone().multiply(p.local);
+        near.push({ box, at: box.getCenter(new V()).applyMatrix4(place), far: box.getSize(new V()).length() / 2, back: place.invert(), fast });
+      }
+    }
+    for (const flesh of this.palms.values()) {
+      const middle = flesh[0].to, close = near.filter((n) => n.at.distanceTo(middle) < n.far + 25 + n.fast * 0.05);
+      for (const b of flesh) {
+        const reach = 2.5 + b.full + b.half.length() + 0.05 * b.v.length();
+        const on = close.some((n) => n.box.distanceToPoint(tmp.a.copy(b.way).applyMatrix4(n.back)) < reach + 0.05 * n.fast);
+        if (on === b.on) continue;
+        b.on = on;
+        b.r = 0;
+        b.c.setSensor(true);
+        b.rb.setEnabled(on);
+        if (on) { b.rb.setTranslation(b.way, true); b.rb.setLinvel(b.v, true); b.rb.resetForces(true); }
+      }
+    }
   }
   private moveHands(): void {
     const { dt } = this;
-    for (const palm of this.palms.values()) for (const b of palm) {
-      const way = tmp.a.copy(b.to).sub(b.rb.translation()), far = way.length();
+    if (!this.palms.size) return;
+    if (this.time - this.look > 0.012 || this.time < this.look) { this.look = this.time; this.wake(); }
+    for (const flesh of this.palms.values()) for (const b of flesh) {
+      const left = b.v.copy(b.to).sub(b.way), long = left.length();
+      if (long > 15) { b.way.copy(b.to); b.v.set(0, 0, 0); }
+      else { b.v.divideScalar(Math.max(b.due - this.time, dt)).clampLength(0, PALM.speed); b.way.addScaledVector(b.v, dt); }
+      if (!b.on) continue;
+      const way = tmp.a.copy(b.way).sub(b.rb.translation()), far = way.length();
       // Lost and found elsewhere, or stuck behind something: it does not sweep up what lies between.
-      if (far > 6) { b.rb.setTranslation(b.to, true); b.rb.setLinvel({ x: 0, y: 0, z: 0 }, true); b.c.setSensor(true); b.clear = 0; continue; }
-      b.rb.setLinvel(way.multiplyScalar(Math.min(0.35 / dt, PALM.speed / Math.max(far, 1e-6))), true);
-      if (!b.c.isSensor()) continue;
-      let inside = false;
-      this.world.intersectionPairsWith(b.c, () => { inside = true; });
-      b.clear = inside ? 0 : b.clear + dt;
-      if (b.clear > 0.12) b.c.setSensor(false);
+      if (far > 6) { b.rb.setTranslation(b.way, true); b.rb.setLinvel({ x: 0, y: 0, z: 0 }, true); b.rb.resetForces(true); b.c.setSensor(true); b.r = 0; continue; }
+      // It moves as the hand does, and closes what is left between them gently: a hand that is held up gives way.
+      way.multiplyScalar(Math.min(0.35 / dt, PALM.give / Math.max(far, 1e-6))).add(b.v);
+      // As a force, not a speed: it has to press through the whole step, or nothing it squeezes would stay between two hands.
+      b.rb.resetForces(true);
+      b.rb.addForce(way.sub(b.rb.linvel()).multiplyScalar(b.mass / dt), true);
+      if (b.r >= b.full || this.time < b.from) continue;
+      // It appears at the size there is room for and swells from there, so it eases under a thing instead of kicking it.
+      const at = b.rb.translation();
+      let room = Infinity;
+      for (const k of [-1, 0, 1]) {
+        const x = { x: at.x + b.half.x * k, y: at.y + b.half.y * k, z: at.z + b.half.z * k }, near = this.world.projectPoint(x, true, undefined, meets(HAND, GROUPS.parts));
+        if (near) room = Math.min(room, near.isInside ? 0 : Math.hypot(near.point.x - x.x, near.point.y - x.y, near.point.z - x.z) - 0.01);
+      }
+      if (!b.r && room < 0.1) continue;
+      b.r = Math.min(b.full, room >= b.full ? b.full : b.r ? b.r + SWELL * dt : room);
+      b.c.setRadius(b.r);
+      b.c.setMass(b.mass);
+      b.c.setSensor(false);
     }
   }
-  /** How many balls of a hand something rests on or leans against. */
+  /** How many bones of a hand something rests on or leans against. */
   felt(hand: string): number {
-    let n = 0;
-    for (const b of this.palms.get(hand) || []) {
-      let met = false;
-      if (!b.c.isSensor()) this.world.contactPairsWith(b.c, (o) => { if (!met) this.world.contactPair(b.c, o, (m) => { met ||= m.numContacts() > 0; }); });
-      if (met) n++;
-    }
-    return n;
+    return (this.palms.get(hand) || []).filter((b) => this.pressed(b)).length;
+  }
+  private pressed(b: { c: RAPIER.Collider; r: number }): boolean {
+    let met = false;
+    if (b.r) this.world.contactPairsWith(b.c, (o) => { if (!met) this.world.contactPair(b.c, o, (m) => { met ||= m.numContacts() > 0; }); });
+    return met;
   }
 
   /** Where a gear is now, relative to the body it runs in (cm). */

@@ -122,7 +122,7 @@ async function enter(kind) {
     const session = new EventTarget(), a = -.3, cos = Math.cos(a), sin = Math.sin(a);
     const transform = { position: { x: 0, y: 0, z: 0 }, orientation: { x: Math.sin(a / 2), y: 0, z: 0, w: Math.cos(a / 2) }, matrix: [1, 0, 0, 0, 0, cos, sin, 0, 0, -sin, cos, 0, 0, 0, 0, 1] };
     const frame = { session, getViewerPose: () => ({ transform, views: [{ transform, projectionMatrix: [1.6, 0, 0, 0, 0, 2.13, 0, 0, 0, 0, -1, -1, 0, 0, -.028, 0] }] }),
-      getJointPose: ([side, name]) => { const h = hands[side], j = h.joints?.[name]; if (j) return { radius: .009, transform: { position: { x: j[0], y: j[1], z: j[2] }, orientation: identity } }; return { transform: { position: { x: h.x + (name === 'thumb-tip' && !h.down ? .05 : 0), y: h.y, z: h.z }, orientation: h.turn || identity } }; },
+      getJointPose: ([side, name]) => { const h = hands[side], j = h.joints?.[name]; if (j) return { radius: .009, transform: { position: { x: j[0], y: j[1], z: j[2] }, orientation: h.turn || identity } }; return { transform: { position: { x: h.x + (name === 'thumb-tip' && !h.down ? .05 : 0), y: h.y, z: h.z }, orientation: h.turn || identity } }; },
       getPose: () => ({ transform: { position: { x: 3, y: 3, z: 0 }, orientation: identity } }) };
     Object.assign(session, { visibilityState: 'visible', environmentBlendMode: 'alpha-blend', requestReferenceSpace: async () => ({}), updateRenderState() {},
       requestAnimationFrame: (cb) => requestAnimationFrame((t) => { window.framesXR = (window.framesXR || 0) + 1; window.each?.(t); cb(t, frame); }), cancelAnimationFrame: (id) => cancelAnimationFrame(id),
@@ -234,8 +234,8 @@ async function spin() {
   await page.evaluate((p) => glide('right', p, 40), [x + r * .35, y, z + r * .7]);
   const b = [await angle(sun), await angle(planet)];
   console.log('gears follow the hand: sun', (b[0] - a[0]).toFixed(2), 'planet', (b[1] - a[1]).toFixed(2));
-  await page.evaluate((p) => glide('right', p, 70), [x + r * 1.6, y, z + r * .1]);
-  await page.evaluate(() => { hands.right.down = false; }); await page.waitForTimeout(80);
+  // Fingers open as the swipe ends: a hand that lingers brakes, and how long it would linger depends on the machine.
+  await page.evaluate(async (p) => { await glide('right', p, 70); hands.right.down = false; }, [x + r * 1.6, y, z + r * .1]); await page.waitForTimeout(80);
   await page.evaluate(() => { hands.right.x += .3; });
   const rpm = () => page.evaluate(() => Math.abs(seen('base').rpm));
   const fast = await rpm(); console.log('let go:', await say('base')); assert(fast > 40, 'It must keep spinning after the swipe');
@@ -250,11 +250,10 @@ async function spin() {
   // An open hand flicks a planet with a fingertip.
   const [px, py, pz, pr] = await hub(planet), out = Math.hypot(px - x, pz - z), dir = [(px - x) / out, (pz - z) / out];
   await page.evaluate((p) => reach('right', p, false), [px - dir[1] * pr * .9, py + .003, pz + dir[0] * pr * .9]); await page.waitForTimeout(60);
-  await page.evaluate((p) => glide('right', p, 110), [px + dir[1] * pr * .9, py + .003, pz - dir[0] * pr * .9]);
-  await page.evaluate(() => { hands.right.x += .3; }); await page.waitForTimeout(60);
+  await page.evaluate(async (p) => { await glide('right', p, 110); hands.right.x += .3; }, [px + dir[1] * pr * .9, py + .003, pz - dir[0] * pr * .9]); await page.waitForTimeout(60);
   const flick = await rpm(); console.log('fingertip flick:', flick.toFixed(0), 'rpm'); assert(flick > 25, 'A fingertip must spin it');
   const moved = await page.evaluate((f) => { const p = window.__quest.content.parts[0].position; return Math.hypot(p.x - f[0], p.y - f[1], p.z - f[2]) * 1000; }, frame0);
-  console.log('frame moved', moved.toFixed(2), 'mm'); assert(moved < 3, 'The frame stays while its gears turn');
+  console.log('frame moved', moved.toFixed(2), 'mm'); assert(moved < 15, 'A solid finger nudges the frame at most');
   // Picked up by the frame, it comes along and still spins.
   const [fx, fy, fz, fr] = await hub(0);
   await page.evaluate((p) => reach('left', p, false), [fx - fr * .97, fy, fz + fr * .9]); await page.waitForTimeout(100);
@@ -445,26 +444,47 @@ async function grasp() {
   const ask = (r) => page.evaluate(async (q) => { try { return (await window.__quest.command({ key: 'k', ...q })).said || ''; } catch (e) { return 'NO: ' + e.message; } }, r);
   // Poses are given about a point of the bench, and played over some time.
   await page.evaluate(() => {
-    window.pose = (o) => { const q = window.__quest, V = q.bench.position; hands.right.joints = Object.fromEntries(Object.entries(handPose(o)).map(([n, p]) => [n, q.bench.localToWorld(V.clone().fromArray(p)).toArray()])); };
+    window.pose = (o) => { const p = (o.pitch || 0) / 2, q = window.__quest, V = q.bench.position; (hands[o.left ? 'left' : 'right'] ||= { x: 0, y: 0, z: 0 }).turn = { x: Math.sin(p), y: 0, z: 0, w: Math.cos(p) }; hands[o.left ? 'left' : 'right'].joints = Object.fromEntries(Object.entries(handPose(o)).map(([n, p]) => [n, q.bench.localToWorld(V.clone().fromArray(p)).toArray()])); };
     window.play = (from, to, ms) => new Promise((done) => { const t0 = performance.now(), mix = (a, b, k) => Array.isArray(a) ? a.map((v, i) => mix(v, b[i], k)) : typeof a === 'number' ? a + (b - a) * k : a;
       window.each = () => { const k = Math.min(1, (performance.now() - t0) / ms); pose(Object.fromEntries(Object.keys(from).map((n) => [n, mix(from[n], to[n], k)]))); if (k === 1) { window.each = undefined; done(); } }; });
     window.where = (id) => { const b = window.__quest.content.parts.find((p) => p.owner === id).box(); return { min: b.min.toArray(), max: b.max.toArray(), mid: b.min.clone().add(b.max).multiplyScalar(.5).toArray() }; };
   });
   const play = (from, to, ms) => page.evaluate(([a, b, t]) => play(a, b, t), [from, to, ms]), where = (id) => page.evaluate((k) => where(k), id);
   const held = () => page.evaluate(() => !!window.__quest.physics.held('right')), wait = (ms) => page.waitForTimeout(ms);
+  // A busy machine runs physics in slow motion: wait for the part to lie still, not for a time.
+  const rest = async (what) => { let was = [0, 0, 0], still = 0; for (let i = 0; i < 80 && still < 4; i++) { await wait(100); const { mid } = await where('pad'); still = Math.hypot(...mid.map((v, k) => v - was[k])) < .0005 ? still + 1 : 0; was = mid; } assert(still >= 4, what + ' comes to rest'); };
   await wait(1500);
   const a = await where('pad'), over = [a.mid[0], a.max[1] + .03, a.mid[2]], up = [over[0], over[1] + .1, over[2]];
   await play({ at: up, curl: 0 }, { at: over, curl: 0 }, 400); await play({ at: over, curl: 0 }, { at: over, curl: 1 }, 350); await wait(80);
   assert(await held(), 'A closing hand takes the part'); await play({ at: over, curl: 1 }, { at: up, curl: 1 }, 500); await wait(150); await shot('grasp-fist');
   const b = await where('pad'); console.log('fist: lifted, mm', ((b.mid[1] - a.mid[1]) * 1000).toFixed(0)); assert(b.mid[1] - a.mid[1] > .06, 'It comes along');
   await play({ at: up, curl: 1 }, { at: up, curl: 0 }, 250); await wait(80); assert(!await held(), 'An open hand lets go');
+  // It goes straight down; how it tumbles off what it lands on is its own affair.
+  let c = await where('pad'); for (let i = 0; i < 60 && b.mid[1] - c.mid[1] < .04; i++) { await wait(30); c = await where('pad'); }
+  console.log('let go, mm down and sideways', ((b.mid[1] - c.mid[1]) * 1000).toFixed(0), (Math.hypot(c.mid[0] - b.mid[0], c.mid[2] - b.mid[2]) * 1000).toFixed(0)); assert(b.mid[1] - c.mid[1] >= .04 && Math.hypot(c.mid[0] - b.mid[0], c.mid[2] - b.mid[2]) < .05, 'It is not tossed'); await rest('What was let go');
   await play({ at: up, curl: 0 }, { at: [up[0], up[1] + .15, up[2] + .15], curl: 0 }, 400); await wait(1500);
-  const c = await where('pad'); console.log('let go, moved sideways, mm', (Math.hypot(c.mid[0] - b.mid[0], c.mid[2] - b.mid[2]) * 1000).toFixed(0)); assert(Math.hypot(c.mid[0] - b.mid[0], c.mid[2] - b.mid[2]) < .15, 'It is not tossed');
+  c = await where('pad');
   // Pushed with the open hand.
   const y = (c.min[1] + c.max[1]) / 2, near = [c.max[0] + .07, y, c.mid[2] + .04], far = [near[0] - .09, y, near[2]];
   await play({ at: [near[0] + .1, near[1] + .1, near[2]], curl: 0 }, { at: near, curl: 0 }, 400); await wait(250); await play({ at: near, curl: 0 }, { at: far, curl: 0 }, 900); await wait(100); await shot('grasp-push');
   const d = await where('pad'), felt = await page.evaluate(() => window.__quest.physics.felt.right); console.log('pushed, mm', ((c.mid[0] - d.mid[0]) * 1000).toFixed(0), 'felt by', felt); assert(c.mid[0] - d.mid[0] > .015 && !await held(), 'An open hand pushes');
   await play({ at: far, curl: 0 }, { at: [far[0] + .2, far[1] + .3, far[2]], curl: 0 }, 400);
+  // Dropped flat by one hand over the open palm of the other, which the menu would like to have: it is caught, and carried.
+  {
+    await page.evaluate(() => { hands.right.joints = null; window.__quest.physics.restart(); }); await wait(300); await rest('Back at the start, it');
+    const e = await where('pad'), top = [e.mid[0], e.max[1] + .03, e.mid[2]], fist = { curl: 1, pitch: 0 }, high = { at: [-.1, .24, .16], curl: 1, pitch: Math.PI / 2 };
+    await play({ at: [top[0], top[1] + .1, top[2]], curl: 0 }, { at: top, curl: 0 }, 300); await play({ at: top, curl: 0 }, { at: top, curl: 1 }, 350); await wait(80); assert(await held(), 'taken again');
+    await play({ at: top, ...fist }, { at: [top[0], top[1] + .12, top[2]], ...fist }, 400); await play({ at: [top[0], top[1] + .12, top[2]], ...fist }, high, 700); await rest('What is held');
+    const h = await where('pad'), low = [h.mid[0], h.min[1] - .1, h.mid[2]], tray = { at: low, up: true, left: true, curl: .1 };
+    console.log('held over it, mm', h.max.map((v, k) => ((v - h.min[k]) * 1000).toFixed(0)).join(' x ')); assert(h.max[1] - h.min[1] < .055, 'It lies flat');
+    await page.evaluate((o) => pose(o), tray); await wait(400);
+    assert.equal(await page.evaluate(() => !!window.__quest.hands.palm), false, 'No menu on a palm that waits for something'); await shot('grasp-above');
+    await play(high, { ...high, curl: 0 }, 200); await wait(300); await rest('What was caught'); await shot('grasp-caught');
+    const f = await where('pad'); console.log('caught, mm above the palm', ((f.min[1] - low[1]) * 1000).toFixed(0), 'felt by', await page.evaluate(() => window.__quest.physics.felt.left)); assert(f.min[1] > low[1] - .01, 'The other hand catches it');
+    assert.equal(await page.evaluate(() => !!window.__quest.hands.palm), false, 'nor while it lies there');
+    await play(tray, { ...tray, at: [low[0] - .08, low[1] + .06, low[2]] }, 1800); await wait(300); await rest('What is carried'); const g = await where('pad'); console.log('carried, mm', ((g.mid[0] - f.mid[0]) * 1000).toFixed(0), ((g.mid[1] - f.mid[1]) * 1000).toFixed(0)); assert(g.mid[1] - f.mid[1] > .04 && f.mid[0] - g.mid[0] > .05, 'and carries it');
+    await page.evaluate(() => { hands.left = null; }); await wait(600);
+  }
   // A fingertip on the card of the work surface.
   await ask({ action: 'surface', value: 'adjust' });
   const button = await page.evaluate(() => { const q = window.__quest, d = q.desk, b = d.buttons.find((x) => /LOCK/i.test(x.label)); const m = d.card.plane, V = q.bench.position; m.updateMatrix(); d.root.updateMatrix();
@@ -476,7 +496,7 @@ async function grasp() {
   assert.match(await ask({ action: 'note', value: 'it got stuck' }), /written down/); assert.match(await ask({ action: 'note' }), /^NO/);
   await ask({ action: 'lab_on' }); await page.evaluate(() => pose({ at: [0, .1, .1], curl: .3 })); await wait(300); await shot('grasp-lab');
   assert(await page.evaluate(() => window.__quest.hands.pair.right.skin.root.visible), 'The hand is visible');
-  await page.evaluate(() => { hands.right.joints = undefined; }); await stop();
+  await page.evaluate(() => { hands.right.joints = hands.right.turn = undefined; }); await stop();
   // While it is being prepared nobody is told that it is on, and it never takes for ever.
   assert.match(await ask({ action: 'physics_on' }), /NOT on yet/);
   const late = await page.evaluate(async () => { const q = window.__quest, was = q.physics; was.ready = false; const again = (await q.command({ key: 'k', action: 'physics_on' })).said; was.since -= 100000; await new Promise((d) => setTimeout(d, 300)); return { again, off: !q.physics, note: q.note }; });
