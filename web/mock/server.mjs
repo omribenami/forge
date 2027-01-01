@@ -593,6 +593,7 @@ route('POST', '/api/models/([^/]+)/parts/explain', (req, res, body, q, m) => {
 route('POST', '/api/models/([^/]+)/slice', async (req, res, body, q, m) => {
   const mo = models.get(m[1]);
   if (!mo) return err(res, 404, 'unknown model');
+  if (body.parts && (!body.parts.length || body.parts.some((id) => !mo.parts.some((p) => p.id === id)))) return err(res, 422, 'parts must name parts of the model');
   const run = async () => {
     const steps = ['Loading mesh', 'Slicing layers', 'Generating perimeters', 'Generating infill', 'Generating G-code', 'Analysing toolpath'];
     for (let i = 0; i <= 10; i++) {
@@ -602,7 +603,7 @@ route('POST', '/api/models/([^/]+)/slice', async (req, res, body, q, m) => {
     const o = body.overrides || {};
     const meta = addGcode({ name: `${mo.title.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${o.layer_height || 0.2}mm.gcode`, model_id: mo.id,
       settings: { layer_height: o.layer_height || 0.2, infill: `${o.infill_percent ?? 20}%`, supports: !!o.supports, brim: !!o.brim,
-        nozzle_temp: o.nozzle_temp || 210, bed_temp: o.bed_temp || 60 } });
+        nozzle_temp: o.nozzle_temp || 210, bed_temp: o.bed_temp || 60, ...(body.parts ? { parts: body.parts } : {}) } });
     publish('slice.done', meta);
     return meta;
   };

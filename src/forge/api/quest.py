@@ -145,7 +145,9 @@ ACTIONS = {
     "add": "bring a library model onto the bench; model = its name",
     "model": "show one model alone; model = its name", "playground": "the assembly space with several models",
     "plate": "put the model on the printer's build plate, as a view: this prints nothing",
-    "slice": "slice a model for printing, on the server, and show the result here, layer by layer. Without part or model it is the one they mean. value = what they asked for, any of: supports, no supports, brim, "
+    "slice": "slice a model for printing, on the server, and show the result here, layer by layer. Without part or model it is the one they mean. Parts that were discarded from it on the bench are left out; "
+             "part = one part's id slices only that part. The answer says what was left out: if that is not what they asked for, it is not done. "
+             "To leave out a part of a slice that is shown: model, discard, slice. value = what they asked for, any of: supports, no supports, brim, "
              "no brim, largest (as big as fits the printer), as shown (its size on the bench), 0.2 mm (layer height), infill 20. What is not said stays as in the print menu (at first no supports, no brim). It prints nothing and needs no approval: just do it",
     "print_menu": "open the print menu in front of the user for the slice that is shown. You cannot start a print: they press Start print twice themselves. Tell them that",
     "sliced": "the sliced toolpath of a model, sliced first if it never was", "layer": "show slice layer number index", "live": "the running print",

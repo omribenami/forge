@@ -445,6 +445,22 @@ try {
   assert.equal(live.stage,'Live');
   assert.equal((await cmd('playground')).selected,'block');
   await cmd('model',{model_id:'m_gearbx01'});
+  // What was thrown off the bench is not sliced either (2027-01-01: "I want it without the squares" gave the whole model).
+  const sent = []; page.on('request', r => { if (/\/slice\?/.test(r.url())) sent.push(r.postDataJSON().parts); });
+  const partsOf = () => page.evaluate(()=>window.__quest.content.parts.map(p=>p.key).filter(k=>/^p\d+$/.test(k)).sort());
+  const every = await partsOf(); assert(every.length > 2);
+  assert((await ask('discard',{part:'p1'})).ok);
+  const cut = await ask('slice'); console.log(cut.message.slice(0,200));
+  assert(cut.ok && /without /.test(cut.message) && /only \d+ part/.test(cut.message), cut.message);
+  assert.deepEqual(sent.pop(), every.filter(k=>k!=='p1'));
+  assert((await ask('slice',{value:'brim'})).ok);
+  assert.deepEqual(sent.pop(), every.filter(k=>k!=='p1'), 'Slicing again keeps the parts');
+  await cmd('plate'); assert.deepEqual(await partsOf(), every.filter(k=>k!=='p1'), 'The plate shows what will print');
+  await cmd('model',{model_id:'m_gearbx01'});
+  assert((await ask('slice',{part:'p0'})).ok); assert.deepEqual(sent.pop(), ['p0']);
+  await cmd('model',{model_id:'m_gearbx01'});
+  const full = await ask('slice'); assert(/all of it/.test(full.message), full.message); assert.equal(sent.pop(), undefined);
+  await cmd('model',{model_id:'m_gearbx01'});
   await cmd('explode');
   await tick({aim:{x:.5,y:0,z:0}});
   await page.addStyleTag({content:'#app > :not(.stage), .stage > :not(canvas.gl) { display: none !important; }'});

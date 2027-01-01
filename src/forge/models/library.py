@@ -186,9 +186,12 @@ class ModelLibrary:
                 meshmod.export_stl(self.load_bodies(model_id), p)
         return p
 
-    def plate_bodies(self, model_id: str) -> list[Body]:
-        """Bodies of the current version arranged for printing (see `plate`)."""
-        return plate(self.load_bodies(model_id), self.bed)
+    def plate_bodies(self, model_id: str, part_ids: list[str] | None = None) -> list[Body]:
+        """Bodies of the current version arranged for printing (see `plate`); only these parts, when given."""
+        bodies = self.load_bodies(model_id)
+        if part_ids is not None:
+            bodies = pick_parts(bodies, self.get(model_id).get("parts") or [], part_ids)
+        return plate(bodies, self.bed)
 
     # ---- derived files -----------------------------------------------------------------------------
     def _derive(self, d: Path, bodies: list[Body], meta: dict, previous_parts: list[dict] | None) -> dict:
@@ -520,6 +523,24 @@ class ModelLibrary:
         self._publish("model.parts", {"model_id": model_id, "parts": explained})
         self._publish("model.updated", meta)
         return explained
+
+
+def pick_parts(bodies: list[Body], parts: list[dict], ids: list[str]) -> list[Body]:
+    """The bodies of these part ids. Parts are matched by their box, as equal parts may come out of
+    the file in another order than they were listed in."""
+    left = partsmod.split(bodies)
+    kept: list[Body] = []
+    for part in parts:
+        box = np.array([part["bbox_mm"]["min"], part["bbox_mm"]["max"]])
+        off = [float(np.abs(m.bounds - box).max()) for _, m in left]
+        if not off or min(off) > 0.05:
+            raise InvalidRequest(f"part {part['id']} is not in the model's file any more: slice the whole model")
+        name, mesh = left.pop(off.index(min(off)))
+        if part["id"] in ids:
+            kept.append(Body(name or part["name"], mesh))
+    if len(bodies) == 1 and len(kept) > 1:      # one file laid out by its designer: keep that layout
+        return [Body(bodies[0].name, meshmod.combined(kept))]
+    return kept
 
 
 def plate(bodies: list[Body], bed=(235.0, 235.0, 270.0), gap: float = meshmod.GAP_MM) -> list[Body]:

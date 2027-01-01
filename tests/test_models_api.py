@@ -177,6 +177,7 @@ async def test_slice_and_gcode_endpoints(client, svc):
     assert g["model_id"] == m["id"] and g["settings"]["layer_height"] == 0.3
     assert (await client.post(f"/api/models/{m['id']}/slice", json={"overrides": {"speed": 3}})).status_code == 422
     assert (await client.post("/api/models/m_nope/slice", json={})).status_code == 404
+    assert (await client.post(f"/api/models/{m['id']}/slice", json={"parts": ["p9"]})).status_code == 422
 
     q = svc.bus.subscribe()
     r = await client.post(f"/api/models/{m['id']}/slice")

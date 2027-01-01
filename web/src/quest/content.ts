@@ -22,7 +22,11 @@ const EDGE_BUDGET = 150000;
 /** One entry of Forge's Playground scene. `pose` is where its geometry was baked: printer mm, Z up. */
 export interface Owner {
   id: string; modelId?: string; ref?: PlaygroundRef; pose: PlaygroundTransform; center: T.Vector3; saved: boolean; title?: string;
+  /** Every part of the design, also those thrown off the bench. */
+  design?: { id: string; name: string }[];
 }
+/** Forge's id of the part a piece shows. */
+export const partId = (p: Piece) => p.key.split('/').pop()!;
 
 const still = (): PlaygroundTransform => ({ position: [0,0,0], rotation: [0,0,0], scale: 1, visible: true });
 function matrixOf(t: PlaygroundTransform) {
@@ -53,10 +57,12 @@ export async function loadParts(id: string, ref?: { id: string; label?: string |
   const center = new T.Box3().setFromObject(scene, true).getCenter(new V());
   if (ref) matrix.multiply(new T.Matrix4().makeTranslation(-center.x, -center.y, -center.z));
   const triangles = meshes(scene).reduce((n, m) => n + (m.geometry.index || m.geometry.attributes.position).count / 3, 0);
+  const design: Owner['design'] = [];
   const parts = await Promise.all(modelParts(scene, model, meshes(scene)).flatMap(({ object, info }, i) => {
     const list = meshes(object);
     if (!list.length) return [];
     const name = info.name || info.id;
+    design.push({ id: info.id, name });
     const part = new Piece(ref ? ref.id + '/' + info.id : info.id,
       ref ? (ref.label || model.title) + ' · ' + name : name,
       ref?.color || info.color || HOLO_TINTS[i % HOLO_TINTS.length], model.id);
@@ -64,7 +70,7 @@ export async function loadParts(id: string, ref?: { id: string; label?: string |
     return [part.buildAway(list, matrix, triangles < EDGE_BUDGET)];
   }));
   if (!parts.length) throw new Error('Empty model');
-  const owner: Owner = { id: ref?.id || 'base', modelId: id, pose: t, center, saved: false, title: ref?.label || model.title };
+  const owner: Owner = { id: ref?.id || 'base', modelId: id, pose: t, center, saved: false, title: ref?.label || model.title, design };
   return { model, parts, owner };
 }
 
@@ -157,7 +163,8 @@ export class Content {
     }
   }
 
-  async load(modelId: string, gcodeId?: string) {
+  /** `only`: the parts of the model to show, when some were left out. */
+  async load(modelId: string, gcodeId?: string, only?: string[]) {
     let pg: PlaygroundScene | null = null;
     if (this.stage === 'Playground') {
       pg = (await api.get<{ scene: PlaygroundScene }>('/api/playground')).scene;
@@ -172,7 +179,7 @@ export class Content {
       if (this.modelId && pg?.model_transform?.visible !== false) {
         const { model, parts, owner } = await loadParts(this.modelId, undefined, pg?.model_transform);
         owner.saved = !!pg?.model_id;
-        this.adopt(parts, owner);
+        this.adopt(only ? parts.filter(p => only.includes(partId(p)) || (p.dispose(), false)) : parts, owner);
         this.title = model.title;
       }
       if (pg) {
@@ -252,7 +259,8 @@ export class Content {
     this.adopt([part]);
     this.grip = 'All';
     if (live && meta.model_id) try {
-      const { parts } = await loadParts(meta.model_id);
+      const only = meta.settings?.parts as string[] | undefined;
+      const parts = (await loadParts(meta.model_id)).parts.filter(p => !only || only.includes(partId(p)) || (p.dispose(), false));
       // Support and brim reach past the model, so line it up with the outer walls.
       const walls = light.walls.clone().applyMatrix4(upright), whole = new T.Box3();
       for (const p of parts) whole.union(new T.Box3().copy(p.bounds).translate(p.home));

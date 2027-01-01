@@ -151,6 +151,41 @@ async def test_plate_drops_floating_bodies(tmp_path):
     assert all(b.mesh.bounds[0][2] == pytest.approx(0) for b in bodies)
 
 
+async def test_slice_only_some_parts(tmp_path, monkeypatch):
+    """2027-01-01: parts thrown away in the workshop were printed anyway."""
+    exe, _ = fake_slicer(tmp_path)
+    svc, _ = setup(tmp_path, str(exe))
+    m = await add_model(svc, tmp_path, box(30, 30, 30), box(12, 12, 3, at=(60, 0, 0)), box(12, 12, 3, at=(0, 60, 0)))
+    ids = {tuple(p["centroid"][:2]): p["id"] for p in m["parts"]}
+    plates, export = [], S.meshmod.export_stl
+    monkeypatch.setattr(S.meshmod, "export_stl", lambda bodies, path: (plates.append(S.meshmod.bounds(bodies)),
+                                                                       export(bodies, path)))
+    g = await svc.slicer.slice(m["id"], parts=[ids[(0, 0)]])
+    assert g["settings"]["parts"] == ["p0"]
+    assert (plates[-1][1] - plates[-1][0]).tolist() == pytest.approx([30, 30, 30])
+    # equal parts are told apart by where they are, and the designer's layout stays
+    await svc.slicer.slice(m["id"], parts=[ids[(0, 60)], "p0"])
+    assert (plates[-1][1] - plates[-1][0]).tolist() == pytest.approx([30, 81, 30])
+    g = await svc.slicer.slice(m["id"], parts=["p2", "p1", "p0"])
+    assert "parts" not in g["settings"]
+    assert (plates[-1][1] - plates[-1][0]).tolist() == pytest.approx([81, 81, 30])
+    for bad in ([], ["p9"]):
+        with pytest.raises(InvalidRequest, match="parts"):
+            await svc.slicer.slice(m["id"], parts=bad)
+
+
+async def test_slice_some_parts_of_a_kit(tmp_path):
+    exe, _ = fake_slicer(tmp_path)
+    svc, _ = setup(tmp_path, str(exe))
+    from forge.models import mesh as M
+    p = tmp_path / "kit.3mf"
+    M.save([M.Body("base", box(30, 30, 5)), M.Body("lid", box(30, 30, 2, at=(0, 0, 40)))], p.with_suffix(""))
+    m = await svc.library.import_file(p, "kit.3mf")
+    lid = next(q["id"] for q in m["parts"] if q.get("source_name") == "lid")
+    (body,) = svc.library.plate_bodies(m["id"], [lid])
+    assert body.name == "lid" and body.mesh.bounds[:, 2].tolist() == pytest.approx([0, 2])
+
+
 async def test_slice_failure_and_missing_binary(tmp_path):
     exe, _ = fake_slicer(tmp_path, fail=True)
     svc, q = setup(tmp_path, str(exe))

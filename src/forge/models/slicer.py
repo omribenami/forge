@@ -206,7 +206,8 @@ class Slicer:
         self._publish("slice.progress", {"model_id": model_id, "progress": round(max(0.0, min(progress, 1.0)), 3),
                                          "message": message, **extra})
 
-    def check(self, model_id: str, profile: str | None = None, overrides: dict | None = None):
+    def check(self, model_id: str, profile: str | None = None, overrides: dict | None = None,
+              parts: list[str] | None = None):
         """Validate a slice request (raises NotFound / InvalidRequest / Unavailable)."""
         library = getattr(self.services, "library", None)
         store = getattr(self.services, "gcode", None)
@@ -215,13 +216,18 @@ class Slicer:
         meta = library.get(model_id)
         pid, ppath = self.profile_path(profile)
         override_args(overrides)
+        if parts is not None:
+            known = [p["id"] for p in meta.get("parts") or []]
+            if not parts or set(parts) - set(known):
+                raise InvalidRequest(f"parts must name parts of the model ({', '.join(known)})")
         if not self.available:
             raise Unavailable(f"slicer not installed ({self.config.slicer.binary})")
         return library, store, meta, pid, ppath
 
-    def start_slice(self, model_id: str, profile: str | None = None, overrides: dict | None = None) -> asyncio.Task:
+    def start_slice(self, model_id: str, profile: str | None = None, overrides: dict | None = None,
+                    parts: list[str] | None = None) -> asyncio.Task:
         """Slice in the background (the API's 202 path). Failures are published, not raised."""
-        task = asyncio.ensure_future(self.slice(model_id, profile, overrides))
+        task = asyncio.ensure_future(self.slice(model_id, profile, overrides, parts))
         self._tasks.add(task)
 
         def done(t: asyncio.Task) -> None:
@@ -231,16 +237,22 @@ class Slicer:
         task.add_done_callback(done)
         return task
 
-    async def slice(self, model_id: str, profile: str | None = None, overrides: dict | None = None) -> dict:
-        """Slice the model's current version; returns the GcodeFile (also published as slice.done)."""
-        library, store, meta, pid, ppath = self.check(model_id, profile, overrides)
+    async def slice(self, model_id: str, profile: str | None = None, overrides: dict | None = None,
+                    parts: list[str] | None = None) -> dict:
+        """Slice the model's current version, or only these parts of it; returns the GcodeFile (also
+        published as slice.done)."""
+        library, store, meta, pid, ppath = self.check(model_id, profile, overrides, parts)
+        if parts is not None:
+            parts = [p["id"] for p in meta["parts"] if p["id"] in parts]
+            if len(parts) == len(meta["parts"]):
+                parts = None
         if self._sem is None:
             self._sem = asyncio.Semaphore(1)
         if self._sem.locked():
             self._progress(model_id, 0.0, "waiting for the slicer")
         try:
             async with self._sem:
-                return await self._slice(library, store, meta, pid, ppath, overrides)
+                return await self._slice(library, store, meta, pid, ppath, overrides, parts)
         except Exception as exc:
             msg = str(exc) or type(exc).__name__
             self._progress(model_id, 0.0, f"failed: {msg}", error=msg)
@@ -248,7 +260,8 @@ class Slicer:
             self._publish("notice", {"level": "error", "text": f"Slicing {title} failed: {msg}"})
             raise
 
-    async def _slice(self, library, store, meta: dict, pid: str, ppath: Path, overrides: dict | None) -> dict:
+    async def _slice(self, library, store, meta: dict, pid: str, ppath: Path, overrides: dict | None,
+                     parts: list[str] | None) -> dict:
         model_id = meta["id"]
         self._progress(model_id, 0.02, "preparing the model")
         tmp_root = self.config.data / "tmp"
@@ -256,13 +269,15 @@ class Slicer:
         with tempfile.TemporaryDirectory(prefix="forge-slice-", dir=tmp_root) as tmp:
             stl = Path(tmp) / "model.stl"
             out = Path(tmp) / "out.gcode"
-            bodies = await asyncio.to_thread(library.plate_bodies, model_id)
+            bodies = await asyncio.to_thread(library.plate_bodies, model_id, parts)
             await asyncio.to_thread(meshmod.export_stl, bodies, stl)
             if (overrides or {}).get("scale") == "fit":
                 size = [float(v) for v in (await asyncio.to_thread(meshmod.combined, bodies)).extents]
                 overrides = {**overrides, "scale": self.fill_scale(size, bool(overrides.get("brim")))}
             cmd, settings = self.build_command(stl, out, ppath, overrides)
-            log.info("slicing %s: %s", model_id, " ".join(cmd))
+            if parts is not None:
+                settings["parts"] = parts
+            log.info("slicing %s (%s): %s", model_id, ", ".join(parts) if parts else "all parts", " ".join(cmd))
             self._progress(model_id, 0.05, "slicing")
             output = await self._run(cmd, model_id)
             if not out.exists() or out.stat().st_size == 0:

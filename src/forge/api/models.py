@@ -54,6 +54,7 @@ class TransformBody(BaseModel):
 class SliceBody(BaseModel):
     profile: str | None = None
     overrides: dict | None = None
+    parts: list[str] | None = None
 
 
 async def save_upload(file: UploadFile, dest: Path, limit: int) -> int:
@@ -183,9 +184,9 @@ async def slice_model(model_id: str, body: SliceBody | None = None, wait: bool =
     body = body or SliceBody()
     with errors():
         if wait:
-            return await svc.slicer.slice(model_id, body.profile, body.overrides)
-        svc.slicer.check(model_id, body.profile, body.overrides)
-    svc.slicer.start_slice(model_id, body.profile, body.overrides)
+            return await svc.slicer.slice(model_id, body.profile, body.overrides, body.parts)
+        svc.slicer.check(model_id, body.profile, body.overrides, body.parts)
+    svc.slicer.start_slice(model_id, body.profile, body.overrides, body.parts)
     return JSONResponse({"accepted": True, "model_id": model_id, "profile": body.profile}, status_code=202)
 
 

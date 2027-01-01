@@ -202,7 +202,7 @@ Models (models owner):
   `{op:"set_param", name, value}` (generated/.scad models only), `{op:"edit", instruction}` (LLM edit of a .scad model)
 - `POST /models/{id}/undo` → Model; `GET /models/{id}/analysis` → Analysis
 - `POST /models/{id}/parts/explain` → 202; emits `model.parts` when the LLM has named/explained the parts
-- `POST /models/{id}/slice` `{profile?, overrides?:{layer_height, infill_percent, supports:bool, brim:bool, nozzle_temp, bed_temp, scale:number|"fit"}}` (`scale` enlarges only this print, the model stays as it is; `"fit"` fills the printer's volume) → 202 + `slice.progress`/`slice.done`; or `?wait=1` → GcodeFile
+- `POST /models/{id}/slice` `{profile?, overrides?:{layer_height, infill_percent, supports:bool, brim:bool, nozzle_temp, bed_temp, scale:number|"fit"}, parts?:[part id]}` (`scale` enlarges only this print, the model stays as it is; `"fit"` fills the printer's volume; `parts` slices only those parts, listed again in the GcodeFile's `settings.parts`, which is absent for a whole model) → 202 + `slice.progress`/`slice.done`; or `?wait=1` → GcodeFile
 - `GET /profiles` → `[{id, name, printer, kind}]`
 
 G-code (models owner): `GET /gcode`, `GET /gcode/{id}`, `POST /gcode/upload` (multipart), `DELETE /gcode/{id}`,

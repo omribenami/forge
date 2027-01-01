@@ -4,7 +4,7 @@ import { store } from '../store';
 import type { GcodeFile, Model } from '../types';
 import { shared } from '../viewer/shared';
 import { Card, INK } from './card';
-import { bounds, Content, grips, loadParts, stages, type Stage } from './content';
+import { bounds, Content, grips, loadParts, partId, stages, type Stage } from './content';
 import { Desk, DESK_Y, length } from './desk';
 import { Dial, type Item } from './dial';
 import { Callout, Contact, laboratory, Portal, Sparks } from './effects';
@@ -184,7 +184,7 @@ export class Workshop implements Host {
       const model = id || from.selected?.modelId || from.modelId || store.model.value?.id || store.models.value[0]?.id || '';
       const next = !id && this.parked?.stage === stage ? this.parked : new Content(stage);
       if (next !== this.parked) {
-        try { await next.load(model, gcode); }
+        try { await next.load(model, gcode, stage === 'Plate' && model ? this.printable(model).parts : undefined); }
         catch (e) { next.dispose(); throw e; }
       }
       if (this.closed) { next.dispose(); return; }
@@ -428,26 +428,34 @@ export class Workshop implements Host {
   private plan = { supports: false, brim: false, largest: false, layer: .2, infill: 20 };
   /** The plan as it was when the shown slice was made: anything else is not what would be printed. */
   private sliced = '';
-  private slicing?: { id: string; title: string; done: Promise<string> };
+  private slicing?: { id: string; title: string; parts?: string[]; done: Promise<string> };
   private sure = -1e9;
   private planText() { const p = this.plan; return `${p.supports ? 'with' : 'no'} supports, ${p.brim ? 'with a' : 'no'} brim, ${p.largest ? 'as large as fits the printer' : 'size as on the bench'}, ${p.layer} mm layers, ${p.infill}% infill`; }
   private numbers(g: GcodeFile) {
     const size = g.settings?.scale as number | undefined;
-    return [g.est_seconds ? clock(g.est_seconds) : '', g.filament_g ? Math.round(g.filament_g) + ' g' : '', g.layer_count ? g.layer_count + ' layers' : '', size && Math.abs(size - 1) > .002 ? Math.round(size * 100) + '% size' : ''].filter(Boolean).join('  ·  ');
+    const parts = (g.settings?.parts as string[] | undefined)?.length;
+    return [g.est_seconds ? clock(g.est_seconds) : '', g.filament_g ? Math.round(g.filament_g) + ' g' : '', g.layer_count ? g.layer_count + ' layers' : '', size && Math.abs(size - 1) > .002 ? Math.round(size * 100) + '% size' : '', parts ? `only ${parts} part${parts > 1 ? 's' : ''}` : ''].filter(Boolean).join('  ·  ');
   }
-  /** The library model that is meant, and how large it is on the bench. Undefined size: it is not there. */
-  private printable(id?: string): { id: string; title: string; scale?: number } {
+  /** The library model that is meant, and how large it is on the bench. Undefined size: it is not there.
+   *  `parts`: what is left of it, when parts were thrown away, or `only` these pieces; `without`: the names of the rest. */
+  private printable(id?: string, only?: Piece[]): { id: string; title: string; scale?: number; parts?: string[]; without: string } {
     const from = this.parked || this.content, p = id ? from.parts.find(q => q.modelId === id) : from.selected?.modelId ? from.selected : from.parts.find(q => q.modelId);
     const model = id || (this.content.path ? this.content.path.meta.model_id : p?.modelId) || from.modelId, found = store.models.value.find(m => m.id === model);
     if (!model) throw new Error('Select a model of the library first');
     const on = p?.modelId === model ? p : from.parts.find(q => q.modelId === model);
-    return { id: model, title: found?.title || 'the model', scale: on && from.editable ? from.target(on).scale.x / from.target(from.view).scale.x : undefined };
+    const shown = this.content.path?.meta, design = (on && from.owners.get(on.owner)?.design) || [];
+    // A slice in view is sliced again as it is: the same parts.
+    const kept = only ? only.map(partId) : shown?.model_id === model ? shown.settings?.parts as string[] | undefined
+      : on && from.editable ? from.family(on).map(partId) : undefined;
+    const rest = kept ? design.filter(d => !kept.includes(d.id)) : [];
+    return { id: model, title: found?.title || 'the model', parts: kept && (rest.length || !design.length) ? [...new Set(kept)].sort() : undefined,
+      without: rest.map(d => d.name).join(', '), scale: on && from.editable ? from.target(on).scale.x / from.target(from.view).scale.x : undefined };
   }
   /** Slices on the server and shows the layers. The library model stays as it is. */
-  private toLayers(id?: string): Promise<string> {
-    const what = this.printable(id);
+  private toLayers(id?: string, only?: Piece[]): Promise<string> {
+    const what = this.printable(id, only);
     if (this.slicing) {
-      if (this.slicing.id === what.id) return this.slicing.done;
+      if (this.slicing.id === what.id && String(this.slicing.parts) === String(what.parts)) return this.slicing.done;
       throw new Error(`"${this.slicing.title}" is still being sliced. One at a time`);
     }
     const { plan } = this, made = this.planText(), scale = plan.largest ? 'fit' : what.scale && Math.abs(what.scale - 1) > .002 ? +what.scale.toFixed(4) : undefined;
@@ -455,14 +463,14 @@ export class Workshop implements Host {
     const work = async () => {
       try {
         const g = await api.post<GcodeFile>(`/api/models/${encodeURIComponent(what.id)}/slice?wait=1`,
-          { overrides: { supports: plan.supports, brim: plan.brim, layer_height: plan.layer, infill_percent: plan.infill, ...(scale ? { scale } : {}) } });
+          { overrides: { supports: plan.supports, brim: plan.brim, layer_height: plan.layer, infill_percent: plan.infill, ...(scale ? { scale } : {}) }, ...(what.parts ? { parts: what.parts } : {}) });
         if (this.closed) return '';
         store.gcodes.set([g, ...store.gcodes.value.filter(x => x.id !== g.id)]);
         await this.idle();
         await this.open('Sliced', what.id, g.id);
         this.sliced = made;
         this.tell(`Sliced  /  ${this.numbers(g)}`, 12);
-        return `"${what.title}" is sliced and its layers are in view: ${this.numbers(g).replace(/  ·  /g, ', ')}; ${made}. Nothing is printing. To print it: print_menu`;
+        return `"${what.title}" is sliced${what.without ? `, without ${what.without},` : what.parts ? '' : ', all of it,'} and its layers are in view: ${this.numbers(g).replace(/  ·  /g, ', ')}; ${made}. Nothing is printing. To print it: print_menu`;
       } finally { this.slicing = undefined; store.slice.set(null); }
     };
     const done = work();
@@ -470,12 +478,13 @@ export class Workshop implements Host {
     this.slicing = { ...what, done };
     return done;
   }
-  /** The latest slice of a model; made now when there is none. */
+  /** The latest slice of a model with the parts it has on the bench; made now when there is none. */
   private async showSlice(id?: string, gcode?: string): Promise<string> {
     const what = gcode ? undefined : this.printable(id);
-    if (what && !store.gcodes.value.some(g => g.model_id === what.id)) store.gcodes.set(await api.get<GcodeFile[]>('/api/gcode'));
-    if (what && !store.gcodes.value.some(g => g.model_id === what.id)) return this.toLayers(id);
-    await this.open('Sliced', what?.id, gcode);
+    const made = () => store.gcodes.value.find(g => g.model_id === what?.id && String([...(g.settings?.parts as string[] | undefined || [])].sort()) === String(what?.parts || []));
+    if (what && !made()) store.gcodes.set(await api.get<GcodeFile[]>('/api/gcode'));
+    if (what && !made()) return this.toLayers(id);
+    await this.open('Sliced', what?.id, gcode || made()?.id);
     this.sliced = this.planText();
     const g = this.content.path?.meta;
     return g ? `a slice made earlier: ${this.numbers(g).replace(/  ·  /g, ', ')}. slice makes a new one` : '';
@@ -1186,9 +1195,10 @@ export class Workshop implements Host {
       const wish = r.model || r.query;
       this.planned(r.value || '');
       if (wish || r.model_id) await this.models();
-      const part = r.part || r.part_id ? this.named(r)[0] : undefined;
+      const named = r.part || r.part_id ? this.named(r) : undefined, part = named?.[0];
       if (part && !part.modelId) throw new Error(part.name + ' is not a model of the library');
-      const work = this.toLayers(r.model_id || (wish ? findModel(wish).id : part?.modelId)), said = await Promise.race([work, new Promise<undefined>(done => setTimeout(done, 11000))]);
+      const id = r.model_id || (wish ? findModel(wish).id : part?.modelId);
+      const work = this.toLayers(id, part && part.modelId === id ? named!.filter(p => p.owner === part.owner) : undefined), said = await Promise.race([work, new Promise<undefined>(done => setTimeout(done, 11000))]);
       return said ?? `NOT done yet: "${this.slicing?.title}" is being sliced on the server, ${Math.round((store.slice.value?.progress || 0) * 100)}% so far; ${this.planText()}. Its layers appear in front of the user by themselves. Do not ask again, status tells how far it is`;
     }
     if (r.action === 'print_menu') {
