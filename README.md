@@ -12,6 +12,17 @@ assistant or script over HTTP and a WebSocket. Forge doesn't depend on any of th
 over USB, OctoPrint, or **Klipper**, which it can install and set up for you (see
 [Klipper](#klipper-faster-prints-better-quality)).
 
+## Watch it work
+
+The holographic HUD during a print — job progress, temperatures and the bed camera:
+
+https://github.com/user-attachments/assets/73672231-ceeb-4a54-a889-4fae9a60f903
+
+A longer walkthrough:
+
+https://github.com/user-attachments/assets/783fc649-ec37-4907-bf71-148d26217a42
+
+
 ---
 
 ## What it does
